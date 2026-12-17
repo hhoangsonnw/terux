@@ -30,6 +30,8 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
     shortcut: () => "Ctrl K",
     openShortcuts: vi.fn(),
     openGit: vi.fn(),
+    openReplace: vi.fn(),
+    toggleBroadcast: vi.fn(),
     newSpace: vi.fn(),
     switchSpace: vi.fn(),
     switchTab: vi.fn(),
@@ -49,6 +51,10 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
   expect(new Set(rows.map((item) => item.id)).size).toBe(rows.length);
   for (const item of rows) expect(typeof item.run, item.id).toBe("function");
   expect(row("pane.splitRight").disabledReason).toBe("No terminal tab");
+  expect(row("pane.broadcast").disabledReason).toBe(
+    "Need at least 2 split panes",
+  );
+  expect(row("search.replace").disabledReason).toBe("No workspace root");
   expect(row("explorer.search").disabledReason).toBe("No workspace root");
   expect(row("tab.close").disabledReason).toBe("Last tab");
   expect(row("spaces.switch.a").disabledReason).toBe("Current space");
@@ -58,6 +64,8 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
     "shortcuts.open",
     "spaces.new",
     "git.graph",
+    "search.replace",
+    "pane.broadcast",
     "tab.new",
     "git.source",
     "view.zoomReset",
@@ -68,6 +76,8 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
     ctx.openShortcuts,
     ctx.newSpace,
     ctx.openGit,
+    ctx.openReplace,
+    ctx.toggleBroadcast,
     ...Object.values(ctx.handlers),
   ])
     expect(action).toHaveBeenCalledOnce();

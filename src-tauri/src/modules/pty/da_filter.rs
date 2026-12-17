@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use memchr::{memchr, memchr2};
 
-use super::terminal_colors::{diverged, push_color_reply, ColorState, Terminator};
+use super::terminal_colors::{ColorState, Terminator, diverged, push_color_reply};
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;

@@ -23,19 +23,25 @@ async fn devices_and_fifos_never_reach_editor_reads() {
         &fifo,
         &linked_device,
     ] {
-        assert!(read_file_sync(path, false)
-            .err()
-            .unwrap()
-            .contains("regular"));
-        assert!(read_file_sync(path, true)
-            .err()
-            .unwrap()
-            .contains("regular"));
-        assert!(fs_stat(path.to_string_lossy().into_owned(), None, None)
-            .await
-            .err()
-            .unwrap()
-            .contains("regular"));
+        assert!(
+            read_file_sync(path, false)
+                .err()
+                .unwrap()
+                .contains("regular")
+        );
+        assert!(
+            read_file_sync(path, true)
+                .err()
+                .unwrap()
+                .contains("regular")
+        );
+        assert!(
+            fs_stat(path.to_string_lossy().into_owned(), None, None)
+                .await
+                .err()
+                .unwrap()
+                .contains("regular")
+        );
     }
 }
 
@@ -91,16 +97,20 @@ async fn local_file_links_reject_leaf_and_parent_reparse_points() {
     }
     for path in [&local, &local.join("file"), &remote, &remote.join("file")] {
         let path = super::super::to_canon(path);
-        assert!(fs_stat(path.clone(), None, Some(true))
-            .await
-            .err()
-            .unwrap()
-            .contains("reparse"));
-        assert!(fs_canonicalize(path, None, Some(true))
-            .await
-            .err()
-            .unwrap()
-            .contains("reparse"));
+        assert!(
+            fs_stat(path.clone(), None, Some(true))
+                .await
+                .err()
+                .unwrap()
+                .contains("reparse")
+        );
+        assert!(
+            fs_canonicalize(path, None, Some(true))
+                .await
+                .err()
+                .unwrap()
+                .contains("reparse")
+        );
     }
     let plain = super::super::to_canon(target.join("file"));
     assert_eq!(

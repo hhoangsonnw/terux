@@ -357,9 +357,10 @@ mod tests {
             .collect();
         let idx = HistoryIndex::build(raw);
         assert_eq!(idx.len(), MAX_ENTRIES);
-        assert!(idx
-            .by_cmd
-            .contains_key(format!("c{}", MAX_ENTRIES + 9).as_str()));
+        assert!(
+            idx.by_cmd
+                .contains_key(format!("c{}", MAX_ENTRIES + 9).as_str())
+        );
         assert!(!idx.by_cmd.contains_key("c0"));
     }
 

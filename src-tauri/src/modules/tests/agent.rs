@@ -108,10 +108,12 @@ fn claude_installs_only_the_lifecycle_events_with_platform_shells() {
     let windows = parsed(&install("claude", None, true));
     let hook = &windows["hooks"]["Stop"][0]["hooks"][0];
     assert_eq!(hook["shell"], "powershell");
-    assert!(hook["command"]
-        .as_str()
-        .unwrap()
-        .starts_with("if ($env:TERAX_CLI)"));
+    assert!(
+        hook["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("if ($env:TERAX_CLI)")
+    );
 }
 
 #[test]
@@ -130,19 +132,23 @@ fn codex_installs_the_lifecycle_events_with_a_windows_override() {
     for event in wanted("codex") {
         assert_eq!(commands(&unix, event).len(), 1, "{event}");
     }
-    assert!(unix["hooks"]["Stop"][0]["hooks"][0]
-        .get("commandWindows")
-        .is_none());
+    assert!(
+        unix["hooks"]["Stop"][0]["hooks"][0]
+            .get("commandWindows")
+            .is_none()
+    );
     for event in wanted("codex") {
         assert!(unix["hooks"][event][0]["hooks"][0].get("async").is_none());
     }
     let windows = parsed(&install("codex", None, true));
     let hook = &windows["hooks"]["Stop"][0]["hooks"][0];
     assert_eq!(hook["commandWindows"], hook["command"]);
-    assert!(hook["command"]
-        .as_str()
-        .unwrap()
-        .starts_with("if defined TERAX_CLI"));
+    assert!(
+        hook["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("if defined TERAX_CLI")
+    );
 }
 
 #[test]
@@ -156,9 +162,11 @@ fn background_events_are_marked_async_for_the_agents_that_support_it() {
         hook_group(spec("codex"), &tool, false)["hooks"][0]["async"],
         true
     );
-    assert!(hook_group(spec("gemini"), &tool, false)["hooks"][0]
-        .get("async")
-        .is_none());
+    assert!(
+        hook_group(spec("gemini"), &tool, false)["hooks"][0]
+            .get("async")
+            .is_none()
+    );
 }
 
 #[test]
@@ -348,7 +356,9 @@ fn install_is_idempotent_per_agent_and_platform() {
 fn user_configuration_is_preserved_byte_for_byte() {
     let original = "{\n    // my tweaks\n    \"permissions\": { \"allow\": [\"Bash(ls)\"] },\n    \"hooks\": {\n        \"Notification\": [\n            { \"hooks\": [ { \"type\": \"command\", \"command\": \"say hi\" } ] }\n        ]\n    },\n    \"model\": \"opus\"\n}\n";
     let out = install("claude", Some(original), false);
-    assert!(out.contains("    // my tweaks\n    \"permissions\": { \"allow\": [\"Bash(ls)\"] },\n"));
+    assert!(
+        out.contains("    // my tweaks\n    \"permissions\": { \"allow\": [\"Bash(ls)\"] },\n")
+    );
     assert!(out.contains("{ \"hooks\": [ { \"type\": \"command\", \"command\": \"say hi\" } ] }"));
     assert!(out.contains("\"model\": \"opus\"\n}\n"));
     let value = parsed(&agent_json_strip(&out));
@@ -394,9 +404,10 @@ fn legacy_hooks_are_migrated_not_duplicated() {
     let stop = commands(&out, "Stop");
     assert_eq!(stop.len(), 2);
     assert!(stop.contains(&"mine".to_string()));
-    assert!(stop
-        .iter()
-        .all(|command| !command.contains("__terax_notify")));
+    assert!(
+        stop.iter()
+            .all(|command| !command.contains("__terax_notify"))
+    );
 }
 
 #[test]
@@ -496,9 +507,11 @@ fn applying_a_plan_writes_atomically_and_detects_concurrent_edits() {
     );
 
     // Second apply of the stale plan: the file is no longer absent.
-    assert!(apply_plan(&first)
-        .unwrap_err()
-        .contains("changed since the preview"));
+    assert!(
+        apply_plan(&first)
+            .unwrap_err()
+            .contains("changed since the preview")
+    );
 
     let noop = plan_at(
         "claude",
@@ -569,7 +582,7 @@ fn reconcile_leaves_empty_arrays_the_user_wrote_alone() {
 #[cfg(unix)]
 #[test]
 fn symlinked_and_private_configs_keep_their_identity() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let dir = tempfile::tempdir().unwrap();
     let managed = dir.path().join("managed.json");
     std::fs::write(&managed, "{}\n").unwrap();
@@ -587,13 +600,17 @@ fn symlinked_and_private_configs_keep_their_identity() {
     .unwrap();
     apply_plan(&plan).unwrap();
 
-    assert!(std::fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert!(std::fs::read_to_string(&managed)
-        .unwrap()
-        .contains("TERAX_CLI"));
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::read_to_string(&managed)
+            .unwrap()
+            .contains("TERAX_CLI")
+    );
     let mode = std::fs::metadata(&managed).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }

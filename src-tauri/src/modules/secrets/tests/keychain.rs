@@ -1,8 +1,8 @@
 use super::*;
-use keyring::{mock::MockCredential, Entry};
+use keyring::{Entry, mock::MockCredential};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 use tauri::utils::config::AppDirectoriesOverride;
 
 pub(super) type MockKeychain = Mutex<HashMap<(String, String), Arc<Entry>>>;

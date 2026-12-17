@@ -5,7 +5,7 @@ use std::time::Duration;
 use super::project_config::{self, Ports};
 use super::task_state::{Store, TaskStatus};
 use super::task_worktree::{self as tasks, TaskBase, TaskCreateRequest};
-use super::testutil::{git_in, scratch, TestRepo};
+use super::testutil::{TestRepo, git_in, scratch};
 
 fn create(repo: &TestRepo, home: &Path, name: &str) -> tasks::TaskCreated {
     tasks::create(
@@ -47,10 +47,12 @@ fn assert_shared_outcome(created: &tasks::TaskCreated, entry: &str) -> bool {
     } else {
         assert!(created.shared.iter().any(|p| p == entry));
         assert!(created.task.shared_links.contains_key(relative));
-        assert!(std::fs::symlink_metadata(path)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         true
     }
 }
@@ -118,9 +120,11 @@ fn task_locations_reject_absolute_and_home_paths_outside_trusted_roots() {
                 .count(),
             1
         );
-        assert!(tasks::list(&repo.registry, &repo.path(), &repo.ws, &home)
-            .unwrap()
-            .is_empty());
+        assert!(
+            tasks::list(&repo.registry, &repo.path(), &repo.ws, &home)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -229,19 +233,21 @@ fn task_locations_resolve_symlinks_before_trusting_destinations() {
     std::fs::create_dir_all(home.join(".terax")).unwrap();
     std::os::unix::fs::symlink(&outside, home.join(".terax/worktrees")).unwrap();
     set_task_dir(&repo, "~/.terax/worktrees/{project}/{task}");
-    assert!(tasks::create(
-        &repo.registry,
-        &repo.path(),
-        &TaskCreateRequest {
-            name: "escape".into(),
-            base: None,
-        },
-        &repo.ws,
-        &home
-    )
-    .unwrap_err()
-    .to_string()
-    .contains("must be under"));
+    assert!(
+        tasks::create(
+            &repo.registry,
+            &repo.path(),
+            &TaskCreateRequest {
+                name: "escape".into(),
+                base: None,
+            },
+            &repo.ws,
+            &home
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("must be under")
+    );
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
@@ -434,10 +440,12 @@ fn reads_worktreeinclude_and_rejects_escapes() {
         [".env", ".env.local", "local.json"]
     );
     repo.write(".worktreeinclude", "# comment\n../secret");
-    assert!(project_config::read(&repo.registry, &repo.path(), &repo.ws)
-        .unwrap_err()
-        .to_string()
-        .contains("line 2"));
+    assert!(
+        project_config::read(&repo.registry, &repo.path(), &repo.ws)
+            .unwrap_err()
+            .to_string()
+            .contains("line 2")
+    );
 }
 
 #[test]
@@ -649,9 +657,11 @@ fn branch_and_fetched_origin_bases() {
         &home,
     )
     .unwrap();
-    assert!(!Path::new(&from_branch.task.path)
-        .join("remote.txt")
-        .exists());
+    assert!(
+        !Path::new(&from_branch.task.path)
+            .join("remote.txt")
+            .exists()
+    );
 }
 
 #[cfg(unix)]
@@ -666,17 +676,19 @@ fn symlink_escapes_are_rejected_and_usage_does_not_follow_links() {
         ".terax/project.toml",
         "[worktree]\nshared = ['escape/huge']",
     );
-    assert!(tasks::create(
-        &repo.registry,
-        &repo.path(),
-        &TaskCreateRequest {
-            name: "escape".into(),
-            base: None
-        },
-        &repo.ws,
-        &home
-    )
-    .is_err());
+    assert!(
+        tasks::create(
+            &repo.registry,
+            &repo.path(),
+            &TaskCreateRequest {
+                name: "escape".into(),
+                base: None
+            },
+            &repo.ws,
+            &home
+        )
+        .is_err()
+    );
     let usage = tasks::measure(&repo.root, 100_000, Duration::from_secs(1));
     assert!(usage.bytes < 100_000);
     assert!(tasks::measure(&repo.root, 1, Duration::from_secs(1)).truncated);
@@ -690,13 +702,15 @@ fn symlink_escapes_are_rejected_and_usage_does_not_follow_links() {
     };
     let project = super::refs::slugify(&repo.root.file_name().unwrap().to_string_lossy(), 40);
     std::os::unix::fs::symlink(&outside, home.join(project)).unwrap();
-    assert!(project_config::location(
-        &config,
-        &std::fs::canonicalize(&repo.root).unwrap(),
-        &home,
-        "task"
-    )
-    .is_err());
+    assert!(
+        project_config::location(
+            &config,
+            &std::fs::canonicalize(&repo.root).unwrap(),
+            &home,
+            "task"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -721,15 +735,17 @@ fn archive_resnapshots_after_script_and_restores_selected_ref() {
     )
     .unwrap();
     assert_ne!(before.snapshot.reference, after.snapshot.reference);
-    assert!(tasks::restore(
-        &repo.registry,
-        &repo.path(),
-        &task.task.id,
-        Some("HEAD"),
-        &repo.ws,
-        &home
-    )
-    .is_err());
+    assert!(
+        tasks::restore(
+            &repo.registry,
+            &repo.path(),
+            &task.task.id,
+            Some("HEAD"),
+            &repo.ws,
+            &home
+        )
+        .is_err()
+    );
     let restored = tasks::restore(
         &repo.registry,
         &repo.path(),
@@ -841,17 +857,19 @@ fn invalid_config_and_corrupt_state_fail_before_worktree_creation() {
     }
     std::fs::create_dir(home.join(".terax")).unwrap();
     std::fs::write(home.join(".terax/task-worktrees.json"), "not json").unwrap();
-    assert!(tasks::create(
-        &repo.registry,
-        &repo.path(),
-        &TaskCreateRequest {
-            name: "bad".into(),
-            base: None
-        },
-        &repo.ws,
-        &home
-    )
-    .is_err());
+    assert!(
+        tasks::create(
+            &repo.registry,
+            &repo.path(),
+            &TaskCreateRequest {
+                name: "bad".into(),
+                base: None
+            },
+            &repo.ws,
+            &home
+        )
+        .is_err()
+    );
     assert!(!home.join(".terax/worktrees").exists());
     assert!(!repo.git(&["branch", "--list", "terax/*"]).contains("bad"));
 }
@@ -896,10 +914,12 @@ fn assume_unchanged_edits_are_refused_then_captured_without_changing_the_index()
     )
     .unwrap();
     assert!(!refused.removal.removed);
-    assert!(refused
-        .removal
-        .blockers
-        .contains(&super::worktree::RemoveBlocker::Dirty));
+    assert!(
+        refused
+            .removal
+            .blockers
+            .contains(&super::worktree::RemoveBlocker::Dirty)
+    );
     assert!(git_in(path, &["ls-files", "-v", "README.md"]).starts_with('h'));
     let archive = tasks::archive(
         &repo.registry,
@@ -1103,10 +1123,11 @@ fn includes_beyond_symlinks_are_skipped_without_losing_other_files() {
     std::os::unix::fs::symlink(repo.root.join("actual"), repo.root.join("linked")).unwrap();
     let task = create(&repo, &home, "include links");
     assert_eq!(task.copied, [".env"]);
-    assert!(task
-        .skipped
-        .iter()
-        .any(|s| s.path == "linked/.env" && s.reason == "symlink"));
+    assert!(
+        task.skipped
+            .iter()
+            .any(|s| s.path == "linked/.env" && s.reason == "symlink")
+    );
     assert!(!Path::new(&task.task.path).join("linked").exists());
 }
 
@@ -1127,10 +1148,12 @@ fn clean_shared_directory_links_do_not_require_force_and_are_recreated() {
         tasks::prepare_archive(&repo.registry, &repo.path(), &task.task.id, &repo.ws, &home)
             .unwrap();
     assert!(prepared.removal.blockers.is_empty());
-    assert!(!repo
-        .git(&["ls-tree", "--name-only", &prepared.snapshot.reference])
-        .lines()
-        .any(|line| line == "node_modules"));
+    assert!(
+        !repo
+            .git(&["ls-tree", "--name-only", &prepared.snapshot.reference])
+            .lines()
+            .any(|line| line == "node_modules")
+    );
     repo.git(&["worktree", "lock", &task.task.path]);
     let locked = tasks::archive(
         &repo.registry,
@@ -1351,10 +1374,12 @@ fn archive_restores_later_links_and_reports_partial_failure_state() {
     .unwrap();
     assert_eq!(outcome.shared_restore_failures.len(), 1);
     assert_eq!(outcome.shared_restore_failures[0].path, "first/cache");
-    assert!(outcome
-        .removal
-        .blockers
-        .contains(&super::worktree::RemoveBlocker::Locked));
+    assert!(
+        outcome
+            .removal
+            .blockers
+            .contains(&super::worktree::RemoveBlocker::Locked)
+    );
     assert!(
         std::fs::symlink_metadata(Path::new(&outcome.task.path).join("second/cache"))
             .unwrap()

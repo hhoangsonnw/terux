@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::modules::git::errors::{GitError, Result};
 use crate::modules::git::process::{ensure_git_available, ensure_success, run_git};
 use crate::modules::git::refs;
-use crate::modules::git::types::{GitOutput, DEFAULT_TIMEOUT_SECS};
-use crate::modules::git::utils::{authorized_repo_root, canonical_dir, ResolvedGitDirectory};
+use crate::modules::git::types::{DEFAULT_TIMEOUT_SECS, GitOutput};
+use crate::modules::git::utils::{ResolvedGitDirectory, authorized_repo_root, canonical_dir};
 use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry};
 
 static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();

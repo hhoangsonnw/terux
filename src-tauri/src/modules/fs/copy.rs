@@ -3,7 +3,7 @@ use super::{
     mutate::{note_dir_changed, rename_no_replace},
     to_canon,
 };
-use crate::modules::workspace::{resolve_path, WorkspaceEnv, WorkspaceRegistry};
+use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry, resolve_path};
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -226,7 +226,7 @@ fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::fs::{symlink_dir, symlink_file, FileTypeExt};
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
     let target = std::fs::read_link(src)?;
     if std::fs::symlink_metadata(src)?.file_type().is_symlink_dir() {
         symlink_dir(target, dst)

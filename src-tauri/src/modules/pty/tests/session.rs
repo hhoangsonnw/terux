@@ -5,7 +5,7 @@ mod native_tests {
 
 use super::*;
 use crate::modules::pty::hub::{Endpoint, Reply};
-use crate::modules::pty::wire::{decode_frames, Ack, Frame, StreamRequest};
+use crate::modules::pty::wire::{Ack, Frame, StreamRequest, decode_frames};
 use std::sync::mpsc as std_mpsc;
 
 struct ChannelReply(std_mpsc::Sender<(u16, Vec<u8>)>);

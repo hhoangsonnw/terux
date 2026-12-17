@@ -126,13 +126,15 @@ fn tab_indentation_is_followed() {
 fn wrong_shapes_are_refused_not_replaced() {
     assert!(upsert("[]", &["hooks", "Stop"], &element(1), &ours).is_err());
     assert!(upsert("{\"hooks\":[]}", &["hooks", "Stop"], &element(1), &ours).is_err());
-    assert!(upsert(
-        "{\"hooks\":{\"Stop\":{}}}",
-        &["hooks", "Stop"],
-        &element(1),
-        &ours
-    )
-    .is_err());
+    assert!(
+        upsert(
+            "{\"hooks\":{\"Stop\":{}}}",
+            &["hooks", "Stop"],
+            &element(1),
+            &ours
+        )
+        .is_err()
+    );
     assert!(upsert("{ nope", &["hooks", "Stop"], &element(1), &ours).is_err());
     assert!(validate("[]").is_err());
     assert!(validate("{}").is_ok());
@@ -141,7 +143,9 @@ fn wrong_shapes_are_refused_not_replaced() {
 #[test]
 fn removal_handles_every_position() {
     let both = |first: &str, last: &str| {
-        format!("{{\n  \"hooks\": {{\n    \"Stop\": [\n      {first},\n      {{ \"id\": \"mid\" }},\n      {last}\n    ]\n  }}\n}}\n")
+        format!(
+            "{{\n  \"hooks\": {{\n    \"Stop\": [\n      {first},\n      {{ \"id\": \"mid\" }},\n      {last}\n    ]\n  }}\n}}\n"
+        )
     };
     let ours_json = "{ \"id\": \"ours\" }";
     let theirs_json = "{ \"id\": \"theirs\" }";
@@ -183,7 +187,11 @@ fn install_then_uninstall_restores_the_original_bytes() {
     ] {
         let installed = upsert_ours(original, 1);
         let restored = remove_matching(&installed, &["hooks", "Stop"], &ours).unwrap();
-        assert_eq!(assert_valid(&restored), assert_valid(original), "{original}");
+        assert_eq!(
+            assert_valid(&restored),
+            assert_valid(original),
+            "{original}"
+        );
     }
     let original = "{\n  \"model\": \"opus\",\n  \"hooks\": {\n    \"Notification\": [\n      { \"id\": \"theirs\" }\n    ]\n  }\n}\n";
     let restored = remove_matching(&upsert_ours(original, 1), &["hooks", "Stop"], &ours).unwrap();

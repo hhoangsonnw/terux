@@ -4,13 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
 use terax_state::agents::reducer::SignalKind;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::agent_detect::{
-    AgentDetector, AgentLink, Signal, TerminalNotificationEvent, Transition,
+    AgentDetector, AgentLink, NotificationKind, Signal, TerminalNotificationEvent, Transition,
 };
 use super::da_filter::DaFilter;
 use super::hub::{Command, Hub};
@@ -521,6 +522,7 @@ pub fn spawn(
     let link = AgentLink::new();
     let signal_link = link.clone();
     let notifier = app.clone();
+    let owner_for_notify = Arc::clone(&owner);
     let closer = app.clone();
     let closed = AtomicBool::new(false);
     let close_agent = Arc::new(move || {
@@ -540,6 +542,21 @@ pub fn spawn(
                 let _ = emitter.emit(AGENT_EVENT, transition.into_signal(id));
             }),
             notify: Arc::new(move |notification| {
+                if notification.kind == NotificationKind::CommandDone
+                    && crate::modules::agent_notification::settings(&notifier).enabled
+                    && notifier
+                        .get_webview_window(&owner_for_notify)
+                        .and_then(|w| w.is_focused().ok())
+                        == Some(false)
+                {
+                    let title = notification.title.as_deref().unwrap_or("Command finished");
+                    let _ = notifier
+                        .notification()
+                        .builder()
+                        .title(title)
+                        .body(&notification.body)
+                        .show();
+                }
                 let _ = notifier.emit(NOTIFICATION_EVENT, notification);
             }),
             pane_id,

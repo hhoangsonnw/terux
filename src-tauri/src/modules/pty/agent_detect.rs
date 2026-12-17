@@ -24,6 +24,51 @@ const NOTIFY_BURST: u8 = 5;
 const NOTIFY_DUPLICATE: Duration = Duration::from_secs(1);
 const MAX_NOTIFY_TITLE: usize = 256;
 const MAX_NOTIFY_BODY: usize = 1024;
+const DEFAULT_LONG_COMMAND_SECS: u64 = 10;
+const MAX_COMMAND_LABEL_CHARS: usize = 80;
+
+fn long_command_threshold() -> Option<Duration> {
+    match std::env::var("TERAX_LONG_COMMAND_SECS").ok() {
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(secs) => Some(Duration::from_secs(secs)),
+            Err(_) => Some(Duration::from_secs(DEFAULT_LONG_COMMAND_SECS)),
+        },
+        None => Some(Duration::from_secs(DEFAULT_LONG_COMMAND_SECS)),
+    }
+}
+
+fn clean_command_label(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    clean_text(&text, MAX_COMMAND_LABEL_CHARS)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Command".to_string())
+}
+
+fn format_duration(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    if total < 60 {
+        return format!("{total}s");
+    }
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        return format!("{hours}h {mins:02}m");
+    }
+    format!("{mins}m {secs:02}s")
+}
+
+fn parse_osc133_exit_code(pt: &[u8]) -> Option<i32> {
+    let tail = pt.strip_prefix(b"D;")?;
+    let code_bytes = tail.split(|&b| b == b';').next().unwrap_or(b"");
+    std::str::from_utf8(code_bytes)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+}
 
 const DEFAULT_AGENTS: &[&str] = &["claude", "codex", "gemini", "pi", "opencode", "grok"];
 
@@ -103,6 +148,7 @@ pub enum NotificationKind {
     Osc9,
     Osc99,
     Osc777,
+    CommandDone,
 }
 
 /// A notification a program asked the terminal to show (bell, OSC 9, OSC 99 or
@@ -299,6 +345,8 @@ pub struct AgentDetector {
     status: Status,
     /// When generic attention was last emitted; consulted only while armed.
     last_attention: Option<Instant>,
+    running_command: Option<(String, Instant)>,
+    long_command_threshold: Option<Duration>,
     limiter: NotificationLimiter,
     kitty: KittyPending,
     clock: fn() -> Instant,
@@ -326,10 +374,18 @@ impl AgentDetector {
             link,
             status: Status::Working,
             last_attention: None,
+            running_command: None,
+            long_command_threshold: long_command_threshold(),
             limiter: NotificationLimiter::new(),
             kitty: KittyPending::default(),
             clock,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_long_command_threshold(mut self, threshold: Option<Duration>) -> Self {
+        self.long_command_threshold = threshold;
+        self
     }
 
     /// Feed a chunk of raw PTY output. Agent transitions come only from OSC
@@ -414,6 +470,7 @@ impl AgentDetector {
     /// Called when the underlying PTY closes. Reports the agent as exited so the
     /// UI doesn't leave a stale entry if the shell died mid-command.
     pub fn finish<F: FnMut(Signal)>(&mut self, mut emit: F) {
+        self.running_command = None;
         if self.disarm() {
             emit(Signal::Transition(Transition::Exited));
         }
@@ -505,16 +562,41 @@ impl AgentDetector {
         match pt.first() {
             Some(b'C') => {
                 if self.link.is_armed() {
+                    self.running_command = None;
                     return;
                 }
                 let cmd = pt.strip_prefix(b"C;").unwrap_or(b"");
                 if let Some(agent) = self.match_agent(cmd) {
+                    self.running_command = None;
                     self.ensure_armed(&agent, emit);
+                } else {
+                    self.running_command = Some((clean_command_label(cmd), (self.clock)()));
                 }
             }
-            Some(b'D') if self.link.is_armed() => {
-                self.disarm();
-                emit(Signal::Transition(Transition::Exited));
+            Some(b'D') => {
+                if self.link.is_armed() {
+                    self.running_command = None;
+                    self.disarm();
+                    emit(Signal::Transition(Transition::Exited));
+                } else if let Some((cmd, started)) = self.running_command.take() {
+                    if let Some(threshold) = self.long_command_threshold {
+                        let elapsed = (self.clock)().saturating_duration_since(started);
+                        if elapsed >= threshold {
+                            let title = match parse_osc133_exit_code(pt) {
+                                Some(code) if code != 0 => format!("Command failed (exit {code})"),
+                                _ => "Command finished".to_string(),
+                            };
+                            self.notify(
+                                TerminalNotification {
+                                    kind: NotificationKind::CommandDone,
+                                    title: Some(title),
+                                    body: format!("{cmd} ({})", format_duration(elapsed)),
+                                },
+                                emit,
+                            );
+                        }
+                    }
+                }
             }
             _ => {}
         }

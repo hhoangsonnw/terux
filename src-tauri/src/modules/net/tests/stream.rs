@@ -1,6 +1,6 @@
 use super::*;
 use bytes::Bytes;
-use futures_util::{future::Abortable, FutureExt};
+use futures_util::{FutureExt, future::Abortable};
 
 #[test]
 fn credit_is_counted_in_bytes_so_tiny_chunks_do_not_exhaust_the_window() {
@@ -132,10 +132,12 @@ fn cancellation_is_owned_by_the_calling_window_and_releases_registration() {
     state.cancel("settings", "request");
     assert!(!lease.control.abort.is_aborted());
     state.cancel("main", "request");
-    assert!(Abortable::new(std::future::pending::<()>(), registration)
-        .now_or_never()
-        .unwrap()
-        .is_err());
+    assert!(
+        Abortable::new(std::future::pending::<()>(), registration)
+            .now_or_never()
+            .unwrap()
+            .is_err()
+    );
     drop(lease);
     assert_eq!(state.active(), 0);
 }
@@ -148,12 +150,14 @@ async fn closing_a_window_aborts_requests_waiting_for_consumer_credit() {
     lease.control.try_reserve(CHUNK_BYTES).unwrap();
     state.cancel_window("main");
     let control = lease.control.clone();
-    assert!(Abortable::new(
-        async move { control.reserve(CHUNK_BYTES).await },
-        registration
-    )
-    .now_or_never()
-    .is_none_or(|result| result.is_err()));
+    assert!(
+        Abortable::new(
+            async move { control.reserve(CHUNK_BYTES).await },
+            registration
+        )
+        .now_or_never()
+        .is_none_or(|result| result.is_err())
+    );
 }
 
 #[test]

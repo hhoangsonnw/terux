@@ -13,11 +13,15 @@ fn expands_known_handles_once_and_keeps_unknown_tokens() {
 
 #[test]
 fn builtins_keep_command_markers_and_require_an_agent_task() {
-    assert!(command("/init".into())
-        .unwrap()
-        .contains("<terax-command name=\"init\" />"));
+    assert!(
+        command("/init".into())
+            .unwrap()
+            .contains("<terax-command name=\"init\" />")
+    );
     assert!(command("/claude-code".into()).is_err());
-    assert!(command("#claude-code review".into())
-        .unwrap()
-        .contains("<request>\nreview\n</request>"));
+    assert!(
+        command("#claude-code review".into())
+            .unwrap()
+            .contains("<request>\nreview\n</request>")
+    );
 }

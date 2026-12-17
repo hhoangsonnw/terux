@@ -28,7 +28,7 @@ use portable_pty::PtySize;
 use tauri::Manager;
 
 use crate::modules::control::ControlState;
-use crate::modules::workspace::{user_spawn_cwd_or_home, WorkspaceEnv, WorkspaceRegistry};
+use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry, user_spawn_cwd_or_home};
 use hub::{Command, Hub};
 pub use presentation::PresentationClass;
 pub use protocol::stream_protocol;
@@ -50,6 +50,7 @@ pub struct PaneTarget {
 pub struct PtyState {
     sessions: RwLock<HashMap<u32, Arc<Session>>>,
     pending_opens: Mutex<HashMap<u32, PendingOpen>>,
+    broadcast_group: RwLock<Vec<u32>>,
     // Starts at 1 so freshly-handed-out ids are never 0, which the frontend
     // sometimes treats as "unset". Increments monotonically; never reused.
     next_id: AtomicU32,
@@ -68,6 +69,7 @@ impl Default for PtyState {
         Self {
             sessions: RwLock::new(HashMap::new()),
             pending_opens: Mutex::new(HashMap::new()),
+            broadcast_group: RwLock::new(Vec::new()),
             next_id: AtomicU32::new(1),
             hub: Hub::new(),
             origins: OnceLock::new(),
@@ -80,9 +82,51 @@ impl PtyState {
     pub(super) fn take(&self, id: u32) -> Option<Arc<Session>> {
         let session = self.sessions.write().unwrap().remove(&id);
         if session.is_some() {
+            self.broadcast_group
+                .write()
+                .unwrap()
+                .retain(|&peer| peer != id);
             self.hub.submit(Command::Unregister { id });
         }
         session
+    }
+
+    fn normalize_broadcast_ids(&self, owner: &str, ids: Vec<u32>) -> Vec<u32> {
+        let sessions = self.sessions.read().unwrap();
+        let mut next = Vec::new();
+        for id in ids {
+            if !next.contains(&id)
+                && sessions
+                    .get(&id)
+                    .is_some_and(|session| session.owner.as_ref() == owner)
+            {
+                next.push(id);
+            }
+        }
+        if next.len() < 2 {
+            next.clear();
+        }
+        next
+    }
+
+    fn broadcast_peers(&self, sender_id: u32, owner: Option<&str>) -> Vec<Arc<Session>> {
+        let group = self.broadcast_group.read().unwrap();
+        if group.len() < 2 || !group.contains(&sender_id) {
+            return Vec::new();
+        }
+        let sessions = self.sessions.read().unwrap();
+        group
+            .iter()
+            .copied()
+            .filter(|&peer_id| peer_id != sender_id)
+            .filter_map(|peer_id| {
+                let session = sessions.get(&peer_id)?;
+                if owner.is_some_and(|expected| session.owner.as_ref() != expected) {
+                    return None;
+                }
+                Some(session.clone())
+            })
+            .collect()
     }
 
     fn begin_open(
@@ -473,12 +517,29 @@ pub async fn pty_write(
             log::warn!("pty_write: unknown id={id}");
             "no session".to_string()
         })?;
+    let peers = state.broadcast_peers(id, None);
     // One ordered queue per session feeds a dedicated writer thread: no task
     // spawn or lock per keystroke, and the result is the real pipe write's.
-    session.write(bytes.clone()).await.map_err(|e| {
+    let result = session.write(bytes.clone()).await.map_err(|e| {
         log::debug!("pty_write id={id} failed: {e}");
         e
-    })
+    });
+    for peer in peers {
+        let _ = peer.write(bytes.clone()).await;
+    }
+    result
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn pty_set_broadcast(
+    webview: tauri::Webview,
+    state: tauri::State<'_, PtyState>,
+    ids: Vec<u32>,
+) -> Vec<u32> {
+    let active = state.normalize_broadcast_ids(webview.label(), ids);
+    *state.broadcast_group.write().unwrap() = active.clone();
+    active
 }
 
 #[tauri::command]
@@ -625,9 +686,22 @@ pub async fn pty_native_input(
 ) -> Result<(), String> {
     #[cfg(feature = "native-vt")]
     {
-        owned_session(&state, webview.label(), id)?
-            .write_native(input)
-            .await
+        let peers = state.broadcast_peers(id, Some(webview.label()));
+        let result = owned_session(&state, webview.label(), id)?
+            .write_native(if peers.is_empty() {
+                input
+            } else {
+                let copy = input.clone();
+                let res = owned_session(&state, webview.label(), id)?
+                    .write_native(input)
+                    .await;
+                for peer in peers {
+                    let _ = peer.write_native(copy.clone()).await;
+                }
+                return res;
+            })
+            .await;
+        result
     }
     #[cfg(not(feature = "native-vt"))]
     {

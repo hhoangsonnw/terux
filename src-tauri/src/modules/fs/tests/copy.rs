@@ -48,11 +48,13 @@ fn copying_invalidates_search_without_a_directory_watcher() {
     .unwrap();
     assert_eq!(result.created.len(), 1);
     assert_eq!(result.failed.len(), 1);
-    assert!(index
-        .get_or_build(&key)
-        .entries
-        .iter()
-        .any(|(name, _)| name == "new.txt"));
+    assert!(
+        index
+            .get_or_build(&key)
+            .entries
+            .iter()
+            .any(|(name, _)| name == "new.txt")
+    );
 }
 
 #[test]
@@ -206,13 +208,15 @@ fn rejects_destination_symlink_escape_and_preserves_source_links() {
     symlink(outside.path(), dest.path().join("escape")).unwrap();
     let registry = WorkspaceRegistry::default();
     registry.authorize(dest.path()).unwrap();
-    assert!(copy_destination(
-        &s(dest.path().join("escape")),
-        &s(dest.path()),
-        &WorkspaceEnv::Local,
-        &registry
-    )
-    .is_err());
+    assert!(
+        copy_destination(
+            &s(dest.path().join("escape")),
+            &s(dest.path()),
+            &WorkspaceEnv::Local,
+            &registry
+        )
+        .is_err()
+    );
 
     std::fs::create_dir(src.path().join("d")).unwrap();
     symlink(".", src.path().join("d/cycle")).unwrap();

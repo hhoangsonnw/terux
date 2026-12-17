@@ -177,6 +177,14 @@ export function createTerminalFeature(options: {
     Terminal,
     launch,
     pathDrop: drop,
+    ptyIdsForLeaves(leaves: readonly number[]): number[] {
+      const ids: number[] = [];
+      for (const leaf of leaves) {
+        const id = ghosttyPtyIdForLeaf(leaf);
+        if (id !== null) ids.push(id);
+      }
+      return ids;
+    },
     dispose(leaves: readonly number[]) {
       for (const leaf of leaves) disposeGhosttySession(leaf);
     },

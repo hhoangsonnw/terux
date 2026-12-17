@@ -1,5 +1,5 @@
 use super::*;
-use crate::modules::pty::wire::{encode_request, Ack, MAX_REQUEST_LEN};
+use crate::modules::pty::wire::{Ack, MAX_REQUEST_LEN, encode_request};
 use std::sync::mpsc;
 use std::time::Duration;
 use tauri::http::Method;
@@ -74,10 +74,12 @@ fn responses_are_uncacheable_binary_and_name_only_the_allowed_origin() {
     assert_eq!(ok.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     let refused = http_response(403, Vec::new(), None);
     assert_eq!(refused.headers()[header::CONTENT_TYPE], "text/plain");
-    assert!(refused
-        .headers()
-        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-        .is_none());
+    assert!(
+        refused
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
     assert_eq!(refused.headers()[header::VARY], "Origin");
     assert_eq!(http_response(9999, Vec::new(), None).status(), 500);
     let preflight = http_response(204, Vec::new(), Some("tauri://localhost"));
@@ -91,14 +93,18 @@ fn responses_are_uncacheable_binary_and_name_only_the_allowed_origin() {
         "tauri://localhost"
     );
     let denied = http_response(204, Vec::new(), None);
-    assert!(denied
-        .headers()
-        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-        .is_none());
-    assert!(denied
-        .headers()
-        .get(header::ACCESS_CONTROL_ALLOW_METHODS)
-        .is_none());
+    assert!(
+        denied
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+    assert!(
+        denied
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .is_none()
+    );
     for response in [&ok, &refused, &preflight, &denied] {
         assert_ne!(
             response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),

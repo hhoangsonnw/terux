@@ -1,4 +1,4 @@
-use super::session::{spawn_with, Host};
+use super::session::{Host, spawn_with};
 use super::*;
 use portable_pty::CommandBuilder;
 use std::time::{Duration, Instant};
@@ -155,12 +155,16 @@ fn destroying_a_webview_invalidates_its_pending_opens_before_publication() {
         .unwrap();
 
     state.destroy_webview("main");
-    assert!(state
-        .finish_open(2, &session, || panic!("published after destruction"))
-        .is_err());
-    assert!(state
-        .begin_open(4, Arc::from("main"), None, || false)
-        .is_err());
+    assert!(
+        state
+            .finish_open(2, &session, || panic!("published after destruction"))
+            .is_err()
+    );
+    assert!(
+        state
+            .begin_open(4, Arc::from("main"), None, || false)
+            .is_err()
+    );
     assert!(state.pending_opens.lock().unwrap().contains_key(&3));
     assert!(!state.sessions.read().unwrap().contains_key(&2));
 
@@ -186,5 +190,42 @@ fn destroying_a_webview_closes_exactly_its_terminals() {
     assert!(!survivor.queue_closed());
     if let Some(session) = state.take(2) {
         reap(2, session, "test cleanup");
+    }
+}
+
+#[test]
+fn broadcast_group_normalizes_peers_and_cleans_up_closed_sessions() {
+    let state = Arc::new(PtyState::default());
+    let first = open(&state, 1, "main");
+    let second = open(&state, 2, "main");
+    let other_window = open(&state, 3, "settings");
+
+    // Filters duplicates and foreign webviews, requires >= 2 peers
+    assert!(
+        state
+            .normalize_broadcast_ids("main", vec![1, 1, 3])
+            .is_empty()
+    );
+    let group = state.normalize_broadcast_ids("main", vec![1, 2, 1, 3]);
+    assert_eq!(group, vec![1, 2]);
+    *state.broadcast_group.write().unwrap() = group;
+
+    let peers = state.broadcast_peers(1, Some("main"));
+    assert_eq!(peers.len(), 1);
+    assert!(Arc::ptr_eq(&peers[0], &second));
+
+    // Closing a session removes it from the broadcast group automatically
+    if let Some(taken) = state.take(2) {
+        assert!(!state.broadcast_group.read().unwrap().contains(&2));
+        assert!(state.broadcast_peers(1, Some("main")).is_empty());
+        reap(2, taken, "test cleanup");
+    }
+    if let Some(taken) = state.take(1) {
+        drop(first);
+        reap(1, taken, "test cleanup");
+    }
+    if let Some(taken) = state.take(3) {
+        drop(other_window);
+        reap(3, taken, "test cleanup");
     }
 }

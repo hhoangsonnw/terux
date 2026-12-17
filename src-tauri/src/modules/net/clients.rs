@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::{ip_kind, is_blocked_host_name, IpKind};
+use super::{IpKind, ip_kind, is_blocked_host_name};
 
 /// Idle clients are dropped after this long without use.
 pub const IDLE_TTL: Duration = Duration::from_secs(90);

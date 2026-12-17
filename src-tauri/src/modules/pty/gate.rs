@@ -3,7 +3,7 @@ use crate::modules::stream_admission;
 pub(super) use stream_admission::{AllowedOrigins, Incoming, StreamTokens};
 
 use super::hub::Endpoint;
-use super::wire::{decode_request, StreamRequest, MAX_REQUEST_LEN};
+use super::wire::{MAX_REQUEST_LEN, StreamRequest, decode_request};
 
 pub(super) type Admission = stream_admission::Admission<Endpoint, StreamRequest>;
 

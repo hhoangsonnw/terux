@@ -8,14 +8,14 @@ use crate::modules::git::process::{
     read_text_file, run_git, run_git_capped,
 };
 use crate::modules::git::types::{
-    DiscardEntry, GitBranchEntry, GitBranchListResult, GitCommitFileChange, GitCommitResult,
-    GitDiffContentResult, GitDiffResult, GitHistoryCursor, GitHistoryPage, GitLogEntry, GitOutput,
-    GitPanelSnapshot, GitPushResult, GitRepoInfo, GitStatusSnapshot, TextSource,
-    DEFAULT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
+    DEFAULT_TIMEOUT_SECS, DiscardEntry, GitBranchEntry, GitBranchListResult, GitCommitFileChange,
+    GitCommitResult, GitDiffContentResult, GitDiffResult, GitHistoryCursor, GitHistoryPage,
+    GitLogEntry, GitOutput, GitPanelSnapshot, GitPushResult, GitRepoInfo, GitStatusSnapshot,
+    NETWORK_TIMEOUT_SECS, TextSource,
 };
 use crate::modules::git::untracked;
 use crate::modules::git::utils::{
-    authorized_repo_root, canonical_dir, resolve_within_repo, split_upstream, ResolvedGitDirectory,
+    ResolvedGitDirectory, authorized_repo_root, canonical_dir, resolve_within_repo, split_upstream,
 };
 use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry};
 
@@ -1368,9 +1368,11 @@ mod tests {
             ]
         );
         let dashes = args.iter().position(|a| a == "--").unwrap();
-        assert!(args[..dashes]
-            .iter()
-            .all(|a| a == "push" || a.starts_with("--")));
+        assert!(
+            args[..dashes]
+                .iter()
+                .all(|a| a == "push" || a.starts_with("--"))
+        );
         assert!(args[dashes + 1..].iter().all(|a| !a.starts_with("--")));
     }
 

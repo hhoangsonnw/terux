@@ -68,6 +68,14 @@ vi.mock("@/core/commands", () => ({
     paletteRecordUse: vi.fn(async () => null),
     scmOpen: vi.fn(async () => ({ summaryTopic: "git:1", repoRoot: "/work" })),
     ptyShellName: vi.fn(async () => "sh"),
+    ptySetBroadcast: vi.fn(async (ids: number[]) => ids),
+    fsReplaceInFiles: vi.fn(async () => ({
+      files: [],
+      totalMatches: 0,
+      filesChanged: 0,
+      applied: false,
+      truncated: false,
+    })),
   },
 }));
 
@@ -549,6 +557,7 @@ it("attaches a terminal renderer to the Rust-provisioned managed agent tab", asy
         Terminal: (props) => <span>{`PTY leaf ${props.leaf.id}`}</span>,
         launch: vi.fn(),
         dispose: vi.fn(),
+        ptyIdsForLeaves: () => [],
         Prompt: () => null,
         pathDrop: {
           target: dropTarget,

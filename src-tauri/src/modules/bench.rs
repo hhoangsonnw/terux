@@ -10,7 +10,7 @@
 //! gives every run its own identifier and `HOME`.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 /// Identifier of the shipped application; a bench build must not run under it.

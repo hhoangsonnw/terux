@@ -692,3 +692,37 @@ fn timed_with(link: Arc<AgentLink>) -> AgentDetector {
         fake_now,
     )
 }
+
+#[test]
+fn long_running_command_alerts_after_threshold_and_skips_short_or_agent_runs() {
+    let mut d =
+        timed_with(AgentLink::new()).with_long_command_threshold(Some(Duration::from_secs(10)));
+
+    // Short 3s command stays silent
+    run_all(&mut d, &osc("133;C;ls -la"));
+    advance(Duration::from_secs(3));
+    assert!(notifications(&mut d, &osc("133;D;0")).is_empty());
+
+    // Long 15s command succeeding emits CommandDone
+    run_all(&mut d, &osc("133;C;cargo test --workspace"));
+    advance(Duration::from_secs(15));
+    let ok = notifications(&mut d, &osc("133;D;0"));
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].kind, NotificationKind::CommandDone);
+    assert_eq!(ok[0].title.as_deref(), Some("Command finished"));
+    assert_eq!(ok[0].body, "cargo test --workspace (15s)");
+
+    // Long 75s failed command includes formatted duration and exit code
+    run_all(&mut d, &osc("133;C;pnpm build"));
+    advance(Duration::from_secs(75));
+    let failed = notifications(&mut d, &osc("133;D;1"));
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].kind, NotificationKind::CommandDone);
+    assert_eq!(failed[0].title.as_deref(), Some("Command failed (exit 1)"));
+    assert_eq!(failed[0].body, "pnpm build (1m 15s)");
+
+    // Known agent runs never trigger CommandDone
+    run_all(&mut d, &osc("133;C;claude -p hi"));
+    advance(Duration::from_secs(20));
+    assert!(notifications(&mut d, &osc("133;D;0")).is_empty());
+}

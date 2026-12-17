@@ -1,14 +1,14 @@
 use serde::{Deserialize, Serialize};
 use tauri_plugin_store::StoreExt;
-use terax_ai::history::{derive_title, Conversation, Format};
+use terax_ai::history::{Conversation, Format, derive_title};
 
 use super::{
+    Commit, FileEdges, LEGACY_KEY_PREFIX, LEGACY_STORE, MAX_VERSIONED_BYTES, SessionFilesState,
     atomic_write, data_dir, delete_messages, file_edges, message_path, read_messages, sibling,
-    Commit, FileEdges, SessionFilesState, LEGACY_KEY_PREFIX, LEGACY_STORE, MAX_VERSIONED_BYTES,
 };
 use super::{Manager, Path, SystemTime, Value};
 use crate::modules::{
-    ai::{storage::delete_todos, tool_host::NativeToolResources, turn_events, RuntimeState},
+    ai::{RuntimeState, storage::delete_todos, tool_host::NativeToolResources, turn_events},
     state_stream::StateStream,
 };
 

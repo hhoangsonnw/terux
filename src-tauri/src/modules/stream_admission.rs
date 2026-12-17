@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use tauri::http::{self, header, HeaderValue, Method, StatusCode};
 use tauri::Url;
+use tauri::http::{self, HeaderValue, Method, StatusCode, header};
 
 /// The stream token of each webview, published by the hub thread (which owns
 /// issuing and revoking them) so request handlers can reject a missing or
@@ -231,8 +231,7 @@ fn cors(builder: http::response::Builder, origin: Option<&str>) -> http::respons
     }
 }
 
-pub(crate) const TOKEN_UNAVAILABLE: &str =
-    "the operating system could not supply random bytes, so the PTY stream cannot be opened securely";
+pub(crate) const TOKEN_UNAVAILABLE: &str = "the operating system could not supply random bytes, so the PTY stream cannot be opened securely";
 
 /// An unguessable non-zero token from the given entropy source. There is no
 /// fallback: a token derived from the clock could be predicted by another

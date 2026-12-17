@@ -13,7 +13,7 @@ use super::file::ReadResult;
 use super::grep::{GlobHit, GlobResponse, GrepHit, GrepResponse};
 use super::read_policy::readable;
 use super::tree::DirEntry;
-use crate::modules::workspace::{resolve_path, WorkspaceEnv, WorkspaceRegistry};
+use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry, resolve_path};
 
 fn path_error(error: std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::NotFound {
@@ -739,10 +739,12 @@ mod tests {
         let secret = dir.path().join("secret.pem");
         std::fs::write(&secret, "SYNTHETIC_SECRET").unwrap();
         assert!(read_file(&registry, &secret, 1024).is_err());
-        assert!(!walk(&registry, dir.path())
-            .unwrap()
-            .flatten()
-            .any(|entry| entry.path() == secret));
+        assert!(
+            !walk(&registry, dir.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.path() == secret)
+        );
     }
 
     #[cfg(unix)]

@@ -265,8 +265,9 @@ mod tests {
         assert_eq!(slugify("\u{4f60}\u{597d}", 48), "task");
         assert_eq!(slugify(&"a".repeat(100), 10), "aaaaaaaaaa");
         let slug = slugify("A/B\\C:D", 48);
-        assert!(slug
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')));
+        assert!(
+            slug.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        );
     }
 }

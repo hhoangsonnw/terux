@@ -4,11 +4,11 @@ use std::time::UNIX_EPOCH;
 
 use ignore::WalkBuilder;
 use serde::Serialize;
-use terax_state::explorer::natural_cmp;
 pub use terax_state::explorer::EntryKind;
+use terax_state::explorer::natural_cmp;
 
 use super::blocking;
-use crate::modules::workspace::{resolve_path, WorkspaceEnv};
+use crate::modules::workspace::{WorkspaceEnv, resolve_path};
 
 #[derive(Serialize, specta::Type)]
 pub struct DirEntry {

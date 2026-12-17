@@ -212,8 +212,10 @@ mod tests {
         });
         assert_eq!(calls, MAX_EXPANDED_DIRS);
         assert_eq!(out.len(), 40);
-        assert!(out[MAX_EXPANDED_DIRS..]
-            .iter()
-            .all(|f| f.path.ends_with('/')));
+        assert!(
+            out[MAX_EXPANDED_DIRS..]
+                .iter()
+                .all(|f| f.path.ends_with('/'))
+        );
     }
 }

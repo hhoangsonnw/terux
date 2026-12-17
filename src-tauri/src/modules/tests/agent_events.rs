@@ -621,9 +621,11 @@ fn a_held_notice_precedes_the_final_decision() {
         }
         thread::sleep(Duration::from_millis(5));
     };
-    assert!(state
-        .broker
-        .resolve("main", &id, HookDecision::Allow { remember: None }));
+    assert!(
+        state
+            .broker
+            .resolve("main", &id, HookDecision::Allow { remember: None })
+    );
     let last = serving.join().unwrap();
     assert_eq!(
         result(&last),

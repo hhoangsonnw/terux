@@ -336,11 +336,7 @@ impl FileIndexState {
             }
         }
         *owned.build.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(index.clone());
-        if cancelled() {
-            None
-        } else {
-            index
-        }
+        if cancelled() { None } else { index }
     }
 
     fn begin_walk(&self, event_prefix: &str) -> WalkGuard<'_> {

@@ -1,5 +1,5 @@
 #[cfg_attr(not(feature = "native-vt"), allow(dead_code))]
-#[derive(Debug, serde::Deserialize, specta::Type)]
+#[derive(Clone, Debug, serde::Deserialize, specta::Type)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",

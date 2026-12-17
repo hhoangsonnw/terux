@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::output::{InvalidBoundary, OutputCredit, MAX_BUFFERED_BYTES};
-use super::presentation::{coalesce_delay, PresentationClass, IMMEDIATE_BYTES};
+use super::output::{InvalidBoundary, MAX_BUFFERED_BYTES, OutputCredit};
+use super::presentation::{IMMEDIATE_BYTES, PresentationClass, coalesce_delay};
 use super::wake::Wake;
 
 /// Capacity above which an emptied pending buffer is released instead of kept.

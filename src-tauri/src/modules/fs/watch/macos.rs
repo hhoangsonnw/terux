@@ -13,7 +13,7 @@
 //! delivered event id, so changes that landed while it was being replaced are
 //! replayed instead of lost.
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 
 use fsevent_sys as fs;

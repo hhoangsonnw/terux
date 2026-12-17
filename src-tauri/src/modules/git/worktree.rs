@@ -21,8 +21,8 @@ use crate::modules::git::plumbing::{
 use crate::modules::git::process::{ensure_success, run_git, run_git_capped};
 use crate::modules::git::refs;
 use crate::modules::git::types::{DEFAULT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS};
-use crate::modules::git::utils::{canonical_dir, ResolvedGitDirectory};
-use crate::modules::workspace::{resolve_path, WorkspaceEnv, WorkspaceRegistry};
+use crate::modules::git::utils::{ResolvedGitDirectory, canonical_dir};
+use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry, resolve_path};
 
 const MAX_INCLUDE_PATTERNS: usize = 64;
 const MAX_INCLUDE_FILES: usize = 200;
@@ -434,7 +434,7 @@ fn add_inner(
             return Err(GitError::command(
                 "git worktree add",
                 "the repository has no commits yet",
-            ))
+            ));
         }
         Some(head) => match request.base.as_deref().filter(|b| !b.is_empty()) {
             Some(base) => resolve_commit(&repo, base)?,

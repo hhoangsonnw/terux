@@ -8,11 +8,15 @@ use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use ignore::{WalkBuilder, WalkState};
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State};
 
+use super::file::{FileWrittenEvent, write_atomic};
+use super::index::FileIndexState;
+use super::mutate::{authorize_mutation_entry, note_changed, resolve_authorized_root};
+use super::read_policy::readable;
 use super::supersede::Supersede;
-use super::{blocking, display_path, to_canon};
-use crate::modules::workspace::{resolve_path, WorkspaceEnv};
+use super::{FILE_MUTATIONS, blocking, display_path, to_canon};
+use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry, resolve_path};
 
 const FILE_SIZE_CAP: u64 = 5 * 1024 * 1024;
 const DEFAULT_MAX_RESULTS: usize = 200;
@@ -368,6 +372,212 @@ pub fn run_glob(
     Ok(GlobResponse { hits, truncated })
 }
 
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceFileSummary {
+    pub path: String,
+    pub rel: String,
+    pub matches: usize,
+    pub preview: String,
+}
+
+#[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceReport {
+    pub files: Vec<ReplaceFileSummary>,
+    pub total_matches: usize,
+    pub files_changed: usize,
+    pub applied: bool,
+    pub truncated: bool,
+}
+
+fn single_line_preview(content: &str, start: usize, end: usize) -> String {
+    let line_start = content[..start].rfind('\n').map_or(0, |idx| idx + 1);
+    let line_end = content[end..]
+        .find('\n')
+        .map_or(content.len(), |offset| end + offset);
+    let trimmed = content[line_start..line_end].trim();
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= 160 {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_in_files_sync(
+    root_path: &Path,
+    root_display: &str,
+    workspace: &WorkspaceEnv,
+    query: &str,
+    replacement: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+    glob: &[String],
+    dry_run: bool,
+    mut on_written: impl FnMut(&Path, &str),
+) -> Result<ReplaceReport, String> {
+    if query.is_empty() {
+        return Err("empty query".into());
+    }
+    let pattern = if is_regex {
+        query.to_string()
+    } else {
+        escape_literal(query)
+    };
+    let regex = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(true)
+        .build()
+        .map_err(|e| format!("bad pattern: {e}"))?;
+    let globs = build_globset(glob)?;
+
+    let walker = WalkBuilder::new(root_path)
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(true)
+        .parents(true)
+        .follow_links(false)
+        .build();
+
+    let mut files = Vec::new();
+    let mut total_matches = 0usize;
+    let mut files_changed = 0usize;
+    let mut truncated = false;
+
+    for dent_res in walker {
+        let Ok(dent) = dent_res else { continue };
+        if !dent.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = dent.path();
+        let Ok(rel_path) = path.strip_prefix(root_path) else {
+            continue;
+        };
+        let rel = to_canon(rel_path);
+        if let Some(set) = globs.as_ref() {
+            if !set.is_match(&rel) {
+                continue;
+            }
+        }
+        if readable(path).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() > FILE_SIZE_CAP {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let mut iter = regex.find_iter(&content);
+        let Some(first) = iter.next() else {
+            continue;
+        };
+        let count = 1 + iter.count();
+        let preview = single_line_preview(&content, first.start(), first.end());
+        let abs = display_path(path, root_path, root_display, workspace);
+
+        if !dry_run {
+            authorize_mutation_entry(path, root_path)?;
+            let updated = if is_regex {
+                regex.replace_all(&content, replacement)
+            } else {
+                regex.replace_all(&content, regex::NoExpand(replacement))
+            };
+            let _lock = FILE_MUTATIONS
+                .lock()
+                .map_err(|_| "file mutation lock poisoned".to_string())?;
+            write_atomic(path, updated.as_bytes()).map_err(|e| format!("{rel}: {e}"))?;
+            on_written(path, &abs);
+            files_changed += 1;
+        }
+
+        total_matches += count;
+        if files.len() < HARD_MAX_RESULTS {
+            files.push(ReplaceFileSummary {
+                path: abs,
+                rel,
+                matches: count,
+                preview,
+            });
+        } else {
+            truncated = true;
+        }
+    }
+
+    Ok(ReplaceReport {
+        files,
+        total_matches,
+        files_changed,
+        applied: !dry_run,
+        truncated,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+#[specta::specta]
+pub async fn fs_replace_in_files(
+    app: AppHandle,
+    root: String,
+    query: String,
+    replacement: String,
+    is_regex: Option<bool>,
+    case_sensitive: Option<bool>,
+    glob: Option<Vec<String>>,
+    dry_run: Option<bool>,
+    workspace: Option<WorkspaceEnv>,
+) -> Result<ReplaceReport, String> {
+    blocking(move || {
+        let workspace = WorkspaceEnv::from_option(workspace);
+        let registry = app.state::<WorkspaceRegistry>();
+        let authorized_root = resolve_authorized_root(&root, &workspace, &registry)?;
+        let index = app.state::<FileIndexState>();
+        let mut written_paths = Vec::new();
+        let report = replace_in_files_sync(
+            &authorized_root,
+            &root,
+            &workspace,
+            &query,
+            &replacement,
+            is_regex.unwrap_or(false),
+            case_sensitive.unwrap_or(false),
+            glob.as_deref().unwrap_or(&[]),
+            dry_run.unwrap_or(true),
+            |path, abs| {
+                note_changed(&index, path);
+                written_paths.push(abs.to_string());
+            },
+        )?;
+        for abs in written_paths {
+            let _ = app.emit(
+                "fs:file-written",
+                FileWrittenEvent {
+                    path: abs,
+                    source: Some("replace".to_owned()),
+                },
+            );
+        }
+        Ok(report)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +666,90 @@ mod tests {
             1,
             "smart-case: lowercase query matches any case"
         );
+    }
+
+    #[test]
+    fn replace_in_files_previews_applies_filters_and_skips_protected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(
+            src.join("a.ts"),
+            "const oldName = 1;\nexport { oldName };\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("b.txt"), "oldName stays when filtered by *.ts\n").unwrap();
+        std::fs::write(root.join(".env"), "API_KEY=oldName\n").unwrap();
+        std::fs::write(src.join("bin.ts"), b"\x00oldName\x00binary").unwrap();
+
+        let ws = WorkspaceEnv::from_option(None);
+        let root_str = root.to_string_lossy().into_owned();
+        let dry = replace_in_files_sync(
+            &root,
+            &root_str,
+            &ws,
+            "oldName",
+            "newName",
+            false,
+            true,
+            &["**/*.ts".to_string()],
+            true,
+            |_, _| panic!("dry run must not write"),
+        )
+        .unwrap();
+        assert!(!dry.applied);
+        assert_eq!(dry.total_matches, 2);
+        assert_eq!(dry.files.len(), 1);
+        assert_eq!(dry.files[0].rel, "src/a.ts");
+        assert!(
+            std::fs::read_to_string(src.join("a.ts"))
+                .unwrap()
+                .contains("oldName")
+        );
+
+        let mut written = Vec::new();
+        let applied = replace_in_files_sync(
+            &root,
+            &root_str,
+            &ws,
+            "old(Name)",
+            "fresh$1",
+            true,
+            true,
+            &["**/*.ts".to_string()],
+            false,
+            |_, abs| written.push(abs.to_string()),
+        )
+        .unwrap();
+        assert!(applied.applied);
+        assert_eq!(applied.files_changed, 1);
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(src.join("a.ts")).unwrap(),
+            "const freshName = 1;\nexport { freshName };\n"
+        );
+        assert!(
+            std::fs::read_to_string(src.join("b.txt"))
+                .unwrap()
+                .contains("oldName")
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "API_KEY=oldName\n"
+        );
+    }
+
+    #[test]
+    fn replace_in_files_rejects_unauthorized_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = WorkspaceRegistry::default();
+        let err = resolve_authorized_root(
+            &dir.path().to_string_lossy(),
+            &WorkspaceEnv::Local,
+            &registry,
+        )
+        .unwrap_err();
+        assert!(err.contains("not authorized"));
     }
 }

@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use crate::modules::git::errors::{GitError, Result};
 use crate::modules::git::types::{
-    GitOutput, TextSource, DEFAULT_TIMEOUT_SECS, MAX_FILE_BYTES, MAX_OUTPUT_BYTES,
-    MAX_TIMEOUT_SECS, MIN_GIT_VERSION,
+    DEFAULT_TIMEOUT_SECS, GitOutput, MAX_FILE_BYTES, MAX_OUTPUT_BYTES, MAX_TIMEOUT_SECS,
+    MIN_GIT_VERSION, TextSource,
 };
 use crate::modules::proc::capture::{self, Limits};
+use crate::modules::workspace::WorkspaceEnv;
 #[cfg(windows)]
 use crate::modules::workspace::validate_wsl_distro_name;
-use crate::modules::workspace::WorkspaceEnv;
 
 #[derive(Clone)]
 enum Availability {

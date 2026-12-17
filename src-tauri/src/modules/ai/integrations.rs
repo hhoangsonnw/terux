@@ -14,7 +14,7 @@ use terax_state::{
     review::LineKind, settings::AutocompleteProvider, settings_store::SettingsStore,
 };
 
-use super::{model_preferences, provider_key, RuntimeState};
+use super::{RuntimeState, model_preferences, provider_key};
 use crate::modules::{
     fs,
     git::review::{self, GitDiffScope},

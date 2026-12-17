@@ -11,7 +11,7 @@ use super::plumbing::{
 };
 use super::process::{ensure_success, run_git};
 use super::project_config::{self, Ports};
-use super::task_state::{lock_operation, Store};
+use super::task_state::{Store, lock_operation};
 pub use super::task_state::{TaskRecord, TaskSnapshot, TaskStatus};
 use super::utils::ResolvedGitDirectory;
 use super::worktree::{self, WorktreeAddRequest, WorktreeBranch, WorktreeRemoveReport};

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{chars, Config, Matcher, Utf32Str};
+use nucleo_matcher::{Config, Matcher, Utf32Str, chars};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use unicode_segmentation::UnicodeSegmentation;
@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::index::{FileIndexState, IndexKey, Packed};
 use super::supersede::Supersede;
 use super::{blocking, display_path};
-use crate::modules::workspace::{resolve_path, WorkspaceEnv};
+use crate::modules::workspace::{WorkspaceEnv, resolve_path};
 
 #[derive(Serialize, Clone, specta::Type)]
 pub struct SearchHit {

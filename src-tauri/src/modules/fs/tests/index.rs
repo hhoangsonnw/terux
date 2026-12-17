@@ -123,18 +123,22 @@ fn a_waiter_rebuilds_when_the_shared_walk_was_invalidated() {
         });
         joined_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         release_tx.send(()).unwrap();
-        assert!(owner
-            .join()
-            .unwrap()
-            .entries
-            .iter()
-            .all(|(rel, _)| rel != "late.rs"));
-        assert!(waiter
-            .join()
-            .unwrap()
-            .entries
-            .iter()
-            .any(|(rel, _)| rel == "late.rs"));
+        assert!(
+            owner
+                .join()
+                .unwrap()
+                .entries
+                .iter()
+                .all(|(rel, _)| rel != "late.rs")
+        );
+        assert!(
+            waiter
+                .join()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|(rel, _)| rel == "late.rs")
+        );
     });
     assert_eq!(state.slot_count(), 1);
 }
@@ -407,10 +411,12 @@ fn memory_is_bounded_by_evicting_the_least_recently_used_root() {
     assert_eq!(state.slot_count(), MAX_SLOTS);
     assert!(state.cached_bytes() < 64 * 1024);
     let table = state.0.table.lock().unwrap();
-    assert!(table
-        .slots
-        .iter()
-        .all(|slot| slot.key.root != dirs[0].path()));
+    assert!(
+        table
+            .slots
+            .iter()
+            .all(|slot| slot.key.root != dirs[0].path())
+    );
 }
 
 #[test]

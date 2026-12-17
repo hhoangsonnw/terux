@@ -218,9 +218,11 @@ fn failed_autosave_retries_without_another_change_or_explicit_flush() {
     // Hold the obstruction past the initial deadline. The old timer stops
     // after that attempt and has no reason to write after the path recovers.
     std::thread::sleep(DEBOUNCE + FIRST_RETRY);
-    assert!(service
-        .with_session(|s| Ok(s.scheduled && s.saved == 0))
-        .unwrap());
+    assert!(
+        service
+            .with_session(|s| Ok(s.scheduled && s.saved == 0))
+            .unwrap()
+    );
     std::fs::remove_file(parent).unwrap();
 
     let timeout = Instant::now() + Duration::from_secs(10);

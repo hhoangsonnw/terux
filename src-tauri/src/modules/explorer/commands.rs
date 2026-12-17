@@ -5,11 +5,11 @@ use terax_state::explorer::Preferences;
 
 use super::*;
 use crate::modules::fs::clipboard::fs_clipboard_paths;
-use crate::modules::fs::copy::{copy_to_directory, CopyFailure, CopyResult, MAX_COPY_SOURCES};
+use crate::modules::fs::copy::{CopyFailure, CopyResult, MAX_COPY_SOURCES, copy_to_directory};
 use crate::modules::fs::index::FileIndexState;
 use crate::modules::fs::mutate::{
-    authorize_mutation_entry, create_dir, create_file, fs_move_impl, note_changed,
-    resolve_authorized_root, FsDeleteBatchResult, FsMoveResult,
+    FsDeleteBatchResult, FsMoveResult, authorize_mutation_entry, create_dir, create_file,
+    fs_move_impl, note_changed, resolve_authorized_root,
 };
 
 /// Returns this page's stable Explorer ID for a space and workspace root.

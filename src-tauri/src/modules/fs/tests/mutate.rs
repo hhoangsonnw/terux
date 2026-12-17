@@ -104,10 +104,12 @@ fn move_treats_a_broken_destination_symlink_as_a_conflict() {
 
     assert!(conflict(result).0);
     assert_eq!(std::fs::read(from).unwrap(), b"from");
-    assert!(std::fs::symlink_metadata(to)
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        std::fs::symlink_metadata(to)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }
 
 #[test]

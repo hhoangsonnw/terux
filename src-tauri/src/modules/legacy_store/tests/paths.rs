@@ -21,11 +21,11 @@ fn only_the_remaining_legacy_documents_can_be_opened_by_the_plugin() {
 
 #[test]
 fn ipc_load_and_get_store_check_the_path_before_delegation() {
+    use tauri::WebviewWindowBuilder;
     use tauri::ipc::CallbackFn;
-    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+    use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
     use tauri::utils::{acl::ExecutionContext, config::AppDirectoriesOverride};
     use tauri::webview::InvokeRequest;
-    use tauri::WebviewWindowBuilder;
 
     let directory = tempfile::tempdir().unwrap();
     let mut ctx = mock_context(noop_assets());

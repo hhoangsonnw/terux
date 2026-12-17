@@ -5,7 +5,7 @@ use terax_state::settings_store::SettingsStore;
 
 const EFFECT_EVENT: &str = "terax:agent-notification-effect";
 
-pub(super) fn settings<R: tauri::Runtime>(app: &AppHandle<R>) -> NotificationSettings {
+pub(crate) fn settings<R: tauri::Runtime>(app: &AppHandle<R>) -> NotificationSettings {
     app.state::<SettingsStore>()
         .read_settings(|settings| NotificationSettings {
             enabled: settings.agent_notifications,

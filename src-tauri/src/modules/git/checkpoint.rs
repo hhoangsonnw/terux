@@ -6,19 +6,19 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::modules::git::diff::{parse_raw_numstat_z, DiffFileSummary, FileStatus};
+use crate::modules::git::diff::{DiffFileSummary, FileStatus, parse_raw_numstat_z};
 use crate::modules::git::errors::{GitError, Result};
 use crate::modules::git::plumbing::{
     git_dir, head_commit_opt, lock_for_repo, open_worktree, os_args, run, run_ok, stdout_text,
     verify_tree,
 };
-use crate::modules::git::process::{ensure_success, run_git_with, RunOptions};
+use crate::modules::git::process::{RunOptions, ensure_success, run_git_with};
 use crate::modules::git::refs;
 use crate::modules::git::types::{GitOutput, NETWORK_TIMEOUT_SECS};
 use crate::modules::git::utils::ResolvedGitDirectory;
@@ -568,7 +568,12 @@ fn prepare_archive_index(repo: &ResolvedGitDirectory, temp: &TempIndex) -> Resul
                 .map_err(|_| GitError::command("task archive", "non-UTF-8 submodule path"))?;
             let directory = super::utils::resolve_within_repo(&repo.local_path, relative)?;
             if directory.is_dir() && std::fs::read_dir(&directory)?.next().is_some() {
-                return Err(GitError::command("task archive", format!("submodule {relative} contains data that the task snapshot cannot preserve; deinitialize it after saving its work")));
+                return Err(GitError::command(
+                    "task archive",
+                    format!(
+                        "submodule {relative} contains data that the task snapshot cannot preserve; deinitialize it after saving its work"
+                    ),
+                ));
             }
         }
         if record.first().is_some_and(u8::is_ascii_lowercase) {

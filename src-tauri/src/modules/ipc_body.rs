@@ -66,9 +66,11 @@ mod tests {
         assert!(matches!(out, Cow::Borrowed(_)));
         assert_eq!(&*out, b"{\"a\":1}");
         assert!(bytes_of(&InvokeBody::Raw(vec![0; 65]), 64, 64).is_err());
-        assert!(bytes_of(&InvokeBody::Raw(vec![]), 64, 64)
-            .unwrap()
-            .is_empty());
+        assert!(
+            bytes_of(&InvokeBody::Raw(vec![]), 64, 64)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -77,9 +79,11 @@ mod tests {
         let out = bytes_of(&body, 64, 64).unwrap();
         assert_eq!(&*out, &[104, 105, 0, 255]);
         for empty in [json!([]), json!(null), json!({})] {
-            assert!(bytes_of(&InvokeBody::Json(empty), 64, 64)
-                .unwrap()
-                .is_empty());
+            assert!(
+                bytes_of(&InvokeBody::Json(empty), 64, 64)
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 

@@ -18,9 +18,11 @@ fn closing_owner_during_start_kills_late_publication() {
         }),
     );
 
-    assert!(child
-        .wait_deadline(Instant::now() + Duration::from_secs(2))
-        .unwrap()
-        .is_some());
+    assert!(
+        child
+            .wait_deadline(Instant::now() + Duration::from_secs(2))
+            .unwrap()
+            .is_some()
+    );
     assert!(state.session("editor", 42).unwrap().is_none());
 }

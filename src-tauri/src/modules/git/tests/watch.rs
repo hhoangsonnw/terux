@@ -264,15 +264,19 @@ fn the_worker_lives_exactly_as_long_as_somebody_is_subscribed() {
 
     inner.release("/a");
     inner.release("/b");
-    assert!(!started[0]
-        .0
-        .retired
-        .load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !started[0]
+            .0
+            .retired
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
     inner.release("/a");
-    assert!(started[0]
-        .0
-        .retired
-        .load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        started[0]
+            .0
+            .retired
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
     assert!(inner.link.is_none() && inner.counts.is_empty());
 }
 
@@ -283,10 +287,12 @@ fn releasing_an_unknown_key_never_shuts_anything_down() {
     attach(&mut inner, "/a", &mut started);
     inner.release("/never-subscribed");
     inner.release("/never-subscribed");
-    assert!(!started[0]
-        .0
-        .retired
-        .load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !started[0]
+            .0
+            .retired
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
     assert_eq!(inner.counts.get("/a"), Some(&1));
     assert_eq!(*started[0].0.messages.lock().unwrap(), vec!["subscribe /a"]);
 }
@@ -330,11 +336,13 @@ fn a_touch_in_a_directory_the_repository_does_not_watch_reports_nothing() {
     std::fs::create_dir_all(repo.root.join("build/out")).unwrap();
     let (mut engine, host, key, layout) = engine_for(&repo);
     engine.subscribe(key, layout);
-    assert!(!host
-        .watched
-        .lock()
-        .unwrap()
-        .contains(&repo.root.join("build")));
+    assert!(
+        !host
+            .watched
+            .lock()
+            .unwrap()
+            .contains(&repo.root.join("build"))
+    );
 
     // The shared watcher reports every directory anyone watches, such as
     // the explorer's view of an ignored build tree.

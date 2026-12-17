@@ -78,9 +78,10 @@ fn file_and_content_queries_read_only_the_requested_search_scope() {
         panic!("expected grep hits")
     };
     assert!(rows.iter().any(|row| row.rel == "main.rs" && row.line == 2));
-    assert!(rows
-        .iter()
-        .all(|row| std::path::Path::new(&row.path).starts_with(included.path())));
+    assert!(
+        rows.iter()
+            .all(|row| std::path::Path::new(&row.path).starts_with(included.path()))
+    );
     assert!(query("rs", &included, true, true).is_none());
 }
 

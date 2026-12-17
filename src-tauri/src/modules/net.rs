@@ -4,9 +4,9 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::{future::Abortable, FutureExt, StreamExt};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use futures_util::{FutureExt, StreamExt, future::Abortable};
 use reqwest::Method;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{InvokeBody, JavaScriptChannelId, Request, Response};
 use tauri::{State, WebviewWindow};
@@ -16,8 +16,8 @@ mod clients;
 mod ip;
 mod stream;
 use super::ipc_body;
-use clients::{client_for, Profile};
-use ip::{ip_kind, IpKind};
+use clients::{Profile, client_for};
+use ip::{IpKind, ip_kind};
 pub use stream::AiStreamState;
 
 const HEADER_BLOCKLIST: &[&str] = &[
@@ -482,7 +482,7 @@ where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin,
     E: std::fmt::Display,
 {
-    use stream::{fill_packet, new_packet, payload_len, CHUNK_BYTES};
+    use stream::{CHUNK_BYTES, fill_packet, new_packet, payload_len};
 
     let mut packet = new_packet(1, 0);
     let mut carry = Bytes::new();

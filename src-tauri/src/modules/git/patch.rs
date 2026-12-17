@@ -114,7 +114,7 @@ fn render(pick: &HunkPick<'_>, anchor: Anchor) -> Result<Option<Rendered>, Patch
                     return Err(PatchError::BadLineSelection {
                         hunk: hunk.id.clone(),
                         index,
-                    })
+                    });
                 }
             }
         }
@@ -169,11 +169,7 @@ fn start_field(first: u32, len: u32) -> u32 {
 }
 
 fn first_line(start: u32, len: u32) -> u32 {
-    if len == 0 {
-        start + 1
-    } else {
-        start
-    }
+    if len == 0 { start + 1 } else { start }
 }
 
 fn range(start: u32, len: u32) -> String {

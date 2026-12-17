@@ -4,10 +4,10 @@ use std::{
 };
 
 use terax_frame_meta::{
-    encode_metadata, encode_metadata_json, FrameEvent, FrameMarker, FrameMetadata,
-    FrameSearchMatch, FrameSearchStatus, FrameSelection,
+    FrameEvent, FrameMarker, FrameMetadata, FrameSearchMatch, FrameSearchStatus, FrameSelection,
+    encode_metadata, encode_metadata_json,
 };
-use terax_vt::{render::Cursor, Cell, RenderBridge, Search, Terminal, TerminalEvent};
+use terax_vt::{Cell, RenderBridge, Search, Terminal, TerminalEvent, render::Cursor};
 
 use super::{NativeFailure, NativeIntent, SearchDirection};
 use crate::modules::pty::{queue::OutputQueue, terminal_colors::TerminalColors};

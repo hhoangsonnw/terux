@@ -87,6 +87,7 @@ export const commands = {
 	ptyResize: (id: number, cols: number, rows: number, pixelWidth: number | null, pixelHeight: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("pty_resize", { id, cols, rows, pixelWidth, pixelHeight }, options),
 	ptyClose: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("pty_close", { id }, options),
 	ptyCloseAll: (options?: InvokeOptions) => __TAURI_INVOKE<number>("pty_close_all", undefined, options),
+	ptySetBroadcast: (ids: number[], options?: InvokeOptions) => __TAURI_INVOKE<number[]>("pty_set_broadcast", { ids }, options),
 	ptyHasForegroundProcess: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("pty_has_foreground_process", { id }, options),
 	ptyHasForegroundJob: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("pty_has_foreground_job", { id }, options),
 	ptyShellName: (options?: InvokeOptions) => __TAURI_INVOKE<string>("pty_shell_name", undefined, options),
@@ -165,6 +166,7 @@ export const commands = {
 	 *  stops even though it is still occupying a blocking thread.
 	 */
 	fsGrepInteractive: (pattern: string, root: string, maxResults: number | null, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<GrepResponse>("fs_grep_interactive", { pattern, root, maxResults, workspace }, options),
+	fsReplaceInFiles: (root: string, query: string, replacement: string, isRegex: boolean | null, caseSensitive: boolean | null, glob: string[] | null, dryRun: boolean | null, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<ReplaceReport>("fs_replace_in_files", { root, query, replacement, isRegex, caseSensitive, glob, dryRun, workspace }, options),
 	fsGlob: (pattern: string, root: string, maxResults: number | null, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<GlobResponse>("fs_glob", { pattern, root, maxResults, workspace }, options),
 	gitResolveRepo: (cwd: string, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<GitRepoInfo_Serialize | null>("git_resolve_repo", { cwd, workspace }, options),
 	gitPanelSnapshot: (cwd: string, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<GitPanelSnapshot_Serialize>("git_panel_snapshot", { cwd, workspace }, options),
@@ -2087,6 +2089,21 @@ export type RemoveBlocker = "locked" | "dirty" | "unmerged" |
  *  the checks.
  */
 "inconclusive";
+
+export type ReplaceFileSummary = {
+	path: string,
+	rel: string,
+	matches: number,
+	preview: string,
+};
+
+export type ReplaceReport = {
+	files: ReplaceFileSummary[],
+	totalMatches: number,
+	filesChanged: number,
+	applied: boolean,
+	truncated: boolean,
+};
 
 export type RestoreRefusal =
 /**

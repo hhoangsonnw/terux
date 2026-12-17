@@ -1,8 +1,8 @@
 use std::io;
 
 use tauri::{
-    menu::{Menu, MenuEvent, MenuId, MenuItem},
     AppHandle, Manager, Runtime,
+    menu::{Menu, MenuEvent, MenuId, MenuItem},
 };
 
 const GUARDED_QUIT_MENU_ID: &str = "terax.quit";
@@ -72,7 +72,7 @@ pub fn handle_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_guarded_quit, GUARDED_QUIT_MENU_ID};
+    use super::{GUARDED_QUIT_MENU_ID, is_guarded_quit};
     use tauri::menu::MenuId;
 
     #[test]

@@ -125,9 +125,10 @@ fn heavy_directories_under_a_root_are_excluded_unless_something_in_them_is_watch
         "a watched directory inside is not excluded"
     );
     std::fs::write(root.path().join("node_modules/pkg/index.js"), "x").unwrap();
-    assert!(fx
-        .drain(Duration::from_millis(900))
-        .contains(&canon(&root.path().join("node_modules/pkg"))));
+    assert!(
+        fx.drain(Duration::from_millis(900))
+            .contains(&canon(&root.path().join("node_modules/pkg")))
+    );
 }
 
 #[test]
@@ -178,9 +179,10 @@ fn a_change_landing_while_the_stream_is_replaced_is_still_reported() {
 
     // The replacement is an ordinary live stream afterwards.
     std::fs::write(root.path().join("b/after.txt"), "x").unwrap();
-    assert!(fx
-        .drain(Duration::from_millis(900))
-        .contains(&canon(&root.path().join("b"))));
+    assert!(
+        fx.drain(Duration::from_millis(900))
+            .contains(&canon(&root.path().join("b")))
+    );
 }
 
 #[test]

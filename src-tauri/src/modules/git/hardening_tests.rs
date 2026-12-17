@@ -10,7 +10,7 @@ use crate::modules::git::review::{
     self, ApplyMode, ApplySelection, CheckpointEndpoint, GitDiffScope, RefusalCode,
 };
 use crate::modules::git::review_tests::{apply, file_diff, numbered, summary};
-use crate::modules::git::testutil::{scratch, TestRepo};
+use crate::modules::git::testutil::{TestRepo, scratch};
 use crate::modules::git::worktree::{self, RemoveBlocker, WorktreeAddRequest, WorktreeBranch};
 use crate::modules::workspace::WorkspaceEnv;
 
@@ -109,9 +109,11 @@ fn a_forced_restore_leaves_a_safety_ref_that_restores_the_overwritten_work() {
     let safety = report
         .safety
         .expect("a forced restore returns its safety ref");
-    assert!(safety
-        .ref_name
-        .starts_with("refs/terax/checkpoints/t/prerestore-"));
+    assert!(
+        safety
+            .ref_name
+            .starts_with("refs/terax/checkpoints/t/prerestore-")
+    );
     assert_eq!(
         repo.git(&["rev-parse", &safety.ref_name]).trim(),
         safety.commit
@@ -221,9 +223,10 @@ fn prune_removes_safety_refs_too() {
         &repo.ws,
     )
     .unwrap();
-    assert!(repo
-        .git(&["for-each-ref", "refs/terax"])
-        .contains("prerestore-"));
+    assert!(
+        repo.git(&["for-each-ref", "refs/terax"])
+            .contains("prerestore-")
+    );
     let pruned = checkpoint::prune(&repo.registry, &repo.path(), "t", &repo.ws).unwrap();
     assert_eq!(pruned, 2);
     assert_eq!(repo.git(&["for-each-ref", "refs/terax"]).trim(), "");
@@ -278,10 +281,11 @@ fn a_checkpoint_of_another_worktree_cannot_be_listed_restored_or_pruned() {
         theirs.info.commit,
         "the other worktree's checkpoint survives"
     );
-    assert!(repo
-        .git(&["for-each-ref", &mine.info.ref_name])
-        .trim()
-        .is_empty());
+    assert!(
+        repo.git(&["for-each-ref", &mine.info.ref_name])
+            .trim()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -572,9 +576,10 @@ fn checkpoints_survive_a_strict_safecrlf_config_and_mixed_line_endings() {
     repo.write_bytes("mixed.txt", b"dos line\r\nunix line\n");
     let created = checkpoint::create(&repo.registry, &repo.path(), "t", 1, &repo.ws).unwrap();
     assert!(created.consistent);
-    assert!(repo
-        .git(&["ls-tree", "-r", "--name-only", &created.info.tree])
-        .contains("mixed.txt"));
+    assert!(
+        repo.git(&["ls-tree", "-r", "--name-only", &created.info.tree])
+            .contains("mixed.txt")
+    );
 }
 
 #[test]

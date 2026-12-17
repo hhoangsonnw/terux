@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 use super::git::operations;
 use super::git::types::{GitRepoInfo, GitStatusSnapshot};
 use super::git::utils::authorized_repo_root;
-use super::git::watch::{matching_kinds, GitWatchState};
+use super::git::watch::{GitWatchState, matching_kinds};
 use super::state_stream::StateStream;
 use super::workspace::{WorkspaceEnv, WorkspaceRegistry};
 

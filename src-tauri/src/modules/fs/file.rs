@@ -14,7 +14,7 @@ use super::blocking;
 use super::index::FileIndexState;
 use super::mutate::{note_changed, resolve_authorized_root};
 use super::read_policy::readable;
-use crate::modules::workspace::{resolve_path, WorkspaceEnv, WorkspaceRegistry};
+use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry, resolve_path};
 
 const MAX_READ_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
 /// Ceiling for explicit "open anyway"; mirrored as FORCE_READ_LIMIT in useDocument.ts.

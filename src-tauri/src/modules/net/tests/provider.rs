@@ -1,4 +1,4 @@
-use super::{build_client, profile_redirect, ClientKey, Profile, RedirectDecision};
+use super::{ClientKey, Profile, RedirectDecision, build_client, profile_redirect};
 use reqwest::Url;
 
 #[test]

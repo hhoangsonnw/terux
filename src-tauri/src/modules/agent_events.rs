@@ -5,21 +5,21 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use tauri::{Emitter, Manager};
 use terax_control_protocol::hook::{
-    normalize, AgentEvent, AgentName, HookDecision, HookFacts, HookKind, HookParams, HookResult,
-    NormalizeError, MAX_DECISION_SECS,
+    AgentEvent, AgentName, HookDecision, HookFacts, HookKind, HookParams, HookResult,
+    MAX_DECISION_SECS, NormalizeError, normalize,
 };
 use terax_control_protocol::{ControlRequest, ControlResponse};
 
 use crate::modules::agent_state;
-use crate::modules::pty::agent_detect::{AgentLink, AgentSignal, HookIntent};
 use crate::modules::pty::PaneTarget;
+use crate::modules::pty::agent_detect::{AgentLink, AgentSignal, HookIntent};
 
 pub const AGENT_EVENT: &str = "terax:agent-event";
 const SIGNAL_EVENT: &str = "terax:agent-signal";

@@ -2,8 +2,8 @@ use super::*;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::JobObjects::{
-    JobObjectBasicAccountingInformation, QueryInformationJobObject,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+    QueryInformationJobObject,
 };
 
 #[test]
@@ -38,8 +38,10 @@ fn spawned_shell_enrolls_its_immediate_worker_in_the_job() {
         std::thread::sleep(Duration::from_millis(20));
     }
     job.terminate();
-    assert!(child
-        .wait_timeout(Duration::from_secs(4))
-        .unwrap()
-        .is_some());
+    assert!(
+        child
+            .wait_timeout(Duration::from_secs(4))
+            .unwrap()
+            .is_some()
+    );
 }

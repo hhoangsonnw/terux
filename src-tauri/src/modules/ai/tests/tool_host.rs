@@ -47,7 +47,9 @@ fn background_stop_distinguishes_local_jobs_from_unconfirmed_wsl_workloads() {
     let workspace = WorkspaceEnv::Wsl {
         distro: "Ubuntu".into(),
     };
-    assert!(background_stop_result(7, &workspace)
-        .unwrap_err()
-        .contains("WSL workload may still be running"));
+    assert!(
+        background_stop_result(7, &workspace)
+            .unwrap_err()
+            .contains("WSL workload may still be running")
+    );
 }

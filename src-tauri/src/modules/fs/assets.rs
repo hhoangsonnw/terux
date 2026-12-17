@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use tauri::http::{Request, Response};
 use tauri::{Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
-use crate::modules::workspace::{resolve_path, WorkspaceEnv};
+use crate::modules::workspace::{WorkspaceEnv, resolve_path};
 
 #[derive(Clone)]
 struct Grant {
@@ -333,18 +333,22 @@ mod tests {
         let path = super::super::to_canon(dir.path());
         let queued = grants.generation("main");
         grants.revoke_owner("main");
-        assert!(grants
-            .grant("main".into(), &path, WorkspaceEnv::Local, queued)
-            .is_err());
+        assert!(
+            grants
+                .grant("main".into(), &path, WorkspaceEnv::Local, queued)
+                .is_err()
+        );
         assert!(grants.0.lock().unwrap().grants.is_empty());
-        assert!(grants
-            .grant(
-                "main".into(),
-                &path,
-                WorkspaceEnv::Local,
-                grants.generation("main")
-            )
-            .is_ok());
+        assert!(
+            grants
+                .grant(
+                    "main".into(),
+                    &path,
+                    WorkspaceEnv::Local,
+                    grants.generation("main")
+                )
+                .is_ok()
+        );
     }
 
     #[cfg(unix)]
@@ -425,10 +429,12 @@ mod tests {
         let result = respond(&grants, "main", &request(&image, &token)).unwrap();
         assert_eq!(result.body(), b"SYNTHETIC_FIXTURE");
         assert_eq!(result.headers()["Content-Type"], "image/png");
-        assert!(result.headers()["Content-Security-Policy"]
-            .to_str()
-            .unwrap()
-            .contains("sandbox"));
+        assert!(
+            result.headers()["Content-Security-Policy"]
+                .to_str()
+                .unwrap()
+                .contains("sandbox")
+        );
         grants.revoke_owner("main");
         assert!(respond(&grants, "main", &request(&image, &token)).is_err());
     }

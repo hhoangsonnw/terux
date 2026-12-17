@@ -270,6 +270,7 @@ command_group!(
         pty::pty_resize,
         pty::pty_close,
         pty::pty_close_all,
+        pty::pty_set_broadcast,
         pty::pty_has_foreground_process,
         pty::pty_has_foreground_job,
         pty::pty_shell_name,
@@ -311,6 +312,7 @@ command_group!(
         fs::search::fs_list_files,
         fs::grep::fs_grep,
         fs::grep::fs_grep_interactive,
+        fs::grep::fs_replace_in_files,
         fs::grep::fs_glob,
         git::commands::git_resolve_repo,
         git::commands::git_panel_snapshot,
@@ -774,7 +776,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod launch_target_tests {
-    use super::{resolve_launch_target, settings_always_on_top, LaunchEntry, LaunchTarget};
+    use super::{LaunchEntry, LaunchTarget, resolve_launch_target, settings_always_on_top};
     use std::path::PathBuf;
 
     #[test]

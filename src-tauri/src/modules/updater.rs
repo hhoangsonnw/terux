@@ -4,10 +4,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::{Update, UpdaterBuilder, UpdaterExt};
+use terax_state::Change;
 use terax_state::updater::{
     self, CheckResult, ManualUpdateInfo, NativeUpdateInfo, UpdaterSnapshot,
 };
-use terax_state::Change;
 
 use super::{palette, state_stream::StateStream};
 

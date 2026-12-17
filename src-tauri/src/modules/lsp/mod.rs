@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use tauri::ipc::{Channel, Response};
 use tauri::Manager;
+use tauri::ipc::{Channel, Response};
 
-use crate::modules::workspace::{authorize_spawn_cwd, WorkspaceEnv, WorkspaceRegistry};
+use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry, authorize_spawn_cwd};
 use session::LspSession;
 
 const MAX_SESSIONS_PER_PRESET: usize = 4;

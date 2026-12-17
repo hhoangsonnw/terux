@@ -134,9 +134,11 @@ fn watcher_changes_route_by_resolved_repo_and_preserve_matching_kind_order() {
         matching_kinds("/repo/a", &kinds, "/repo/a", None).collect::<Vec<_>>(),
         kinds
     );
-    assert!(matching_kinds("/repo/a", &kinds, "/repo/b", None)
-        .next()
-        .is_none());
+    assert!(
+        matching_kinds("/repo/a", &kinds, "/repo/b", None)
+            .next()
+            .is_none()
+    );
     assert!(
         matching_kinds("/repo/a", &kinds, "/repo/a", Some(&["refs", "head"]))
             .next()

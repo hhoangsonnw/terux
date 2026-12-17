@@ -6,12 +6,12 @@ use serde::Deserialize;
 use specta::Type;
 use tauri::{AppHandle, Manager, Webview};
 use terax_control_protocol::hook::AgentEvent;
+use terax_state::Change;
 use terax_state::agents::policy::{
     AgentSource, NotificationEffect, NotificationFocus, NotificationSettings,
 };
 use terax_state::agents::reducer::{ModelEvent, SignalKind};
 use terax_state::agents::{Update, WindowAgents};
-use terax_state::Change;
 use tokio::sync::watch;
 
 use super::{agent_notification, state_stream::StateStream};

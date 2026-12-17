@@ -1238,7 +1238,7 @@ mod tests {
 
     use portable_pty::CommandBuilder;
 
-    use super::{apply_common, cmd_prompt, sanitize_shell_override, ShellControlEnv};
+    use super::{ShellControlEnv, apply_common, cmd_prompt, sanitize_shell_override};
 
     #[test]
     fn cmd_prompt_reports_the_cwd_before_the_users_own_prompt() {

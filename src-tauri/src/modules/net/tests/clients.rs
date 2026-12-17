@@ -110,9 +110,11 @@ fn a_failed_build_is_not_cached() {
     let mut cache = ClientCache::<u32>::default();
     let now = Instant::now();
     let k = key("a.example.com", &["1.1.1.1"], false);
-    assert!(cache
-        .get_or_insert_with(k.clone(), now, || Err("boom".into()))
-        .is_err());
+    assert!(
+        cache
+            .get_or_insert_with(k.clone(), now, || Err("boom".into()))
+            .is_err()
+    );
     assert!(cache.is_empty());
     assert_eq!(cache.get_or_insert_with(k, now, || Ok(5)).unwrap(), 5);
 }

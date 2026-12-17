@@ -16,12 +16,12 @@
 
 use std::sync::Arc;
 
-use tauri::http::{self, header, HeaderValue, StatusCode};
+use tauri::http::{self, HeaderValue, StatusCode, header};
 use tauri::{Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
-use super::gate::{admit, Admission, AllowedOrigins, Incoming};
-use super::hub::{Command, Hub, Reply};
 use super::PtyState;
+use super::gate::{Admission, AllowedOrigins, Incoming, admit};
+use super::hub::{Command, Hub, Reply};
 
 fn http_response(status: u16, body: Vec<u8>, origin: Option<&str>) -> http::Response<Vec<u8>> {
     crate::modules::stream_admission::http_response(

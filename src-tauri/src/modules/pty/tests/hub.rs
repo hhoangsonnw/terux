@@ -4,7 +4,7 @@ mod native_tests {
 }
 
 use super::super::presentation::{INTERACTIVE_COALESCE, SUSTAINED_COALESCE, SUSTAINED_WINDOW};
-use super::super::wire::{decode_frames, Frame, RESPONSE_CAP};
+use super::super::wire::{Frame, RESPONSE_CAP, decode_frames};
 use super::*;
 use crate::modules::pty::output::MAX_IN_FLIGHT_BYTES;
 use std::sync::mpsc;

@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tauri::ipc::{CallbackFn, InvokeBody};
-use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
 use tauri::webview::InvokeRequest;
 use tauri::{Manager, WebviewWindowBuilder};
-use terax_state::settings_store::{SettingsStore, SETTINGS_TOPIC};
+use terax_state::settings_store::{SETTINGS_TOPIC, SettingsStore};
 use terax_state::{Change, StateHub};
 
 #[test]

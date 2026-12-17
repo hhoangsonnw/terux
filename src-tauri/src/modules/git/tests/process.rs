@@ -1,9 +1,9 @@
 #[cfg(windows)]
 use super::build_git_command;
 use super::{
-    classify_auth_error, decode_text, harden_inspection, parse_git_version,
-    prune_expired_availability_entries, version_meets_minimum, Availability, AvailabilityCache,
-    AVAILABILITY_TTL,
+    AVAILABILITY_TTL, Availability, AvailabilityCache, classify_auth_error, decode_text,
+    harden_inspection, parse_git_version, prune_expired_availability_entries,
+    version_meets_minimum,
 };
 use crate::modules::git::errors::GitError;
 use crate::modules::git::types::TextSource;

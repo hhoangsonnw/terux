@@ -7,7 +7,7 @@ use crate::modules::git::branch;
 use crate::modules::git::checkpoint::{self, RestoreRefusal};
 use crate::modules::git::errors::GitError;
 use crate::modules::git::operations;
-use crate::modules::git::testutil::{authorized, git_in, scratch, TestRepo};
+use crate::modules::git::testutil::{TestRepo, authorized, git_in, scratch};
 use crate::modules::git::worktree::{self, RemoveBlocker, WorktreeAddRequest, WorktreeBranch};
 
 fn add_request(branch: WorktreeBranch, task: &str) -> WorktreeAddRequest {
@@ -72,9 +72,11 @@ fn a_new_worktree_gets_a_collision_safe_default_location_and_is_authorized() {
     let listed = worktree::list(&repo.registry, &repo.path(), &repo.ws).unwrap();
     assert_eq!(listed.len(), 3);
     assert!(listed[0].is_main);
-    assert!(listed
-        .iter()
-        .any(|e| e.branch.as_deref() == Some("task/two")));
+    assert!(
+        listed
+            .iter()
+            .any(|e| e.branch.as_deref() == Some("task/two"))
+    );
 }
 
 #[test]
@@ -387,14 +389,16 @@ fn locked_and_main_worktrees_are_never_removed() {
     assert!(Path::new(&added.path).is_dir());
 
     assert!(worktree::remove(&repo.registry, &repo.path(), &repo.path(), true, &repo.ws).is_err());
-    assert!(worktree::remove(
-        &repo.registry,
-        &repo.path(),
-        "/tmp/not-a-worktree",
-        true,
-        &repo.ws
-    )
-    .is_err());
+    assert!(
+        worktree::remove(
+            &repo.registry,
+            &repo.path(),
+            "/tmp/not-a-worktree",
+            true,
+            &repo.ws
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -431,10 +435,12 @@ fn prune_forgets_deleted_worktrees_and_revokes_their_grant() {
             .len(),
         1
     );
-    assert!(worktree::prune(&repo.registry, &repo.path(), &repo.ws)
-        .unwrap()
-        .pruned
-        .is_empty());
+    assert!(
+        worktree::prune(&repo.registry, &repo.path(), &repo.ws)
+            .unwrap()
+            .pruned
+            .is_empty()
+    );
 }
 
 #[test]
@@ -907,12 +913,15 @@ fn branches_can_be_created_from_a_base_and_renamed() {
         &repo.ws,
     )
     .unwrap();
-    assert!(repo
-        .git(&["branch", "--list", "feature/y"])
-        .contains("feature/y"));
-    assert!(!repo
-        .git(&["branch", "--list", "feature/x"])
-        .contains("feature/x"));
+    assert!(
+        repo.git(&["branch", "--list", "feature/y"])
+            .contains("feature/y")
+    );
+    assert!(
+        !repo
+            .git(&["branch", "--list", "feature/x"])
+            .contains("feature/x")
+    );
     assert!(branch::rename(&repo.registry, &repo.path(), "missing", "z", &repo.ws).is_err());
     assert!(branch::rename(&repo.registry, &repo.path(), "feature/y", "main", &repo.ws).is_err());
 }
@@ -954,14 +963,16 @@ fn branch_names_are_validated_with_git_check_ref_format() {
             "{bad:?} must be rejected as a rename target"
         );
     }
-    assert!(branch::create(
-        &repo.registry,
-        &repo.path(),
-        "ok/with-dash_and.dot",
-        None,
-        &repo.ws
-    )
-    .is_ok());
+    assert!(
+        branch::create(
+            &repo.registry,
+            &repo.path(),
+            "ok/with-dash_and.dot",
+            None,
+            &repo.ws
+        )
+        .is_ok()
+    );
     assert!(branch::create(&repo.registry, &repo.path(), "caf\u{e9}", None, &repo.ws).is_ok());
 }
 

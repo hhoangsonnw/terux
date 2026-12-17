@@ -5,10 +5,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use shared_child::SharedChild;
-use tauri::ipc::{Channel, Response};
 use tauri::Manager;
+use tauri::ipc::{Channel, Response};
 
-use terax_lsp_codec::{encode_frame_into, FrameDecoder, LspRouter, RouteAction};
+use terax_lsp_codec::{FrameDecoder, LspRouter, RouteAction, encode_frame_into};
 
 const READ_BUF: usize = 32 * 1024;
 const STDERR_LINE_CAP: usize = 512;

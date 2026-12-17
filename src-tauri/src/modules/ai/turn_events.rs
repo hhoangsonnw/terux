@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use terax_ai::runtime::{Event, EventSink};
-use terax_state::{retained_value_bytes, Change, Entities};
+use terax_state::{Change, Entities, retained_value_bytes};
 
 use crate::modules::state_stream::{Document, StateStream};
 

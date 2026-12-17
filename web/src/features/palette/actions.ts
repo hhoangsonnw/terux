@@ -5,10 +5,7 @@ import type {
 } from "@/core/commands";
 import type { PaletteAction } from "@/features/palette/ShellPalette";
 import { paneLeafIds } from "@/features/panes";
-import {
-  SHORTCUTS,
-  type ShortcutHandlers,
-} from "@/features/shortcuts";
+import { SHORTCUTS, type ShortcutHandlers } from "@/features/shortcuts";
 import { tabLabel } from "@/features/tabs";
 import {
   Cancel01Icon,
@@ -136,6 +133,13 @@ const catalogue: Entry[] = [
     shortcutId: "pane.splitDown",
   },
   {
+    id: "pane.broadcast",
+    title: "Toggle broadcast input to split panes",
+    group: "Panes",
+    keywords: ["broadcast", "sync", "synchronize", "split", "all panes"],
+    icon: LayoutTwoColumnIcon,
+  },
+  {
     id: "git.graph",
     title: "Open git graph",
     group: "Git",
@@ -157,6 +161,13 @@ const catalogue: Entry[] = [
     keywords: ["grep", "ripgrep", "text", "contents", "search in files"],
     icon: FileSearchIcon,
     trailing: "#",
+  },
+  {
+    id: "search.replace",
+    title: "Find and replace in files",
+    group: "Search",
+    keywords: ["replace", "refactor", "grep", "search in files"],
+    icon: FileSearchIcon,
   },
   {
     id: "history.open",
@@ -222,6 +233,8 @@ type Context = {
   openShortcuts(): void;
   newSpace(): void;
   openGit(): void;
+  openReplace?(): void;
+  toggleBroadcast?(): void;
   saveAs?(): void;
   launchAgents?(): void;
   switchSpace(id: string): void;
@@ -252,6 +265,9 @@ export function paletteActions(ctx: Context): PaletteAction[] {
     "search.focus": ctx.searchable ? undefined : "No searchable view",
     "pane.splitRight": splitReason,
     "pane.splitDown": splitReason,
+    "pane.broadcast":
+      !terminal || count < 2 ? "Need at least 2 split panes" : undefined,
+    "search.replace": ctx.root ? undefined : "No workspace root",
   };
   const runShortcut = (id: ShortcutId) => () =>
     ctx.handlers[id]?.(new KeyboardEvent("keydown"));
@@ -266,6 +282,8 @@ export function paletteActions(ctx: Context): PaletteAction[] {
     "spaces.overview": runShortcut("space.overview"),
     "git.graph": ctx.openGit,
     "tab.newBlock": runShortcut("tab.newBlock"),
+    "search.replace": () => ctx.openReplace?.(),
+    "pane.broadcast": () => ctx.toggleBroadcast?.(),
   };
   const actions: PaletteAction[] = catalogue.map((entry) => ({
     ...entry,

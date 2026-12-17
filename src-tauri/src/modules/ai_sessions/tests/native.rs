@@ -39,9 +39,11 @@ fn newer_formats_are_preserved_even_when_a_legacy_backup_exists() {
     let future = br#"{"version":4,"events":[]}"#;
     fs::write(backup_path(&path), FIXTURE).unwrap();
     fs::write(&path, future).unwrap();
-    assert!(read_messages(root.path(), "newer")
-        .unwrap_err()
-        .contains("unsupported conversation version 4"));
+    assert!(
+        read_messages(root.path(), "newer")
+            .unwrap_err()
+            .contains("unsupported conversation version 4")
+    );
     assert_eq!(fs::read(&path).unwrap(), future);
     assert!(!quarantine_path(&path).exists());
 }

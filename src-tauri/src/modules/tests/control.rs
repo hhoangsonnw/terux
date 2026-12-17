@@ -100,17 +100,19 @@ fn open_authorization_is_read_only() {
 #[test]
 fn shutdown_stops_advertising_shell_credentials() {
     let state = ControlState::default();
-    assert!(state
-        .0
-        .runtime
-        .set(RuntimeInfo {
-            address: "127.0.0.1:4312".into(),
-            token: "a".repeat(64),
-            descriptor_path: PathBuf::from("unused-control.json"),
-            cli_path: None,
-            launcher_dir: None,
-        })
-        .is_ok());
+    assert!(
+        state
+            .0
+            .runtime
+            .set(RuntimeInfo {
+                address: "127.0.0.1:4312".into(),
+                token: "a".repeat(64),
+                descriptor_path: PathBuf::from("unused-control.json"),
+                cli_path: None,
+                launcher_dir: None,
+            })
+            .is_ok()
+    );
     assert!(state.shell_env(7).is_some());
     state.shutdown();
     assert!(state.shell_env(7).is_none());
@@ -192,7 +194,7 @@ mod hook_end_to_end {
     use serde_json::json;
     use std::ffi::OsString;
     use std::sync::Arc;
-    use terax_cli::hook::{run, HookEnvironment};
+    use terax_cli::hook::{HookEnvironment, run};
     use terax_control_protocol::hook::{HookDecision, HookKind};
 
     const TOKEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -206,17 +208,19 @@ mod hook_end_to_end {
 
     fn serve() -> Server {
         let state = ControlState::default();
-        assert!(state
-            .0
-            .runtime
-            .set(RuntimeInfo {
-                address: "127.0.0.1:0".into(),
-                token: TOKEN.into(),
-                descriptor_path: PathBuf::from("unused-control.json"),
-                cli_path: None,
-                launcher_dir: None,
-            })
-            .is_ok());
+        assert!(
+            state
+                .0
+                .runtime
+                .set(RuntimeInfo {
+                    address: "127.0.0.1:0".into(),
+                    token: TOKEN.into(),
+                    descriptor_path: PathBuf::from("unused-control.json"),
+                    cli_path: None,
+                    launcher_dir: None,
+                })
+                .is_ok()
+        );
         let host = FakeHost::new(true);
         let env = state.shell_env(3).unwrap();
         state.activate_shell(&env, 9, host.as_ref());

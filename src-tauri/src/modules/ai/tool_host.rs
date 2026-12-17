@@ -2,21 +2,21 @@ use crate::modules::{
     agent_state, fs,
     shell::{self, background::BackgroundProc, session::ShellSession},
     state_stream::{Document, StateStream},
-    workspace::{authorize_spawn_cwd, WorkspaceEnv, WorkspaceRegistry},
+    workspace::{WorkspaceEnv, WorkspaceRegistry, authorize_spawn_cwd},
     workspace_state::assistant,
 };
 use futures_util::future::BoxFuture;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU32, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
     },
 };
 use tauri::{AppHandle, Manager};
-use terax_ai::tools::{security, Cancellation, HostRequest, ToolContext, ToolHost};
+use terax_ai::tools::{Cancellation, HostRequest, ToolContext, ToolHost, security};
 use terax_state::{
     agents::managed::{ManagedPhase, ManagedRegistration},
     workspace::{OpenTab, TabId},

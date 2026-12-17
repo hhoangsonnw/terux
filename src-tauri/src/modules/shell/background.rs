@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::ringbuffer::BoundedRingBuffer;
 use crate::modules::proc::group::ProcessGroup;
-use crate::modules::workspace::{resolve_path, WorkspaceEnv};
+use crate::modules::workspace::{WorkspaceEnv, resolve_path};
 
 const RING_CAP: usize = 4 * 1024 * 1024;
 const THREAD_STACK: usize = 128 * 1024;

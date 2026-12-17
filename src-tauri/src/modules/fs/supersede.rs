@@ -160,10 +160,11 @@ mod tests {
         let newer = state.begin("held3");
         assert!(held[3].is_superseded());
         assert!(newer.is_current());
-        assert!(held
-            .iter()
-            .enumerate()
-            .all(|(i, ticket)| i == 3 || ticket.is_current()));
+        assert!(
+            held.iter()
+                .enumerate()
+                .all(|(i, ticket)| i == 3 || ticket.is_current())
+        );
         // Once a search finishes, its key's slot is reusable.
         drop(held);
         drop(newer);

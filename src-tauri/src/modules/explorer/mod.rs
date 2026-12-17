@@ -11,10 +11,10 @@ use tauri::{AppHandle, Manager};
 use terax_state::explorer::{self as model, Explorer, GitCode};
 use terax_state::{Change, Entities};
 
-use super::fs::watch::{prepare_dirs, FsWatchState};
+use super::fs::watch::{FsWatchState, prepare_dirs};
 use super::fs::{self, to_canon};
 use super::state_stream::StateStream;
-use super::workspace::{resolve_path, WorkspaceEnv, WorkspaceRegistry};
+use super::workspace::{WorkspaceEnv, WorkspaceRegistry, resolve_path};
 
 const CACHE_LIMIT: usize = 8;
 

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::agent_json;
 
@@ -652,7 +652,7 @@ fn conout_marker(agent: &str, event: &str) -> String {
 #[cfg(windows)]
 pub fn emit_conout_marker(agent: &str, event: &str) {
     use std::io::Write;
-    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
     if std::env::var_os("TERAX_TERMINAL").is_none() {
         return;

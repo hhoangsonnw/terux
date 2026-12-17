@@ -938,9 +938,10 @@ fn mode_only_changes_are_whole_file_operations() {
             ApplySelection::File,
         );
         assert!(outcome.applied);
-        assert!(repo
-            .git(&["ls-files", "-s", "run.sh"])
-            .starts_with("100755"));
+        assert!(
+            repo.git(&["ls-files", "-s", "run.sh"])
+                .starts_with("100755")
+        );
     }
 }
 

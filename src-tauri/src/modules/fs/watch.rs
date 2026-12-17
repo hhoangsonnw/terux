@@ -24,7 +24,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use super::blocking;
 use super::index::FileIndexState;
 use super::to_canon;
-use crate::modules::workspace::{resolve_path, WorkspaceEnv, WorkspaceRegistry};
+use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry, resolve_path};
 use plan::{Batch, DirSet, FileStamp, ListingSnapshot, ListingStamp, Pending, WatchSet};
 
 // Quiet-gap before a batch flushes; MAX_WINDOW caps latency under a long stream.

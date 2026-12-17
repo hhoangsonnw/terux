@@ -108,9 +108,11 @@ async fn admitted_old_token_cannot_poll_new_generation_and_poll_keeps_alive() {
     let token = open(&state, "main", &demand);
     let stale = decode(&body(&token, 0)).unwrap().1;
     let opened = open(&state, "main", &demand);
-    assert!(state
-        .set_subscribed("main", "agents".into(), &token, true, &demand)
-        .is_err());
+    assert!(
+        state
+            .set_subscribed("main", "agents".into(), &token, true, &demand)
+            .is_err()
+    );
     let current = |since| decode(&body(&opened, since)).unwrap().1;
     assert_eq!(poll(&state, "main", stale).await.0, StatusCode::GONE);
     let (status, payload) = poll(&state, "main", current(0)).await;
@@ -155,9 +157,11 @@ fn demand_tracks_actual_membership_through_reopen_close_and_stale_commands() {
     }
     subscribe("settings", "git:r", &second, true).unwrap();
     let new = open(&state, "main", &demand);
-    assert!(state
-        .with_open_window("main", &first, || panic!("stale registration"))
-        .is_err());
+    assert!(
+        state
+            .with_open_window("main", &first, || panic!("stale registration"))
+            .is_err()
+    );
     assert_eq!(state.with_open_window("main", &new, || 42), Ok(42));
     assert!(subscribe("main", "git:r", &first, true).is_err());
     subscribe("main", "git:r", &new, false).unwrap();
@@ -187,13 +191,17 @@ fn workspace_topics_are_readable_only_by_main() {
             state.set_subscribed("settings", topic.into(), &settings, true, &demand),
             Err("workspace topics belong to the main window"),
         );
-        assert!(state
-            .set_subscribed("main", topic.into(), &main, true, &demand)
-            .is_ok());
+        assert!(
+            state
+                .set_subscribed("main", topic.into(), &main, true, &demand)
+                .is_ok()
+        );
     }
-    assert!(state
-        .set_subscribed("settings", "settings".into(), &settings, true, &demand)
-        .is_ok());
+    assert!(
+        state
+            .set_subscribed("settings", "settings".into(), &settings, true, &demand)
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -218,9 +226,11 @@ async fn delayed_open_from_before_reload_cannot_replace_new_page_stream() {
         .unwrap();
 
     assert!(state.open(stale, &demand).is_err());
-    assert!(state
-        .set_subscribed("main", "settings".into(), &old_token, false, &demand)
-        .is_err());
+    assert!(
+        state
+            .set_subscribed("main", "settings".into(), &old_token, false, &demand)
+            .is_err()
+    );
     let (status, payload) = poll(&state, "main", decode(&body(&token, 0)).unwrap().1).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(

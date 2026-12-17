@@ -48,8 +48,8 @@ fn capture_login_env() -> Option<HashMap<String, String>> {
     use shared_child::SharedChild;
     use std::io::Read;
     use std::process::{Command, Stdio};
-    use std::sync::mpsc;
     use std::sync::Arc;
+    use std::sync::mpsc;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let mut cmd = Command::new(&shell);

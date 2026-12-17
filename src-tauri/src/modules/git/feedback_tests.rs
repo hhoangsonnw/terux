@@ -15,7 +15,7 @@ use crate::modules::git::operations;
 use crate::modules::git::plumbing;
 use crate::modules::git::review::{ApplyMode, ApplySelection, GitDiffScope, HunkSelection};
 use crate::modules::git::review_tests::{apply, file_diff, numbered};
-use crate::modules::git::testutil::{authorized, git_command, git_in, scratch, TestRepo};
+use crate::modules::git::testutil::{TestRepo, authorized, git_command, git_in, scratch};
 use crate::modules::git::worktree::{
     self, RemoveBlocker, RemoveLimits, WorktreeAddRequest, WorktreeBranch,
 };

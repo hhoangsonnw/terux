@@ -30,9 +30,9 @@ pub(super) fn write(
 }
 
 #[cfg(unix)]
-pub(super) use unix::create_tree;
-#[cfg(unix)]
 use unix::Staged;
+#[cfg(unix)]
+pub(super) use unix::create_tree;
 
 #[cfg(unix)]
 mod unix {
@@ -310,22 +310,22 @@ mod windows {
     use windows_sys::Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, NtCreateFile,
         },
     };
     use windows_sys::Win32::{
-        Foundation::{LocalFree, GENERIC_READ, GENERIC_WRITE, OBJ_DONT_REPARSE, UNICODE_STRING},
+        Foundation::{GENERIC_READ, GENERIC_WRITE, LocalFree, OBJ_DONT_REPARSE, UNICODE_STRING},
         Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         },
         Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
             FileDispositionInfo, FileRenameInfo, GetVolumeInformationByHandleW, ReplaceFileW,
-            SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FILE_TRAVERSE,
+            SetFileInformationByHandle,
         },
-        System::{SystemServices::FILE_PERSISTENT_ACLS, IO::IO_STATUS_BLOCK},
+        System::{IO::IO_STATUS_BLOCK, SystemServices::FILE_PERSISTENT_ACLS},
     };
 
     fn path_error() -> String {
@@ -656,7 +656,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-use windows::{pin, Staged};
+use windows::{Staged, pin};
 
 #[cfg(windows)]
 pub(super) fn create_tree(

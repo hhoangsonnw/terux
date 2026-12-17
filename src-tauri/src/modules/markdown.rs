@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 use terax_markdown::HastNode;
 
 use super::fs::blocking;
-use super::fs::file::{read_file_sync, ReadResult};
-use crate::modules::workspace::{resolve_path, WorkspaceEnv};
+use super::fs::file::{ReadResult, read_file_sync};
+use crate::modules::workspace::{WorkspaceEnv, resolve_path};
 
 #[derive(Serialize, specta::Type)]
 #[serde(tag = "kind", rename_all = "lowercase")]

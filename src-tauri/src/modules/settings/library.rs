@@ -2,7 +2,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use specta::Type;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_store::{Store, StoreExt};

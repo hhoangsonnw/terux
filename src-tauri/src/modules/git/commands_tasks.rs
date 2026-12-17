@@ -10,8 +10,8 @@ use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry};
 async fn blocking<T: Send + 'static>(
     app: AppHandle,
     operation: impl FnOnce(&WorkspaceRegistry, &std::path::Path) -> super::errors::Result<T>
-        + Send
-        + 'static,
+    + Send
+    + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let registry = app.state::<WorkspaceRegistry>();
@@ -28,13 +28,13 @@ async fn mutate<T: Send + 'static>(
     repo_root: String,
     workspace: Option<WorkspaceEnv>,
     operation: impl FnOnce(
-            &WorkspaceRegistry,
-            &str,
-            &WorkspaceEnv,
-            &std::path::Path,
-        ) -> super::errors::Result<T>
-        + Send
-        + 'static,
+        &WorkspaceRegistry,
+        &str,
+        &WorkspaceEnv,
+        &std::path::Path,
+    ) -> super::errors::Result<T>
+    + Send
+    + 'static,
 ) -> Result<T, String> {
     mutation(
         app,

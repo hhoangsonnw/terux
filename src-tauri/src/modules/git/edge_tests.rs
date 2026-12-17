@@ -9,7 +9,7 @@ use crate::modules::git::review::{
 use crate::modules::git::review_tests::{
     apply, file_diff, find, hunks, lines_of, numbered, summary,
 };
-use crate::modules::git::testutil::{git_in, TestRepo};
+use crate::modules::git::testutil::{TestRepo, git_in};
 
 fn advance_submodule(repo: &TestRepo) {
     let inner = repo.root.join("vendor/lib");
@@ -142,11 +142,13 @@ fn untracked_line_counts_stop_at_their_budget_and_say_so() {
     let counted: Vec<_> = result.files.iter().filter(|f| !f.approximate).collect();
     assert_eq!(counted.len(), 300);
     assert!(counted.iter().all(|f| f.added == 2));
-    assert!(result
-        .files
-        .iter()
-        .filter(|f| f.approximate)
-        .all(|f| f.added == 0));
+    assert!(
+        result
+            .files
+            .iter()
+            .filter(|f| f.approximate)
+            .all(|f| f.added == 0)
+    );
     assert!(!result.untracked_truncated);
 }
 
@@ -311,8 +313,8 @@ fn partial_lines_in_an_end_of_file_hunk_are_refused() {
 
 #[test]
 fn checkpoints_taken_while_an_agent_writes_stay_valid_and_report_their_consistency() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let repo = TestRepo::new();
     for i in 0..200 {

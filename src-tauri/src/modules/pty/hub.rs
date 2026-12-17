@@ -22,13 +22,13 @@ use super::gate::StreamTokens;
 use super::output::MAX_IN_FLIGHT_BYTES;
 #[cfg(test)]
 use super::presentation::IMMEDIATE_BYTES;
-use super::presentation::{coalesce_delay, PresentationClass, ALIGN_WINDOW};
+use super::presentation::{ALIGN_WINDOW, PresentationClass, coalesce_delay};
 use super::queue::{Deadline, NativeControl, OutputQueue, Summary};
 use super::wake::Wake;
-use super::wire::{Ack, ResponseBuilder, StreamRequest, MAX_FRAME_PAYLOAD};
+use super::wire::{Ack, MAX_FRAME_PAYLOAD, ResponseBuilder, StreamRequest};
 use crate::modules::stream_admission::os_token;
 #[cfg(test)]
-use crate::modules::stream_admission::{random_token, TOKEN_UNAVAILABLE};
+use crate::modules::stream_admission::{TOKEN_UNAVAILABLE, random_token};
 
 /// A held poll is answered with an empty response this often, so a webview
 /// that silently dropped the request recovers and an idle stream proves life.

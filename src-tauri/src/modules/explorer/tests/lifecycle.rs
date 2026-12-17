@@ -30,16 +30,20 @@ fn expansion_survives_hidden_panel_and_isolated_by_page_and_space() {
     let detached = create(&mut registry, "detached", "left", "3");
 
     assert!(lock(&left.session).tree.set_expanded("/repo/src", true));
-    assert!(!lock(&right.session)
-        .tree
-        .meta
-        .expanded
-        .contains("/repo/src"));
-    assert!(!lock(&detached.session)
-        .tree
-        .meta
-        .expanded
-        .contains("/repo/src"));
+    assert!(
+        !lock(&right.session)
+            .tree
+            .meta
+            .expanded
+            .contains("/repo/src")
+    );
+    assert!(
+        !lock(&detached.session)
+            .tree
+            .meta
+            .expanded
+            .contains("/repo/src")
+    );
 
     let find = |owner, space| {
         registry.find(

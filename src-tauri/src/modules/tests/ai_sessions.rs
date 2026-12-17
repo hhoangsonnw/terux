@@ -81,9 +81,11 @@ fn validation_rejects_anything_but_one_complete_json_array() {
     assert!(validate_conversation(nested.as_bytes()).is_ok());
     assert!(validate_conversation(&nested.as_bytes()[1..]).is_err());
     let oversized = vec![b' '; MAX_CONVERSATION_BYTES + 1];
-    assert!(validate_conversation(&oversized)
-        .unwrap_err()
-        .contains("exceeds"));
+    assert!(
+        validate_conversation(&oversized)
+            .unwrap_err()
+            .contains("exceeds")
+    );
 }
 
 #[test]

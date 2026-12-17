@@ -50,6 +50,7 @@ import {
   PaneContent,
   type PaneContentData,
   type PaneContentRegistry,
+  paneLeafIds,
   PaneTree,
 } from "@/features/panes";
 import { previewRegistry } from "@/features/preview";
@@ -98,6 +99,9 @@ const AgentLauncher = lazy(loadAgentLauncher, { export: "AgentLauncher" });
 const AgentLauncherPopover = lazy(() => import("@/ui/AnchoredPopover"));
 const ChatSurface = lazy(loadChatSurface);
 const WorkspacePalette = lazy(loadWorkspacePalette);
+const ReplaceDialog = lazy(() => import("@/features/palette/ReplaceDialog"), {
+  export: "ReplaceDialog",
+});
 const BenchBridge = __TERAX_BENCH__ ? lazy(loadBenchBridge) : null;
 
 function filePath(tab?: Tab_Serialize) {
@@ -186,9 +190,11 @@ export function App(props: {
   >(null);
   const [dialog, setDialog] = createSignal<
     | { kind: "editor" }
+    | { kind: "replace" }
     | { kind: "agents"; back?: () => void; anchor?: HTMLButtonElement }
     | null
   >(null);
+  const [broadcastTabId, setBroadcastTabId] = createSignal<number | null>(null);
   const agentLaunchDialog = () => {
     const current = dialog();
     return current?.kind === "agents" ? current : null;
@@ -640,6 +646,50 @@ export function App(props: {
   function openTerminal(path: string) {
     open({ kind: "terminal", cwd: path, blocks: false, private: false });
   }
+  function stopBroadcast() {
+    setBroadcastTabId(null);
+    if (native) void commands.ptySetBroadcast([]).catch(reportError);
+  }
+  function toggleBroadcast() {
+    const tab = active();
+    if (tab?.kind !== "terminal") {
+      stopBroadcast();
+      return;
+    }
+    if (broadcastTabId() === tab.id) {
+      stopBroadcast();
+      return;
+    }
+    const leaves = paneLeafIds(tab.tree);
+    if (leaves.length < 2) return;
+    const ids = terminalFeature?.ptyIdsForLeaves(leaves) ?? [];
+    if (ids.length < 2) return;
+    setBroadcastTabId(tab.id);
+    if (native) void commands.ptySetBroadcast(ids).catch(reportError);
+  }
+  createEffect(
+    () => {
+      const activeBroadcast = broadcastTabId();
+      if (activeBroadcast === null) return null;
+      const tab = active();
+      if (tab?.kind !== "terminal" || tab.id !== activeBroadcast) {
+        return { stop: true as const, ids: [] as number[] };
+      }
+      const leaves = paneLeafIds(tab.tree);
+      if (leaves.length < 2)
+        return { stop: true as const, ids: [] as number[] };
+      const ids = terminalFeature?.ptyIdsForLeaves(leaves) ?? [];
+      return { stop: ids.length < 2, ids };
+    },
+    (state) => {
+      if (!state) return;
+      if (state.stop) {
+        stopBroadcast();
+        return;
+      }
+      if (native) void commands.ptySetBroadcast(state.ids).catch(reportError);
+    },
+  );
   async function openDroppedPaths(paths: string[], localOnly: boolean) {
     const entries = await commands.fsClassifyPaths(
       paths,
@@ -1151,8 +1201,37 @@ export function App(props: {
                   : undefined
               }
               launchAgents={() => launchAgents()}
+              openReplace={() => setDialog({ kind: "replace" })}
+              toggleBroadcast={toggleBroadcast}
               insertCommand={paneRuntime.terminal()?.insertCommand}
               onDismiss={() => setPalette(null)}
+            />
+          </Loading>
+        )}
+      </Show>
+      <Show when={broadcastTabId() !== null}>
+        <div
+          role="status"
+          class="fixed right-3 bottom-7 z-30 flex items-center gap-2 rounded-full border border-primary/40 bg-card px-2.5 py-1 text-[11px] text-foreground shadow-md"
+        >
+          <span>Broadcast input active</span>
+          <button
+            type="button"
+            class="font-medium text-primary hover:underline"
+            onClick={stopBroadcast}
+          >
+            Stop
+          </button>
+        </div>
+      </Show>
+      <Show when={dialog()?.kind === "replace" && root()}>
+        {(dir) => (
+          <Loading>
+            <ReplaceDialog
+              root={dir()}
+              workspace={environment() ?? null}
+              onOpenFile={(path) => openFile(path, true)}
+              onDismiss={() => setDialog(null)}
             />
           </Loading>
         )}

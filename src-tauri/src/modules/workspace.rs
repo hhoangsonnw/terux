@@ -936,10 +936,12 @@ mod appimage_tests {
         );
 
         let outside = reader(&[("FONTCONFIG_FILE", "/etc/fonts/fonts.conf")]);
-        assert!(find(
-            &compute_appimage_env_overrides(appdir, outside),
-            "FONTCONFIG_FILE"
-        )
-        .is_none());
+        assert!(
+            find(
+                &compute_appimage_env_overrides(appdir, outside),
+                "FONTCONFIG_FILE"
+            )
+            .is_none()
+        );
     }
 }

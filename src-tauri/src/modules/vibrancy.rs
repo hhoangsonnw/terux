@@ -104,7 +104,7 @@ fn set_backdrop(
     _dark: bool,
     rgb: [u8; 3],
 ) -> Result<(), String> {
-    use window_vibrancy::{apply_vibrancy, clear_vibrancy, NSVisualEffectMaterial};
+    use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy, clear_vibrancy};
 
     if enabled {
         set_window_see_through(window, true, rgb)?;
@@ -222,7 +222,7 @@ fn set_backdrop(
 
 #[cfg(test)]
 mod tests {
-    use super::{backdrop_for, fallback_background, parse_hex_rgb, Backdrop, WIN11_BUILD};
+    use super::{Backdrop, WIN11_BUILD, backdrop_for, fallback_background, parse_hex_rgb};
 
     #[test]
     fn frontend_colours_parse_strictly() {
