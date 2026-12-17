@@ -14,12 +14,13 @@ members = [
     "crates/terax-cli",
     "crates/terax-control-protocol",
     "crates/terax-frame-meta",
+    "crates/terax-glyphs",
     "crates/terax-markdown",
     "crates/terax-state",
     "crates/terax-vt",
     "crates/terax-vt-sys",
 ]
-default-members = [".", "crates/terax-ai", "crates/terax-block-search", "crates/terax-cli", "crates/terax-control-protocol", "crates/terax-frame-meta", "crates/terax-markdown", "crates/terax-state"]
+default-members = [".", "crates/terax-ai", "crates/terax-block-search", "crates/terax-cli", "crates/terax-control-protocol", "crates/terax-frame-meta", "crates/terax-glyphs", "crates/terax-markdown", "crates/terax-state"]
 resolver = "2"
 
 [workspace.package]
@@ -188,3 +189,8 @@ strip = true
 # at compile time on macOS, reported as a bogus E0463. Never shipped, so nothing to strip.
 [profile.release.build-override]
 strip = false
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = 3
+panic = "abort"

@@ -5082,6 +5082,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "terax-glyphs"
+version = "0.9.0"
+
+[[package]]
 name = "terax-markdown"
 version = "0.9.0"
 dependencies = [
