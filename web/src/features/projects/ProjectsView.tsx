@@ -94,7 +94,9 @@ function readExpanded(): ReadonlySet<string> {
     if (!raw) return new Set();
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
-    return new Set(parsed.filter((item): item is string => typeof item === "string"));
+    return new Set(
+      parsed.filter((item): item is string => typeof item === "string"),
+    );
   } catch {
     return new Set();
   }
@@ -209,10 +211,7 @@ export function ProjectsView(props: Props) {
     }
   }
 
-  async function loadProjectWorktrees(
-    project: ProjectView,
-    withStats = true,
-  ) {
+  async function loadProjectWorktrees(project: ProjectView, withStats = true) {
     if (!project.exists) return;
     const existing = untrack(() => worktreesByProject().get(project.id));
     updateProjectWorktrees(project.id, {
@@ -598,9 +597,7 @@ export function ProjectsView(props: Props) {
                         >
                           <Icon
                             icon={
-                              isExpanded()
-                                ? ArrowDown01Icon
-                                : ArrowRight01Icon
+                              isExpanded() ? ArrowDown01Icon : ArrowRight01Icon
                             }
                             size={12}
                             strokeWidth={1.75}
@@ -835,7 +832,9 @@ export function ProjectsView(props: Props) {
                                         strokeWidth={1.75}
                                         class="shrink-0 text-muted-foreground"
                                       />
-                                      <span class="truncate">{row().label}</span>
+                                      <span class="truncate">
+                                        {row().label}
+                                      </span>
                                       <Show when={dirty()}>
                                         <span
                                           role="img"
@@ -897,9 +896,7 @@ export function ProjectsView(props: Props) {
                             </For>
 
                             <Show
-                              when={
-                                (worktreeState()?.archived.length ?? 0) > 0
-                              }
+                              when={(worktreeState()?.archived.length ?? 0) > 0}
                             >
                               <div class="mt-1 flex flex-col gap-0.5 pt-1">
                                 <span class="px-1.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
@@ -914,7 +911,9 @@ export function ProjectsView(props: Props) {
                                       busyKey() === `restore:${task().id}`;
                                     return (
                                       <div class="flex h-6 items-center justify-between gap-1.5 rounded-md px-1.5 text-[11px] text-muted-foreground">
-                                        <span class="truncate">{task().name}</span>
+                                        <span class="truncate">
+                                          {task().name}
+                                        </span>
                                         <button
                                           type="button"
                                           disabled={restoring()}
@@ -965,7 +964,8 @@ export function ProjectsView(props: Props) {
               workspace={null}
               onOpenTerminal={(path) => {
                 const projectId = project().id;
-                const label = path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+                const label =
+                  path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
                 setWorktreesDialogProject(null);
                 void openWorktreeSpace(projectId, label, path).catch(report);
               }}

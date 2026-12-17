@@ -240,7 +240,11 @@ export function CloneProjectDialog(props: CloneProjectDialogProps) {
             disabled={cancelling()}
             onClick={handleCancelClick}
           >
-            {cloning() ? (cancelling() ? "Cancelling..." : "Cancel clone") : "Cancel"}
+            {cloning()
+              ? cancelling()
+                ? "Cancelling..."
+                : "Cancel clone"
+              : "Cancel"}
           </Button>
           <Button
             type="submit"

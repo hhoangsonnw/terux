@@ -1038,7 +1038,9 @@ export function App(props: {
             visible={p.visible}
             spaces={workspace()?.spaces ?? []}
             activeSpaceId={meta()?.id ?? null}
-            onCloseSpace={(spaceId) => close.request({ kind: "space", spaceId })}
+            onCloseSpace={(spaceId) =>
+              close.request({ kind: "space", spaceId })
+            }
             onError={reportError}
           />
         </Loading>

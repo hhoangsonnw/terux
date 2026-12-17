@@ -102,7 +102,10 @@ describe("ProjectsView", () => {
   it("renders empty state and adds a local repository folder", async () => {
     const projectList = vi
       .spyOn(commands, "projectList")
-      .mockResolvedValueOnce({ projects: [], cloneDir: "/Users/dev/Terux/Projects" })
+      .mockResolvedValueOnce({
+        projects: [],
+        cloneDir: "/Users/dev/Terux/Projects",
+      })
       .mockResolvedValueOnce({
         projects: [sampleProject],
         cloneDir: "/Users/dev/Terux/Projects",
@@ -154,7 +157,13 @@ describe("ProjectsView", () => {
     vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([activeTask]);
     vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([
       { path: "/repos/terux", files: 2, added: 5, removed: 1, error: null },
-      { path: "/worktrees/feat-x", files: 0, added: 0, removed: 0, error: null },
+      {
+        path: "/worktrees/feat-x",
+        files: 0,
+        added: 0,
+        removed: 0,
+        error: null,
+      },
     ]);
 
     const archiveSpy = vi
@@ -252,7 +261,9 @@ describe("ProjectsView", () => {
     fireEvent.click(ui.getByRole("button", { name: "Archive" }));
     const dialog = await screen.findByRole("alertdialog");
     expect(within(dialog).getByText(/Blocked \(2 modified files/)).toBeTruthy();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Force archive" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Force archive" }),
+    );
 
     await vi.waitFor(() => {
       expect(archiveSpy).toHaveBeenNthCalledWith(

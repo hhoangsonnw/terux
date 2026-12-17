@@ -15,7 +15,9 @@ export function groupSpaces(
   spaces: readonly SpaceMeta_Serialize[],
   projects: readonly ProjectRef[],
 ): SpaceGroup[] {
-  const namesById = new Map(projects.map((project) => [project.id, project.name]));
+  const namesById = new Map(
+    projects.map((project) => [project.id, project.name]),
+  );
   const loose: SpaceMeta_Serialize[] = [];
   const projectGroups: SpaceGroup[] = [];
   const indexByProjectId = new Map<string, number>();

@@ -225,7 +225,13 @@ it("renders inactive topic tabs on expansion and dispatches cross-space drops", 
 it("groups spaces by project and renders project group headers", async () => {
   vi.mocked(commands.projectList).mockResolvedValueOnce({
     projects: [
-      { id: "p-terux", name: "Terux", root: "/repos/terux", addedAt: 1, exists: true },
+      {
+        id: "p-terux",
+        name: "Terux",
+        root: "/repos/terux",
+        addedAt: 1,
+        exists: true,
+      },
     ],
     cloneDir: "/Users/dev/Terux/Projects",
   });

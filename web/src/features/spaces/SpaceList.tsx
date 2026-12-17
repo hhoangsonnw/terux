@@ -276,182 +276,193 @@ export default function SpaceList(props: {
                   </Show>
                   <For each={group().spaces} keyed={(space) => space.id}>
                     {(space) => {
-                const id = untrack(() => space().id);
-                const isActive = () => state.activeId === id;
-                const expanded = () => props.expanded().has(id);
-                const isEditing = () => editing() === id;
-                const line = () => edgeFor(drop(), "space", id);
-                const moveTarget = () =>
-                  drop()?.kind === "into" && drop()?.id === id;
-                const highlight = () =>
-                  dragging()?.kind === "space" && dragging()?.id === id;
-                return (
-                  <ConnectedSpace
-                    id={id}
-                    view={isActive() ? state.activeView : undefined}
-                  >
-                    {(tabs) => (
-                      <div class={["relative", highlight() && "opacity-50"]}>
-                        <Show when={line()}>
-                          {(edge) => <DropLine edge={edge()} />}
-                        </Show>
-                        <div
-                          data-drop="space"
-                          data-space-id={id}
-                          class={[
-                            "group relative flex select-none items-center gap-1.5 rounded-md px-1.5 py-1.5 transition-colors",
-                            moveTarget()
-                              ? "bg-primary/10 ring-1 ring-inset ring-primary/40"
-                              : isActive()
-                                ? "bg-accent"
-                                : "hover:bg-accent/50",
-                          ]}
+                      const id = untrack(() => space().id);
+                      const isActive = () => state.activeId === id;
+                      const expanded = () => props.expanded().has(id);
+                      const isEditing = () => editing() === id;
+                      const line = () => edgeFor(drop(), "space", id);
+                      const moveTarget = () =>
+                        drop()?.kind === "into" && drop()?.id === id;
+                      const highlight = () =>
+                        dragging()?.kind === "space" && dragging()?.id === id;
+                      return (
+                        <ConnectedSpace
+                          id={id}
+                          view={isActive() ? state.activeView : undefined}
                         >
-                          <button
-                            type="button"
-                            aria-label={expanded() ? "Collapse" : "Expand"}
-                            aria-expanded={expanded() ? "true" : "false"}
-                            class="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground/60 hover:text-foreground"
-                            onClick={() => props.toggle(id)}
-                          >
-                            <Icon
-                              icon={
-                                expanded() ? ArrowDown01Icon : ArrowRight01Icon
-                              }
-                              size={13}
-                              strokeWidth={2}
-                            />
-                          </button>
-                          <SpaceAvatar space={space()} active={isActive()} />
-                          <Show
-                            when={isEditing()}
-                            fallback={
-                              <button
-                                type="button"
-                                aria-current={isActive() ? "true" : undefined}
-                                class="min-w-0 flex-1 cursor-pointer truncate rounded text-left text-xs font-medium text-foreground outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-                                onPointerDown={(event) =>
-                                  start(event, { kind: "space", id })
-                                }
-                                onPointerMove={move}
-                                onPointerUp={(event) =>
-                                  finish(event, () => setActive(id))
-                                }
-                                onPointerCancel={finish}
-                                onLostPointerCapture={finish}
-                                onClick={(event) => {
-                                  if (event.detail === 0) setActive(id);
-                                }}
+                          {(tabs) => (
+                            <div
+                              class={["relative", highlight() && "opacity-50"]}
+                            >
+                              <Show when={line()}>
+                                {(edge) => <DropLine edge={edge()} />}
+                              </Show>
+                              <div
+                                data-drop="space"
+                                data-space-id={id}
+                                class={[
+                                  "group relative flex select-none items-center gap-1.5 rounded-md px-1.5 py-1.5 transition-colors",
+                                  moveTarget()
+                                    ? "bg-primary/10 ring-1 ring-inset ring-primary/40"
+                                    : isActive()
+                                      ? "bg-accent"
+                                      : "hover:bg-accent/50",
+                                ]}
                               >
-                                {space().name}
-                              </button>
-                            }
-                          >
-                            <InlineRename
-                              initial={space().name}
-                              label="Rename space"
-                              class="ml-0.5 flex-1"
-                              onCommit={(name) => {
-                                if (name)
-                                  void workspaceAction({
-                                    kind: "renameSpace",
-                                    spaceId: id,
-                                    name,
-                                  });
-                                setEditing(undefined);
-                              }}
-                              onCancel={() => setEditing(undefined)}
-                            />
-                          </Show>
-                          <Show when={!isEditing()}>
-                            <span class="shrink-0 px-1 text-[10px] tabular-nums text-muted-foreground/50 group-focus-within:hidden group-hover:hidden">
-                              {tabs().length}
-                            </span>
-                            <div class="hidden shrink-0 items-center gap-0.5 group-focus-within:flex group-hover:flex">
-                              <RowAction
-                                icon={PencilEdit02Icon}
-                                label="Rename space"
-                                onClick={() => setEditing(id)}
-                              />
-                              <RowAction
-                                icon={PlusSignIcon}
-                                label="New tab"
-                                onClick={() =>
-                                  void workspaceAction({
-                                    kind: "openTab",
-                                    spaceId: id,
-                                    activate: false,
-                                    tab: {
-                                      kind: "terminal",
-                                      cwd: space().root,
-                                      blocks: false,
-                                      private: false,
-                                    },
-                                  })
-                                }
-                              />
-                              <Show when={state.spaces.length > 1}>
-                                <RowAction
-                                  icon={Delete02Icon}
-                                  label="Delete space"
-                                  destructive
-                                  onClick={() =>
-                                    state.onClose({
-                                      kind: "space",
-                                      spaceId: id,
-                                    })
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    expanded() ? "Collapse" : "Expand"
                                   }
+                                  aria-expanded={expanded() ? "true" : "false"}
+                                  class="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground/60 hover:text-foreground"
+                                  onClick={() => props.toggle(id)}
+                                >
+                                  <Icon
+                                    icon={
+                                      expanded()
+                                        ? ArrowDown01Icon
+                                        : ArrowRight01Icon
+                                    }
+                                    size={13}
+                                    strokeWidth={2}
+                                  />
+                                </button>
+                                <SpaceAvatar
+                                  space={space()}
+                                  active={isActive()}
                                 />
+                                <Show
+                                  when={isEditing()}
+                                  fallback={
+                                    <button
+                                      type="button"
+                                      aria-current={
+                                        isActive() ? "true" : undefined
+                                      }
+                                      class="min-w-0 flex-1 cursor-pointer truncate rounded text-left text-xs font-medium text-foreground outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                                      onPointerDown={(event) =>
+                                        start(event, { kind: "space", id })
+                                      }
+                                      onPointerMove={move}
+                                      onPointerUp={(event) =>
+                                        finish(event, () => setActive(id))
+                                      }
+                                      onPointerCancel={finish}
+                                      onLostPointerCapture={finish}
+                                      onClick={(event) => {
+                                        if (event.detail === 0) setActive(id);
+                                      }}
+                                    >
+                                      {space().name}
+                                    </button>
+                                  }
+                                >
+                                  <InlineRename
+                                    initial={space().name}
+                                    label="Rename space"
+                                    class="ml-0.5 flex-1"
+                                    onCommit={(name) => {
+                                      if (name)
+                                        void workspaceAction({
+                                          kind: "renameSpace",
+                                          spaceId: id,
+                                          name,
+                                        });
+                                      setEditing(undefined);
+                                    }}
+                                    onCancel={() => setEditing(undefined)}
+                                  />
+                                </Show>
+                                <Show when={!isEditing()}>
+                                  <span class="shrink-0 px-1 text-[10px] tabular-nums text-muted-foreground/50 group-focus-within:hidden group-hover:hidden">
+                                    {tabs().length}
+                                  </span>
+                                  <div class="hidden shrink-0 items-center gap-0.5 group-focus-within:flex group-hover:flex">
+                                    <RowAction
+                                      icon={PencilEdit02Icon}
+                                      label="Rename space"
+                                      onClick={() => setEditing(id)}
+                                    />
+                                    <RowAction
+                                      icon={PlusSignIcon}
+                                      label="New tab"
+                                      onClick={() =>
+                                        void workspaceAction({
+                                          kind: "openTab",
+                                          spaceId: id,
+                                          activate: false,
+                                          tab: {
+                                            kind: "terminal",
+                                            cwd: space().root,
+                                            blocks: false,
+                                            private: false,
+                                          },
+                                        })
+                                      }
+                                    />
+                                    <Show when={state.spaces.length > 1}>
+                                      <RowAction
+                                        icon={Delete02Icon}
+                                        label="Delete space"
+                                        destructive
+                                        onClick={() =>
+                                          state.onClose({
+                                            kind: "space",
+                                            spaceId: id,
+                                          })
+                                        }
+                                      />
+                                    </Show>
+                                  </div>
+                                </Show>
+                              </div>
+                              <Show when={expanded()}>
+                                <div
+                                  class="flex flex-col gap-px py-0.5 pl-10 pr-0.5"
+                                  data-drop="space"
+                                  data-space-id={id}
+                                >
+                                  <For each={tabs()} keyed={(tab) => tab.id}>
+                                    {(tab) => (
+                                      <TabRow
+                                        tab={tab()}
+                                        agents={state.agents}
+                                        dragging={dragging()}
+                                        drop={drop()}
+                                        onStart={(event) =>
+                                          start(event, {
+                                            kind: "tab",
+                                            id: tab().id,
+                                            spaceId: id,
+                                          })
+                                        }
+                                        onMove={move}
+                                        onEnd={finish}
+                                        onJump={() => jumpTo(tab().id)}
+                                        onClose={() =>
+                                          state.onClose({
+                                            kind: "tab",
+                                            tabId: tab().id,
+                                          })
+                                        }
+                                      />
+                                    )}
+                                  </For>
+                                  <Show when={tabs().length === 0}>
+                                    <span class="px-2 py-1 text-[10.5px] text-muted-foreground/50">
+                                      {dragging()?.kind === "tab"
+                                        ? "Drop to move here"
+                                        : "No tabs"}
+                                    </span>
+                                  </Show>
+                                </div>
                               </Show>
                             </div>
-                          </Show>
-                        </div>
-                        <Show when={expanded()}>
-                          <div
-                            class="flex flex-col gap-px py-0.5 pl-10 pr-0.5"
-                            data-drop="space"
-                            data-space-id={id}
-                          >
-                            <For each={tabs()} keyed={(tab) => tab.id}>
-                              {(tab) => (
-                                <TabRow
-                                  tab={tab()}
-                                  agents={state.agents}
-                                  dragging={dragging()}
-                                  drop={drop()}
-                                  onStart={(event) =>
-                                    start(event, {
-                                      kind: "tab",
-                                      id: tab().id,
-                                      spaceId: id,
-                                    })
-                                  }
-                                  onMove={move}
-                                  onEnd={finish}
-                                  onJump={() => jumpTo(tab().id)}
-                                  onClose={() =>
-                                    state.onClose({
-                                      kind: "tab",
-                                      tabId: tab().id,
-                                    })
-                                  }
-                                />
-                              )}
-                            </For>
-                            <Show when={tabs().length === 0}>
-                              <span class="px-2 py-1 text-[10.5px] text-muted-foreground/50">
-                                {dragging()?.kind === "tab"
-                                  ? "Drop to move here"
-                                  : "No tabs"}
-                              </span>
-                            </Show>
-                          </div>
-                        </Show>
-                      </div>
-                    )}
-                  </ConnectedSpace>
-                );
-              }}
+                          )}
+                        </ConnectedSpace>
+                      );
+                    }}
                   </For>
                 </div>
               )}
