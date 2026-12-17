@@ -8,7 +8,7 @@ use shared_child::SharedChild;
 use tauri::ipc::{Channel, Response};
 use tauri::Manager;
 
-use super::framing::{encode_frame, FrameDecoder};
+use terax_lsp_codec::{encode_frame_into, FrameDecoder, LspRouter, RouteAction};
 
 const READ_BUF: usize = 32 * 1024;
 const STDERR_LINE_CAP: usize = 512;
@@ -61,16 +61,46 @@ pub struct LspSession {
     job: Mutex<Option<crate::modules::proc::job::ProcessJob>>,
     child: Arc<SharedChild>,
     stdin: Mutex<Option<ChildStdin>>,
+    router: Option<Arc<LspRouter>>,
 }
 
 impl LspSession {
-    pub fn write_message(&self, payload: &str) -> Result<(), String> {
+    fn write_frame(&self, payload: &str) -> Result<(), String> {
+        let mut frame = Vec::new();
+        encode_frame_into(payload, &mut frame);
         let mut guard = self.stdin.lock().unwrap();
         let stdin = guard.as_mut().ok_or("lsp session stdin closed")?;
         stdin
-            .write_all(&encode_frame(payload))
+            .write_all(&frame)
             .and_then(|_| stdin.flush())
             .map_err(|e| format!("lsp write failed: {e}"))
+    }
+
+    pub fn write_message(&self, payload: &str) -> Result<(), String> {
+        if let Some(router) = &self.router {
+            router.observe_outbound(payload);
+        }
+        self.write_frame(payload)
+    }
+
+    fn dispatch_incoming_frame<F>(&self, id: u32, msg: &str, forward: &mut F) -> bool
+    where
+        F: FnMut(&str) -> bool,
+    {
+        if let Some(router) = &self.router {
+            match router.route_incoming(msg) {
+                RouteAction::Drop => true,
+                RouteAction::Reply(reply) => {
+                    if let Err(e) = self.write_frame(&reply) {
+                        log::debug!("lsp id={id}: server-request reply failed: {e}");
+                    }
+                    true
+                }
+                RouteAction::Forward => forward(msg),
+            }
+        } else {
+            forward(msg)
+        }
     }
 
     // Servers fork helpers (cargo check, rustc, proc-macro hosts); killing
@@ -122,6 +152,7 @@ pub fn spawn(
     extra_env: &std::collections::HashMap<String, String>,
     root: &std::path::Path,
     max_rss_mb: Option<u64>,
+    native_filter: bool,
     on_message: Channel<Response>,
     on_exit: Channel<LspExit>,
 ) -> Result<Arc<LspSession>, String> {
@@ -179,31 +210,41 @@ pub fn spawn(
         job: Mutex::new(job),
         child: child.clone(),
         stdin: Mutex::new(Some(stdin)),
+        router: native_filter.then(|| Arc::new(LspRouter::new())),
     });
 
     let session_reader = session.clone();
     let reader_thread = spawn_thread(format!("terax-lsp-reader-{id}"), move || {
         let mut decoder = FrameDecoder::default();
         let mut buf = [0u8; READ_BUF];
+        let mut aborted = false;
         loop {
             match stdout.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => match decoder.push(&buf[..n]) {
-                    Ok(messages) => {
-                        for msg in messages {
-                            if on_message.send(Response::new(msg.into_bytes())).is_err() {
+                Ok(n) => {
+                    let result = decoder.decode_each(&buf[..n], |msg| {
+                        session_reader.dispatch_incoming_frame(id, msg, &mut |forward_msg| {
+                            if on_message
+                                .send(Response::new(forward_msg.as_bytes().to_vec()))
+                                .is_err()
+                            {
                                 log::info!("lsp id={id}: channel closed; killing server");
                                 session_reader.kill();
-                                return;
+                                aborted = true;
+                                return false;
                             }
-                        }
+                            true
+                        })
+                    });
+                    if aborted {
+                        return;
                     }
-                    Err(e) => {
+                    if let Err(e) = result {
                         log::error!("lsp id={id}: {e}; killing server");
                         session_reader.kill();
                         return;
                     }
-                },
+                }
                 Err(e) => {
                     log::debug!("lsp id={id} stdout ended: {e}");
                     break;
@@ -325,7 +366,75 @@ mod tests {
         LspSession {
             child,
             stdin: Mutex::new(stdin),
+            router: None,
         }
+    }
+
+    fn filtered_session(child: Arc<SharedChild>, stdin: Option<ChildStdin>) -> LspSession {
+        LspSession {
+            child,
+            stdin: Mutex::new(stdin),
+            router: Some(Arc::new(LspRouter::new())),
+        }
+    }
+
+    #[test]
+    fn native_router_answers_server_requests_and_filters_notifications() {
+        let mut cmd = Command::new("/bin/cat");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let child = Arc::new(SharedChild::spawn(&mut cmd).expect("spawn"));
+        let stdin = child.take_stdin();
+        let mut stdout = child.take_stdout().expect("stdout");
+        let session = filtered_session(child.clone(), stdin);
+
+        let mut forwarded = Vec::new();
+        let req = r#"{"jsonrpc":"2.0","id":0,"method":"workspace/configuration","params":{"items":[{"section":"rust"}]}}"#;
+        let progress = r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":1}}"#;
+        let closed_diag = r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///closed.rs","diagnostics":[]}}"#;
+        let open_diag = r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///open.rs","diagnostics":[]}}"#;
+
+        session
+            .write_message(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///open.rs","languageId":"rust","version":0,"text":"fn f(){}"}}}"#)
+            .unwrap();
+
+        for msg in [req, progress, closed_diag, open_diag] {
+            session.dispatch_incoming_frame(1, msg, &mut |f| {
+                forwarded.push(f.to_owned());
+                true
+            });
+        }
+        assert_eq!(forwarded, vec![open_diag]);
+
+        // Close stdin so `/bin/cat` exits and flushes both outbound frames to stdout.
+        *session.stdin.lock().unwrap() = None;
+        let mut echoed = Vec::new();
+        stdout.read_to_end(&mut echoed).unwrap();
+        let _ = child.wait();
+
+        let mut dec = FrameDecoder::default();
+        let frames = dec.push(&echoed).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1], r#"{"jsonrpc":"2.0","id":0,"result":[null]}"#);
+    }
+
+    #[test]
+    fn fallback_mode_forwards_all_frames_without_replying_natively() {
+        let mut cmd = Command::new("/bin/cat");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+        let child = Arc::new(SharedChild::spawn(&mut cmd).expect("spawn"));
+        let session = dummy_session(child.clone(), child.take_stdin());
+
+        let req = r#"{"jsonrpc":"2.0","id":0,"method":"workspace/configuration","params":{"items":[]}}"#;
+        let progress = r#"{"jsonrpc":"2.0","method":"$/progress","params":{}}"#;
+        let mut forwarded = Vec::new();
+        for msg in [req, progress] {
+            session.dispatch_incoming_frame(1, msg, &mut |f| {
+                forwarded.push(f.to_owned());
+                true
+            });
+        }
+        assert_eq!(forwarded, vec![req, progress]);
+        session.kill_and_wait().unwrap();
     }
 
     #[test]

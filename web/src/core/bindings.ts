@@ -1670,6 +1670,8 @@ export type Node_Deserialize = {
 	children?: string[] | null,
 	error?: string | null,
 	gitStatus?: GitCode | null,
+	icon?: string | null,
+	iconOpen?: string | null,
 };
 
 export type Node_Serialize = {
@@ -1677,6 +1679,8 @@ export type Node_Serialize = {
 	children: string[] | null,
 	error: string | null,
 	gitStatus: GitCode | null,
+	icon?: string,
+	iconOpen?: string,
 };
 
 export type NotificationDelivery = "native" | "toast" | "bell";

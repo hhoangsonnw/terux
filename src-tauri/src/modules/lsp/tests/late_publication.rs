@@ -14,6 +14,7 @@ fn closing_owner_during_start_kills_late_publication() {
         Arc::new(LspSession {
             child: child.clone(),
             stdin: Mutex::new(None),
+            router: None,
         }),
     );
 

@@ -15,12 +15,13 @@ members = [
     "crates/terax-control-protocol",
     "crates/terax-frame-meta",
     "crates/terax-glyphs",
+    "crates/terax-lsp-codec",
     "crates/terax-markdown",
     "crates/terax-state",
     "crates/terax-vt",
     "crates/terax-vt-sys",
 ]
-default-members = [".", "crates/terax-ai", "crates/terax-block-search", "crates/terax-cli", "crates/terax-control-protocol", "crates/terax-frame-meta", "crates/terax-glyphs", "crates/terax-markdown", "crates/terax-state"]
+default-members = [".", "crates/terax-ai", "crates/terax-block-search", "crates/terax-cli", "crates/terax-control-protocol", "crates/terax-frame-meta", "crates/terax-glyphs", "crates/terax-lsp-codec", "crates/terax-markdown", "crates/terax-state"]
 resolver = "2"
 
 [workspace.package]
@@ -69,6 +70,7 @@ terax-ai = { path = "crates/terax-ai" }
 terax-block-search = { path = "crates/terax-block-search" }
 terax-control-protocol = { path = "crates/terax-control-protocol", features = ["specta"] }
 terax-frame-meta = { path = "crates/terax-frame-meta" }
+terax-lsp-codec = { path = "crates/terax-lsp-codec" }
 terax-markdown = { path = "crates/terax-markdown", features = ["specta"] }
 terax-state = { path = "crates/terax-state" }
 terax-vt = { path = "crates/terax-vt", optional = true }

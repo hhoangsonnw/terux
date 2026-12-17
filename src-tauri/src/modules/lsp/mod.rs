@@ -14,6 +14,13 @@ use session::LspSession;
 
 const MAX_SESSIONS_PER_PRESET: usize = 4;
 
+fn native_filter_env_enabled() -> bool {
+    !matches!(
+        std::env::var("TERAX_LSP_NATIVE_FILTER").as_deref(),
+        Ok("0" | "false" | "off")
+    )
+}
+
 struct Identity {
     preset: String,
     root: std::path::PathBuf,
@@ -194,6 +201,7 @@ pub async fn lsp_spawn(
     preset_id: Option<String>,
     max_rss_mb: Option<u64>,
     workspace: Option<WorkspaceEnv>,
+    native_filter: Option<bool>,
     on_message: Channel<Response>,
     on_exit: Channel<session::LspExit>,
 ) -> Result<u32, String> {
@@ -210,6 +218,7 @@ pub async fn lsp_spawn(
         root: root.clone(),
     });
     state.reserve(id, window.label().to_owned(), identity)?;
+    let use_native_filter = native_filter.unwrap_or(true) && native_filter_env_enabled();
     let spawn_log = format!("cmd={command} root={}", root.display());
     let result = tauri::async_runtime::spawn_blocking(move || {
         let binary = env::resolve_binary(&command)
@@ -223,6 +232,7 @@ pub async fn lsp_spawn(
             &extra_env,
             &root,
             max_rss_mb,
+            use_native_filter,
             on_message,
             on_exit,
         )?;

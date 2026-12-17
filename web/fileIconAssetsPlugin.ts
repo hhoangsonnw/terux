@@ -11,6 +11,7 @@ import {
 import { folderNames } from "./src/core/file-icons/folderIcons.ts";
 
 const virtualId = "virtual:terax-file-icon-assets";
+const virtualDirId = "virtual:terax-file-icon-dir";
 const sourcePath = createRequire(import.meta.url).resolve(
   "@iconify-json/catppuccin/icons.json",
 );
@@ -24,6 +25,7 @@ type IconSet = {
 
 export function fileIconAssetsPlugin(): Plugin {
   const resolvedId = `\0${virtualId}`;
+  const resolvedDirId = `\0${virtualDirId}`;
   const source = readFileSync(sourcePath, "utf8");
   const {
     icons,
@@ -102,8 +104,12 @@ export function fileIconAssetsPlugin(): Plugin {
     name: "terax-file-icon-assets",
     resolveId(id) {
       if (id === virtualId) return resolvedId;
+      if (id === virtualDirId) return resolvedDirId;
     },
     load(id) {
+      if (id === resolvedDirId) {
+        return `export const directory = import.meta.env.BASE_URL + ${JSON.stringify(directory)};`;
+      }
       if (id !== resolvedId) return;
       return metadata;
     },

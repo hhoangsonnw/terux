@@ -5013,6 +5013,7 @@ dependencies = [
  "terax-cli",
  "terax-control-protocol",
  "terax-frame-meta",
+ "terax-lsp-codec",
  "terax-markdown",
  "terax-state",
  "terax-vt",
@@ -5084,6 +5085,15 @@ dependencies = [
 [[package]]
 name = "terax-glyphs"
 version = "0.9.0"
+
+[[package]]
+name = "terax-lsp-codec"
+version = "0.9.0"
+dependencies = [
+ "memchr",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "terax-markdown"

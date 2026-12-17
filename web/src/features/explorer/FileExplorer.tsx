@@ -944,12 +944,24 @@ function Explorer(props: Props & { scope: Scope }) {
         : "";
     };
 
+    const entryNode = () => (row.kind === "entry" ? node(row.path) : undefined);
     const icon = () => (
       <Show
         when={directory()}
-        fallback={<FileIcon name={name()} class="size-4 shrink-0" />}
+        fallback={
+          <FileIcon
+            name={name()}
+            icon={entryNode()?.icon}
+            class="size-4 shrink-0"
+          />
+        }
       >
-        <FolderIcon name={name()} expanded={open()} class="size-4 shrink-0" />
+        <FolderIcon
+          name={name()}
+          expanded={open()}
+          icon={open() ? entryNode()?.iconOpen : entryNode()?.icon}
+          class="size-4 shrink-0"
+        />
       </Show>
     );
     return (

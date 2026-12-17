@@ -1,4 +1,6 @@
 mod git;
+mod icon_tables;
+mod icons;
 mod path;
 mod planner;
 mod sort;
@@ -11,6 +13,7 @@ use specta::Type;
 use crate::Entities;
 
 pub use git::{build_status_map, repo_relative_path, status_code, GitCode};
+pub use icons::{resolve_entry_icons, resolve_file_icon, resolve_folder_icon};
 pub use path::{basename, exclude_nested_sources, join_path, parent_dir, plan_rename, relative_to};
 pub use planner::{
     move_target, paste_target_dir, plan_batch_move, relative_path_for_copy, MoveItem,
@@ -42,6 +45,12 @@ pub struct Node {
     pub children: Option<Vec<String>>,
     pub error: Option<String>,
     pub git_status: Option<GitCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub icon: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub icon_open: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, Type)]
@@ -197,6 +206,9 @@ impl Explorer {
                     || existing.gitignored != entry.gitignored
             });
             if changed {
+                let (icon, icon_open) = icons::resolve_entry_icons(&entry.name, entry.kind);
+                node.icon = Some(icon);
+                node.icon_open = icon_open;
                 node.entry = Some(entry);
             }
             if changed || node.git_status != status {

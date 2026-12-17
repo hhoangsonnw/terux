@@ -1,3 +1,7 @@
+declare module "virtual:terax-file-icon-dir" {
+  export const directory: string;
+}
+
 declare module "virtual:terax-file-icon-assets" {
   export const directory: string;
   export const files: readonly [

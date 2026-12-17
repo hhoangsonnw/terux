@@ -303,6 +303,38 @@ fn metadata_only_edits_do_not_change_the_tree_snapshot() {
     assert!(delta.upsert.is_empty() && delta.remove.is_empty());
 }
 
+#[test]
+fn resolves_file_and_folder_icons_and_attaches_to_nodes() {
+    assert_eq!(resolve_file_icon("a.ts"), "typescript");
+    assert_eq!(resolve_file_icon("component.test.tsx"), "typescript-test");
+    assert_ne!(
+        resolve_file_icon("component.test.tsx"),
+        resolve_file_icon("component.tsx")
+    );
+    assert_eq!(resolve_file_icon("POM.XML"), "apache");
+    assert_eq!(resolve_file_icon("constructor"), "file");
+    assert_eq!(resolve_file_icon("mystery.qzxwv"), "file");
+
+    let (closed, open) = resolve_folder_icon("src");
+    assert_eq!((closed, open), ("folder-src", "folder-src-open"));
+    assert_eq!(resolve_folder_icon("qzxwv-dir"), ("folder", "folder-open"));
+
+    let mut tree = Explorer::new("/repo".into(), Preferences::default());
+    let mut delta = Entities::default();
+    tree.reconcile(
+        "/repo",
+        Ok(vec![
+            entry("src", EntryKind::Dir),
+            entry("Dockerfile", EntryKind::File),
+        ]),
+        &mut delta,
+    );
+    assert_eq!(delta.upsert["/repo/src"]["icon"], "folder-src");
+    assert_eq!(delta.upsert["/repo/src"]["iconOpen"], "folder-src-open");
+    assert_ne!(delta.upsert["/repo/Dockerfile"]["icon"], "file");
+    assert!(delta.upsert["/repo/Dockerfile"].get("iconOpen").is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn git_status_keeps_unix_backslashes_distinct_from_separators() {
