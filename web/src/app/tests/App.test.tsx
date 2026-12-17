@@ -71,6 +71,9 @@ vi.mock("@/core/commands", () => ({
     ptySetBroadcast: vi.fn(async (ids: number[]) => ids),
     windowNew: vi.fn(async () => null),
     windowToggleQuickTerminal: vi.fn(async () => true),
+    sshListHosts: vi.fn(async () => []),
+    sshSaveHost: vi.fn(async () => []),
+    sshDeleteHost: vi.fn(async () => []),
     fsReplaceInFiles: vi.fn(async () => ({
       files: [],
       totalMatches: 0,

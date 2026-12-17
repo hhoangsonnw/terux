@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::pane::{equal_ratios, normalized_ratios, SplitDir};
+use super::pane::{SplitDir, equal_ratios, normalized_ratios};
 use super::{
-    PaneNode, Space, SpaceMeta, Tab, TabId, TabKind, TerminalTab, Workspace, WorkspaceEnv,
-    WorkspaceError, DEFAULT_SPACE_ID,
+    DEFAULT_SPACE_ID, PaneNode, Space, SpaceMeta, Tab, TabId, TabKind, TerminalTab, Workspace,
+    WorkspaceEnv, WorkspaceError,
 };
 
 pub const WORKSPACE_STORE_NAME: &str = "terax-spaces.json";
@@ -452,7 +452,7 @@ fn fresh_tab_cwd(
 ) -> Option<String> {
     restored_home.or_else(|| match env {
         WorkspaceEnv::Local => launch_dir.or(home),
-        WorkspaceEnv::Wsl { .. } => None,
+        WorkspaceEnv::Wsl { .. } | WorkspaceEnv::Ssh { .. } => None,
     })
 }
 

@@ -136,6 +136,7 @@ fn workspace_key(workspace: &WorkspaceEnv) -> Option<String> {
     match workspace {
         WorkspaceEnv::Local => None,
         WorkspaceEnv::Wsl { distro } => Some(distro.clone()),
+        WorkspaceEnv::Ssh { host, .. } => Some(format!("ssh:{host}")),
     }
 }
 
@@ -828,6 +829,7 @@ pub async fn scm_set_target(
                 let scope = match &repo.workspace {
                     WorkspaceEnv::Local => "local".to_owned(),
                     WorkspaceEnv::Wsl { distro } => format!("wsl:{distro}"),
+                    WorkspaceEnv::Ssh { host, user, port } => format!("ssh:{user}:{host}:{port}"),
                 };
                 if scope != workspace_key {
                     return Err("SCM repository is in a different workspace".into());

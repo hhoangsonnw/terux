@@ -278,6 +278,18 @@ fn same_workspace(a: &WorkspaceEnv, b: &WorkspaceEnv) -> bool {
     match (a, b) {
         (WorkspaceEnv::Local, WorkspaceEnv::Local) => true,
         (WorkspaceEnv::Wsl { distro: a }, WorkspaceEnv::Wsl { distro: b }) => a == b,
+        (
+            WorkspaceEnv::Ssh {
+                host: ha,
+                user: ua,
+                port: pa,
+            },
+            WorkspaceEnv::Ssh {
+                host: hb,
+                user: ub,
+                port: pb,
+            },
+        ) => ha == hb && ua == ub && pa == pb,
         _ => false,
     }
 }

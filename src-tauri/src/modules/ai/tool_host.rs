@@ -174,6 +174,7 @@ impl NativeToolHost {
         match &self.workspace {
             WorkspaceEnv::Local => "local".into(),
             WorkspaceEnv::Wsl { distro } => format!("wsl\x00{distro}"),
+            WorkspaceEnv::Ssh { host, user, port } => format!("ssh\x00{user}\x00{host}\x00{port}"),
         }
     }
 

@@ -36,11 +36,13 @@ fn launch(cwd: &str) -> BootOptions {
 fn legacy_fixtures_restore_without_format_loss() {
     for bytes in [V090, MAIN] {
         let mut workspace = load_workspace(bytes).unwrap();
-        assert!(workspace
-            .spaces
-            .iter()
-            .flat_map(|space| &space.tabs)
-            .all(|tab| tab.cold));
+        assert!(
+            workspace
+                .spaces
+                .iter()
+                .flat_map(|space| &space.tabs)
+                .all(|tab| tab.cold)
+        );
         assert_eq!(workspace.space_mru, [workspace.active_id.clone().unwrap()]);
         let mut expected: Value = serde_json::from_slice(bytes).unwrap();
         expected["schemaVersion"] = json!(1);
@@ -254,9 +256,11 @@ fn active_space_resolves_saved_missing_and_unknown_ids() {
         from_json(disk).spaces[0].meta.env,
         WorkspaceEnv::Wsl { .. }
     ));
-    assert!(from_json(json!({ "spaces": [], "activeId": "unknown" }))
-        .active_id
-        .is_none());
+    assert!(
+        from_json(json!({ "spaces": [], "activeId": "unknown" }))
+            .active_id
+            .is_none()
+    );
 }
 
 #[test]
@@ -460,4 +464,39 @@ fn inactive_space_saves_the_selected_id_at_its_new_position() {
     let local = &restored.spaces[0];
     assert!(matches!(local.tabs[0].kind, TabKind::Editor { .. }));
     assert_eq!(local.active_tab_id, Some(local.tabs[0].id));
+}
+
+#[test]
+fn ssh_workspace_env_round_trips_through_persistence() {
+    let mut workspace = Workspace::new();
+    workspace
+        .apply(
+            crate::workspace::WorkspaceCommand::CreateSpace {
+                name: "Prod".into(),
+                root: Some("/srv/app".into()),
+                env: WorkspaceEnv::Ssh {
+                    host: "prod.example.com".into(),
+                    user: "deploy".into(),
+                    port: 2222,
+                },
+            },
+            100.0,
+        )
+        .unwrap();
+    let disk = disk_value(&workspace);
+    let restored = from_json(disk);
+    let prod = &restored.spaces[0];
+    assert_eq!(
+        prod.meta.env,
+        WorkspaceEnv::Ssh {
+            host: "prod.example.com".into(),
+            user: "deploy".into(),
+            port: 2222,
+        }
+    );
+    assert_eq!(
+        prod.meta.env.ssh_label().as_deref(),
+        Some("deploy@prod.example.com:2222")
+    );
+    assert_eq!(prod.meta.root.as_deref(), Some("/srv/app"));
 }

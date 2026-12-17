@@ -33,6 +33,11 @@ pub(super) fn open(path: &str, workspace: &WorkspaceEnv) -> Result<File, String>
                 )
             }
         }
+        WorkspaceEnv::Ssh { .. } => {
+            return Err(
+                "Remote SSH filesystem browsing is not supported yet; use the SSH terminal".into(),
+            );
+        }
     };
     let bytes = path.as_bytes();
     if (!wsl && (bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":\\"))

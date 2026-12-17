@@ -391,11 +391,7 @@ impl PaneBounds {
     fn axes(self, horizontal: bool) -> ((f64, f64), (f64, f64)) {
         let x = (self.left, self.right);
         let y = (self.top, self.bottom);
-        if horizontal {
-            (x, y)
-        } else {
-            (y, x)
-        }
+        if horizontal { (x, y) } else { (y, x) }
     }
 }
 

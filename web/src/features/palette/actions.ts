@@ -71,6 +71,13 @@ const catalogue: Entry[] = [
     icon: DashboardSquare01Icon,
   },
   {
+    id: "ssh.connect",
+    title: "Connect to SSH host...",
+    group: "Spaces",
+    keywords: ["ssh", "remote", "server", "host", "workspace"],
+    icon: Globe02Icon,
+  },
+  {
     id: "tab.new",
     title: "New terminal",
     group: "Tabs",
@@ -254,6 +261,7 @@ type Context = {
   toggleBroadcast?(): void;
   openNewWindow?(): void;
   toggleQuickTerminal?(): void;
+  openSsh?(): void;
   saveAs?(): void;
   launchAgents?(): void;
   switchSpace(id: string): void;
@@ -305,6 +313,7 @@ export function paletteActions(ctx: Context): PaletteAction[] {
     "pane.broadcast": () => ctx.toggleBroadcast?.(),
     "window.new": () => ctx.openNewWindow?.(),
     "window.quickTerminal": () => ctx.toggleQuickTerminal?.(),
+    "ssh.connect": () => ctx.openSsh?.(),
   };
   const actions: PaletteAction[] = catalogue.map((entry) => ({
     ...entry,

@@ -348,6 +348,7 @@ fn boot(app: &AppHandle) -> Result<(), String> {
     let restored_home = match env {
         WorkspaceEnv::Local => home.clone(),
         WorkspaceEnv::Wsl { distro } => workspace::wsl_home(distro.clone()).ok(),
+        WorkspaceEnv::Ssh { .. } => None,
     };
     let registry = app.state::<workspace::WorkspaceRegistry>();
     if let Some(restored_home) = &restored_home {
@@ -477,15 +478,18 @@ pub(crate) async fn workspace_switch_environment(
                 .map(fs::to_canon)
                 .ok_or("could not resolve home directory")?,
             WorkspaceEnv::Wsl { distro } => workspace::wsl_home(distro.clone())?,
+            WorkspaceEnv::Ssh { .. } => "~".into(),
         };
         service.with_session(|s| {
             let disposed = s
                 .model
                 .switch_environment(&space_id, env.clone(), home.clone(), now())
                 .map_err(|e| format!("{e:?}"))?;
-            let _ = app
-                .state::<workspace::WorkspaceRegistry>()
-                .authorize(workspace::resolve_path(&home, &env));
+            if !env.is_ssh() {
+                let _ = app
+                    .state::<workspace::WorkspaceRegistry>()
+                    .authorize(workspace::resolve_path(&home, &env));
+            }
             let ids = s
                 .model
                 .spaces()

@@ -44,4 +44,4 @@ export type VoiceStatus = {
 	available: boolean,
 };
 
-export type WorkspaceEnv = { kind: "local" } | { kind: "wsl"; distro: string };
+export type WorkspaceEnv = { kind: "local" } | { kind: "wsl"; distro: string } | { kind: "ssh"; host: string; user: string; port: number };

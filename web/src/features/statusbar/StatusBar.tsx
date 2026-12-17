@@ -4,7 +4,6 @@ import { WorkspaceEnvSelector } from "@/features/statusbar/WorkspaceEnvSelector"
 import { Icon } from "@/ui/Icon";
 import { Kbd } from "@/ui/kbd";
 import { Alert02Icon, CancelCircleIcon } from "@hugeicons/core-free-icons";
-import { IS_WINDOWS } from "@/core/platform";
 import { type Element, lazy, Loading, Show } from "solid-js";
 
 const PrivateBadge = lazy(() => import("./PrivateBadge"));
@@ -19,6 +18,7 @@ export function StatusBar(props: {
   showHidden?: boolean;
   environment?: WorkspaceEnv | null;
   onWorkspaceChange?: (env: WorkspaceEnv) => void;
+  onOpenSsh?: () => void;
   privateActive: boolean;
   diagnostics?: Diagnostics;
   lspStatus?: Element;
@@ -30,16 +30,15 @@ export function StatusBar(props: {
   return (
     <footer class="flex h-8 shrink-0 items-center justify-between gap-3 pl-3 pr-4 text-[11px]">
       <div class="flex min-w-0 flex-1 items-center gap-2">
-        {IS_WINDOWS && (
-          <Show when={props.onWorkspaceChange}>
-            {(onSelect) => (
-              <WorkspaceEnvSelector
-                environment={props.environment}
-                onSelect={(env) => onSelect()(env)}
-              />
-            )}
-          </Show>
-        )}
+        <Show when={props.onWorkspaceChange}>
+          {(onSelect) => (
+            <WorkspaceEnvSelector
+              environment={props.environment}
+              onSelect={(env) => onSelect()(env)}
+              onOpenSsh={props.onOpenSsh}
+            />
+          )}
+        </Show>
         <CwdBreadcrumb
           cwd={props.cwd}
           filePath={props.filePath}

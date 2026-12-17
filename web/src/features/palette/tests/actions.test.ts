@@ -34,6 +34,7 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
     toggleBroadcast: vi.fn(),
     openNewWindow: vi.fn(),
     toggleQuickTerminal: vi.fn(),
+    openSsh: vi.fn(),
     newSpace: vi.fn(),
     switchSpace: vi.fn(),
     switchTab: vi.fn(),
@@ -70,6 +71,7 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
     "pane.broadcast",
     "window.new",
     "window.quickTerminal",
+    "ssh.connect",
     "tab.new",
     "git.source",
     "view.zoomReset",
@@ -84,6 +86,7 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
     ctx.toggleBroadcast,
     ctx.openNewWindow,
     ctx.toggleQuickTerminal,
+    ctx.openSsh,
     ...Object.values(ctx.handlers),
   ])
     expect(action).toHaveBeenCalledOnce();

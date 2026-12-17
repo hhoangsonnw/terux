@@ -418,6 +418,9 @@ command_group!(
         modules::window_presentation::window_presentation_state,
         modules::quick_terminal::window_new,
         modules::quick_terminal::window_toggle_quick_terminal,
+        modules::ssh::ssh_list_hosts,
+        modules::ssh::ssh_save_host,
+        modules::ssh::ssh_delete_host,
     ]
 );
 

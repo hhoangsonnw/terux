@@ -71,6 +71,7 @@ fn workspace_key(workspace: &WorkspaceEnv) -> String {
     match workspace {
         WorkspaceEnv::Local => "local".into(),
         WorkspaceEnv::Wsl { distro } => format!("wsl:{distro}"),
+        WorkspaceEnv::Ssh { host, user, port } => format!("ssh:{user}:{host}:{port}"),
     }
 }
 

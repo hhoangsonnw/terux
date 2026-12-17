@@ -36,4 +36,4 @@ export type ReadResult = { kind: "text"; content: string; size: number; mtime: n
 /**  File exceeds MAX_READ_BYTES. UI decides whether to offer "open anyway". */
 { kind: "toolarge"; size: number; limit: number };
 
-export type WorkspaceEnv = { kind: "local" } | { kind: "wsl"; distro: string };
+export type WorkspaceEnv = { kind: "local" } | { kind: "wsl"; distro: string } | { kind: "ssh"; host: string; user: string; port: number };

@@ -452,6 +452,9 @@ pub async fn fs_canonicalize(
             return match &workspace {
                 WorkspaceEnv::Wsl { distro } => canonical_wsl_path(&canon, distro),
                 WorkspaceEnv::Local => Ok(canon),
+                WorkspaceEnv::Ssh { .. } => {
+                    Err("Remote SSH filesystem operations are not supported yet".into())
+                }
             };
         }
         let p = resolve_path(&path, &workspace);

@@ -103,6 +103,10 @@ const WorkspacePalette = lazy(loadWorkspacePalette);
 const ReplaceDialog = lazy(() => import("@/features/palette/ReplaceDialog"), {
   export: "ReplaceDialog",
 });
+const SshConnectDialog = lazy(
+  () => import("@/features/spaces/SshConnectDialog"),
+  { export: "SshConnectDialog" },
+);
 const BenchBridge = __TERAX_BENCH__ ? lazy(loadBenchBridge) : null;
 
 function filePath(tab?: Tab_Serialize) {
@@ -192,6 +196,7 @@ export function App(props: {
   const [dialog, setDialog] = createSignal<
     | { kind: "editor" }
     | { kind: "replace" }
+    | { kind: "ssh" }
     | { kind: "agents"; back?: () => void; anchor?: HTMLButtonElement }
     | null
   >(null);
@@ -1106,6 +1111,7 @@ export function App(props: {
           }
           home={home()}
           environment={meta()?.env}
+          onOpenSsh={() => setDialog({ kind: "ssh" })}
           onWorkspaceChange={(env) => {
             const id = meta()?.id;
             if (id)
@@ -1233,6 +1239,7 @@ export function App(props: {
               toggleBroadcast={toggleBroadcast}
               openNewWindow={openNewWindow}
               toggleQuickTerminal={toggleQuickTerminal}
+              openSsh={() => setDialog({ kind: "ssh" })}
               insertCommand={paneRuntime.terminal()?.insertCommand}
               onDismiss={() => setPalette(null)}
             />
@@ -1265,6 +1272,21 @@ export function App(props: {
             />
           </Loading>
         )}
+      </Show>
+      <Show when={dialog()?.kind === "ssh"}>
+        <Loading>
+          <SshConnectDialog
+            onConnect={(env, remoteCwd, label) => {
+              act({
+                kind: "createSpace",
+                name: label,
+                root: remoteCwd || null,
+                env,
+              });
+            }}
+            onDismiss={() => setDialog(null)}
+          />
+        </Loading>
       </Show>
       <Show when={dialog()?.kind === "editor" && meta()}>
         {(s) => (

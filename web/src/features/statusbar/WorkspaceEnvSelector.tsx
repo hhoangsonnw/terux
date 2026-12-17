@@ -1,5 +1,11 @@
 import { MenuItem, MenuSeparator } from "@/ui/menu-items";
-import { commands, type WorkspaceEnv, type WslDistro } from "@/core/commands";
+import {
+  commands,
+  type SshHostEntry_Serialize as SshHostEntry,
+  type WorkspaceEnv,
+  type WslDistro,
+} from "@/core/commands";
+import { IS_WINDOWS } from "@/core/platform";
 import { DropdownMenu } from "@/ui/menu-popup";
 import { Icon } from "@/ui/Icon";
 import { Refresh01Icon, ServerStack03Icon } from "@hugeicons/core-free-icons";
@@ -8,8 +14,10 @@ import { createSignal, For, onCleanup, Show } from "solid-js";
 export function WorkspaceEnvSelector(props: {
   environment?: WorkspaceEnv | null;
   onSelect: (env: WorkspaceEnv) => void;
+  onOpenSsh?: () => void;
 }) {
   const [distros, setDistros] = createSignal<WslDistro[]>([]);
+  const [sshHosts, setSshHosts] = createSignal<SshHostEntry[]>([]);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal(false);
   let active = true;
@@ -22,8 +30,14 @@ export function WorkspaceEnvSelector(props: {
     setLoading(true);
     setError(false);
     try {
-      const next = await commands.wslListDistros();
-      if (active) setDistros(next);
+      const [nextDistros, nextSsh] = await Promise.all([
+        IS_WINDOWS ? commands.wslListDistros() : Promise.resolve([]),
+        commands.sshListHosts?.().catch(() => []) ?? Promise.resolve([]),
+      ]);
+      if (active) {
+        setDistros(nextDistros);
+        setSshHosts(nextSsh);
+      }
     } catch {
       if (active) setError(true);
     } finally {
@@ -32,9 +46,11 @@ export function WorkspaceEnvSelector(props: {
   }
   const label = () => {
     const environment = props.environment;
-    return environment?.kind === "wsl"
-      ? `WSL: ${environment.distro}`
-      : "Windows";
+    if (environment?.kind === "wsl") return `WSL: ${environment.distro}`;
+    if (environment?.kind === "ssh") {
+      return `SSH: ${environment.user ? `${environment.user}@` : ""}${environment.host}`;
+    }
+    return IS_WINDOWS ? "Windows" : "Local";
   };
 
   return (
@@ -43,7 +59,7 @@ export function WorkspaceEnvSelector(props: {
       side="top"
       class="[--menu-content-min-width:12rem]"
       onOpen={() => {
-        if (!distros().length) void refresh();
+        if (!distros().length && !sshHosts().length) void refresh();
       }}
       trigger={(trigger) => (
         <button
@@ -66,32 +82,63 @@ export function WorkspaceEnvSelector(props: {
       {() => (
         <>
           <MenuItem onSelect={() => props.onSelect({ kind: "local" })}>
-            Windows Local
+            {IS_WINDOWS ? "Windows Local" : "Local"}
           </MenuItem>
-          <MenuSeparator />
-          <Show
-            when={distros().length}
-            fallback={
-              <MenuItem disabled>
-                {loading()
-                  ? "Loading WSL distros..."
-                  : error()
-                    ? "WSL unavailable"
-                    : "No WSL distros found"}
-              </MenuItem>
-            }
-          >
-            <For each={distros()}>
-              {(distro) => (
+          <Show when={IS_WINDOWS}>
+            <MenuSeparator />
+            <Show
+              when={distros().length}
+              fallback={
+                <MenuItem disabled>
+                  {loading()
+                    ? "Loading WSL distros..."
+                    : error()
+                      ? "WSL unavailable"
+                      : "No WSL distros found"}
+                </MenuItem>
+              }
+            >
+              <For each={distros()}>
+                {(distro) => (
+                  <MenuItem
+                    onSelect={() =>
+                      props.onSelect({ kind: "wsl", distro: distro.name })
+                    }
+                  >
+                    WSL: {distro.name}
+                  </MenuItem>
+                )}
+              </For>
+            </Show>
+          </Show>
+          <Show when={sshHosts().length}>
+            <MenuSeparator />
+            <For each={sshHosts()}>
+              {(entry) => (
                 <MenuItem
                   onSelect={() =>
-                    props.onSelect({ kind: "wsl", distro: distro.name })
+                    props.onSelect({
+                      kind: "ssh",
+                      host: entry.host,
+                      user: entry.user ?? "",
+                      port: entry.port ?? 0,
+                    })
                   }
                 >
-                  WSL: {distro.name}
+                  SSH: {entry.label}
                 </MenuItem>
               )}
             </For>
+          </Show>
+          <Show when={props.onOpenSsh}>
+            {(openSsh) => (
+              <>
+                <MenuSeparator />
+                <MenuItem onSelect={() => openSsh()()}>
+                  Connect SSH host...
+                </MenuItem>
+              </>
+            )}
           </Show>
           <MenuSeparator />
           <MenuItem onSelect={() => void refresh()} disabled={loading()}>

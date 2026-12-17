@@ -234,6 +234,9 @@ pub fn user_spawn_cwd_or_home(
     workspace: &WorkspaceEnv,
 ) -> Option<String> {
     let cwd = cwd.map(str::trim).filter(|s| !s.is_empty())?;
+    if workspace.is_ssh() {
+        return Some(cwd.to_owned());
+    }
     match authorize_user_spawn_cwd(registry, Some(cwd), workspace) {
         Ok(_) => Some(cwd.to_owned()),
         Err(e) => {
@@ -442,7 +445,7 @@ pub struct WslDistro {
 #[cfg(windows)]
 pub fn resolve_path(path: &str, workspace: &WorkspaceEnv) -> PathBuf {
     match workspace {
-        WorkspaceEnv::Local => PathBuf::from(path),
+        WorkspaceEnv::Local | WorkspaceEnv::Ssh { .. } => PathBuf::from(path),
         WorkspaceEnv::Wsl { distro } => wsl_path_to_host(distro, path),
     }
 }

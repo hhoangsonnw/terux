@@ -28,6 +28,7 @@ pub mod scm;
 pub mod secrets;
 pub mod settings;
 pub mod shell;
+pub mod ssh;
 pub mod state_stream;
 pub(crate) mod stream_admission;
 pub mod updater;

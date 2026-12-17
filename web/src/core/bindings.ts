@@ -304,6 +304,9 @@ export const commands = {
 	windowPresentationState: (options?: InvokeOptions) => __TAURI_INVOKE<PresentationSnapshot>("window_presentation_state", undefined, options),
 	windowNew: (cwd: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("window_new", { cwd }, options),
 	windowToggleQuickTerminal: (cwd: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("window_toggle_quick_terminal", { cwd }, options),
+	sshListHosts: (options?: InvokeOptions) => __TAURI_INVOKE<SshHostEntry_Serialize[]>("ssh_list_hosts", undefined, options),
+	sshSaveHost: (entry: SshHostEntry_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SshHostEntry_Serialize[]>("ssh_save_host", { entry }, options),
+	sshDeleteHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<SshHostEntry_Serialize[]>("ssh_delete_host", { id }, options),
 	stateStreamOpen: (options?: InvokeOptions) => __TAURI_INVOKE<string>("state_stream_open", undefined, options),
 	aiStartTurn: (request: StartTurn_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Outcome>("ai_start_turn", { request }, options),
 };
@@ -2727,6 +2730,28 @@ export type SpaceView_Serialize = {
 
 export type SplitDir = "row" | "col";
 
+export type SshHostEntry = SshHostEntry_Serialize | SshHostEntry_Deserialize;
+
+export type SshHostEntry_Deserialize = {
+	id: string,
+	label: string,
+	host: string,
+	user?: string | null,
+	port?: number | null,
+	remoteCwd?: string | null,
+	source: string,
+};
+
+export type SshHostEntry_Serialize = {
+	id: string,
+	label: string,
+	host: string,
+	user: string | null,
+	port: number | null,
+	remoteCwd: string | null,
+	source: string,
+};
+
 export type StartTurn = StartTurn_Serialize | StartTurn_Deserialize;
 
 export type StartTurn_Deserialize = {
@@ -3145,7 +3170,7 @@ export type WorkspaceCommand_Deserialize = { kind: "createSpace"; name: string; 
 
 export type WorkspaceCommand_Serialize = { kind: "createSpace"; name: string; root: string | null; env: WorkspaceEnv } | { kind: "renameSpace"; spaceId: string; name: string } | { kind: "setSpaceColor"; spaceId: string; color: number | null } | { kind: "reorderSpaces"; orderedIds: string[] } | { kind: "switchSpace"; spaceId: string } | { kind: "cycleSpace"; step: Step } | { kind: "openTab"; spaceId: string; tab: OpenTab_Serialize; activate: boolean } | { kind: "focusTab"; tabId: number } | { kind: "focusTabByIndex"; spaceId: string; index: number } | { kind: "reorderTabByGap"; tabId: number; gap: number } | { kind: "moveTab"; tabId: number; targetSpaceId: string } | { kind: "placeTab"; tabId: number; targetTabId: number; edge: TabEdge } | { kind: "renameTab"; tabId: number; title: string } | { kind: "pinTab"; tabId: number } | { kind: "setEditorDirty"; tabId: number; dirty: boolean } | { kind: "setOverrideLanguage"; tabId: number; language: string | null } | { kind: "setMarkdownView"; tabId: number; rendered: boolean } | { kind: "setPreviewUrl"; tabId: number; url: string } | { kind: "setAiDiffStatus"; approvalId: string; status: AiDiffStatus } | { kind: "retargetPath"; env: WorkspaceEnv; from: string; to: string };
 
-export type WorkspaceEnv = { kind: "local" } | { kind: "wsl"; distro: string };
+export type WorkspaceEnv = { kind: "local" } | { kind: "wsl"; distro: string } | { kind: "ssh"; host: string; user: string; port: number };
 
 export type WorkspaceView = WorkspaceView_Serialize | WorkspaceView_Deserialize;
 

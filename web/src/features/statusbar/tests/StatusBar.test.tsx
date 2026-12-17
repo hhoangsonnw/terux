@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 const native = vi.hoisted(() => ({
   listSubdirs: vi.fn(),
   wslListDistros: vi.fn(),
+  sshListHosts: vi.fn(async () => []),
 }));
 vi.mock("@/core/commands", () => ({ commands: native }));
 vi.mock("@/core/platform", () => ({ IS_WINDOWS: true }));

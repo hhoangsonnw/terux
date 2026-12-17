@@ -295,9 +295,11 @@ fn moving_selected_tab_uses_left_neighbor_and_follows_when_space_becomes_empty()
     assert_eq!(ws.active_id(), Some(a.as_str()));
     assert_eq!(ws.space_view(&a).unwrap().active_tab_id, Some(first_b));
     assert!(ws.space_view(&b).unwrap().active_tab_id.is_none());
-    assert!(ws.spaces[ws.space_index(&b).unwrap()]
-        .tab_at_index(0)
-        .is_none());
+    assert!(
+        ws.spaces[ws.space_index(&b).unwrap()]
+            .tab_at_index(0)
+            .is_none()
+    );
 }
 
 #[test]
@@ -845,10 +847,11 @@ fn switching_environment_declines_dirty_tabs_and_disposes_only_warm_leaves() {
     );
     assert_eq!(ws.spaces[ws.space_index(&b).unwrap()].meta.env, env);
     let before = ws.clone();
-    assert!(ws
-        .switch_environment(&b, env, home.to_owned(), NOW)
-        .unwrap()
-        .is_empty());
+    assert!(
+        ws.switch_environment(&b, env, home.to_owned(), NOW)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(ws, before);
 }
 
@@ -890,11 +893,12 @@ fn warm_editor_follows_its_space_and_cannot_move_a_dirty_buffer_to_another_envir
     let id = open(&mut ws, &a, editor("/same/path", true), true);
     let cold = open(&mut ws, &b, editor("/cold", true), false);
     ws.tab_mut(cold).unwrap().cold = true; // Restored editor before first focus.
-    assert!(ws
-        .view()
-        .open_editors
-        .iter()
-        .all(|entry| entry.tab.id != cold));
+    assert!(
+        ws.view()
+            .open_editors
+            .iter()
+            .all(|entry| entry.tab.id != cold)
+    );
     apply(
         &mut ws,
         WorkspaceCommand::SetEditorDirty {

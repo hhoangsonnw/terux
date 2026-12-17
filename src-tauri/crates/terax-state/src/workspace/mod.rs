@@ -22,6 +22,34 @@ pub enum WorkspaceEnv {
     Wsl {
         distro: String,
     },
+    Ssh {
+        host: String,
+        user: String,
+        port: u16,
+    },
+}
+
+impl WorkspaceEnv {
+    pub fn is_ssh(&self) -> bool {
+        matches!(self, Self::Ssh { .. })
+    }
+
+    pub fn ssh_label(&self) -> Option<String> {
+        let Self::Ssh { host, user, port } = self else {
+            return None;
+        };
+        let mut label = String::new();
+        if !user.is_empty() {
+            label.push_str(user);
+            label.push('@');
+        }
+        label.push_str(host);
+        if *port != 0 && *port != 22 {
+            label.push(':');
+            label.push_str(&port.to_string());
+        }
+        Some(label)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -1433,10 +1461,17 @@ fn validate_time(value: f64) -> Result<(), WorkspaceError> {
 }
 
 fn validate_env(env: &WorkspaceEnv) -> Result<(), WorkspaceError> {
-    if let WorkspaceEnv::Wsl { distro } = env {
-        validate_name(distro)?;
+    match env {
+        WorkspaceEnv::Local => Ok(()),
+        WorkspaceEnv::Wsl { distro } => validate_name(distro),
+        WorkspaceEnv::Ssh { host, user, .. } => {
+            validate_name(host)?;
+            if user.contains('\0') {
+                return Err(WorkspaceError::InvalidValue);
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 fn normalize_path(path: &str) -> std::borrow::Cow<'_, str> {

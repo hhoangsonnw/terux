@@ -50,6 +50,43 @@ fn fish_init_script() -> &'static str {
     FISH_INIT_SCRIPT
 }
 
+fn quote_posix_sh_arg(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub fn build_ssh_command(
+    cwd: Option<String>,
+    host: String,
+    user: Option<String>,
+    port: Option<u16>,
+) -> Result<CommandBuilder, String> {
+    let host = host.trim();
+    let user = user.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    crate::modules::ssh::validate_ssh_target(host, user.as_deref(), port)?;
+
+    let mut cmd = CommandBuilder::new("ssh");
+    cmd.arg("-t");
+    cmd.arg("-o");
+    cmd.arg("ServerAliveInterval=30");
+    if let Some(port) = port {
+        cmd.arg("-p");
+        cmd.arg(port.to_string());
+    }
+    let target = match user {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_owned(),
+    };
+    cmd.arg(target);
+    if let Some(dir) = cwd
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "~")
+    {
+        let quoted = quote_posix_sh_arg(&dir);
+        cmd.arg(format!("cd -- {quoted} && exec \"${{SHELL:-/bin/sh}}\" -l"));
+    }
+    Ok(cmd)
+}
+
 pub fn build_command(
     cwd: Option<String>,
     workspace: WorkspaceEnv,
@@ -57,6 +94,12 @@ pub fn build_command(
     shell: Option<String>,
     control: Option<ShellControlEnv>,
 ) -> Result<CommandBuilder, String> {
+    if let WorkspaceEnv::Ssh { host, user, port } = workspace {
+        let _ = (blocks, shell, control);
+        let user = (!user.trim().is_empty()).then_some(user);
+        let port = (port != 0).then_some(port);
+        return build_ssh_command(cwd, host, user, port);
+    }
     let shell = sanitize_shell_override(shell);
     #[cfg(unix)]
     {
@@ -1335,6 +1378,52 @@ mod tests {
                 .get_env("PATH")
                 .and_then(|path| std::env::split_paths(path).next()),
             Some(std::path::PathBuf::from("/app/bin"))
+        );
+    }
+
+    #[test]
+    fn build_ssh_command_quotes_remote_cwd_and_rejects_option_injection() {
+        let cmd = crate::pty::shell_init::build_ssh_command(
+            Some("/srv/my 'app'/work".into()),
+            "prod.example.com".into(),
+            Some("deploy".into()),
+            Some(2222),
+        )
+        .expect("ssh command");
+        let argv: Vec<_> = cmd
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv,
+            vec![
+                "ssh",
+                "-t",
+                "-o",
+                "ServerAliveInterval=30",
+                "-p",
+                "2222",
+                "deploy@prod.example.com",
+                "cd -- '/srv/my '\\''app'\\''/work' && exec \"${SHELL:-/bin/sh}\" -l",
+            ]
+        );
+
+        let bare = crate::pty::shell_init::build_ssh_command(None, "devbox".into(), None, None)
+            .expect("bare ssh");
+        let bare_argv: Vec<_> = bare
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            bare_argv,
+            vec!["ssh", "-t", "-o", "ServerAliveInterval=30", "devbox"]
+        );
+
+        assert!(
+            crate::pty::shell_init::build_ssh_command(None, "-oProxyCommand=sh".into(), None, None)
+                .is_err()
         );
     }
 }
