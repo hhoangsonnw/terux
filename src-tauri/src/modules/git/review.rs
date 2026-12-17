@@ -267,6 +267,10 @@ pub fn diff_summary(
     })
 }
 
+pub fn change_totals(registry: &WorkspaceRegistry, path: &str) -> Result<diff::DiffTotals> {
+    Ok(diff_summary(registry, path, &GitDiffScope::Uncommitted, &WorkspaceEnv::Local)?.totals)
+}
+
 fn tracked_summary(
     repo: &ResolvedGitDirectory,
     scope: &ResolvedScope,

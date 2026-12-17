@@ -1,5 +1,8 @@
 pub mod branch;
 pub mod checkpoint;
+pub mod clone;
+#[cfg(test)]
+mod clone_tests;
 pub mod commands;
 pub mod commands_review;
 pub mod diff;
