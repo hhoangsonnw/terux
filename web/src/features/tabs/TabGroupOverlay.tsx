@@ -30,7 +30,10 @@ export function TabGroupTileBar(props: {
   onClose: () => void;
 }) {
   return (
-    <div class="flex h-6 shrink-0 items-center justify-between gap-2 border-b border-border/40 bg-background/95 px-2 text-[11px] select-none">
+    <div
+      data-tile-bar=""
+      class="flex h-6 shrink-0 items-center justify-between gap-2 border-b border-border/40 bg-background/95 px-2 text-[11px] select-none"
+    >
       <div class="flex min-w-0 items-center gap-1.5">
         <span
           aria-hidden="true"

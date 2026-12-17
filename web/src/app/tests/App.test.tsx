@@ -981,3 +981,117 @@ it("renders tiled tab groups with dynamic scaling, overlay dividers, and drop-on
     });
   });
 });
+
+it("isolates keyboard focus to the single active tab in a grouped layout without ping-ponging", async () => {
+  const [activeTabId, setActiveTabId] = createSignal(1);
+  vi.mocked(useTopic).mockImplementation(((topic: string) => {
+    if (topic === "workspace")
+      return {
+        get value() {
+          return {
+            activeId: "a",
+            spaces: [
+              {
+                id: "a",
+                name: "Project",
+                root: "/work",
+                env: { kind: "local" },
+              },
+            ],
+          };
+        },
+      };
+    if (topic === "space:a")
+      return {
+        get value() {
+          return {
+            activeTabId: activeTabId(),
+            tabMru: [activeTabId(), activeTabId() === 1 ? 2 : 1],
+            tabs: [
+              {
+                id: 1,
+                kind: "terminal",
+                title: "Term 1",
+                cold: false,
+                blocks: false,
+                private: false,
+                activeLeafId: 101,
+                tree: { kind: "leaf", id: 101, slotId: 101, cwd: "/work" },
+                cwd: "/work",
+                customTitle: null,
+              },
+              {
+                id: 2,
+                kind: "terminal",
+                title: "Term 2",
+                cold: false,
+                blocks: false,
+                private: false,
+                activeLeafId: 102,
+                tree: { kind: "leaf", id: 102, slotId: 102, cwd: "/work" },
+                cwd: "/work",
+                customTitle: null,
+              },
+            ],
+            groups: [
+              {
+                id: "grp-1",
+                name: "Terminals",
+                color: 0,
+                tabIds: [1, 2],
+                collapsed: false,
+                rowRatios: [1],
+                colRatios: [[0.5, 0.5]],
+              },
+            ],
+          };
+        },
+      };
+    return {};
+  }) as typeof useTopic);
+
+  const view = render(() => (
+    <App registry={{ editor: () => null, explorer: () => null }} />
+  ));
+  await vi.dynamicImportSettled();
+  flush();
+
+  const leaf1 = view.container.querySelector<HTMLElement>(
+    '[data-pane-leaf="101"]',
+  );
+  const leaf2 = view.container.querySelector<HTMLElement>(
+    '[data-pane-leaf="102"]',
+  );
+  expect(leaf1?.getAttribute("data-pane-focused")).toBe("true");
+  expect(leaf2?.getAttribute("data-pane-focused")).toBeNull();
+
+  // Hold focusTab(2) in flight and emit a competing focusin on tile 1 to ensure no ping-pong.
+  let resolveFocus!: () => void;
+  vi.mocked(commands.workspaceCommand).mockClear();
+  vi.mocked(commands.workspaceCommand).mockReturnValueOnce(
+    new Promise<null>((resolve) => {
+      resolveFocus = () => resolve(null);
+    }),
+  );
+
+  const tile1 = view.container.querySelector<HTMLElement>(
+    '[data-group-tile="1"]',
+  );
+  const tile2 = view.container.querySelector<HTMLElement>(
+    '[data-group-tile="2"]',
+  );
+  if (!tile1 || !tile2) throw new Error("Expected both grouped tiles");
+
+  fireEvent.mouseDown(tile2);
+  fireEvent.focusIn(tile1);
+  expect(commands.workspaceCommand).toHaveBeenCalledExactlyOnceWith({
+    kind: "focusTab",
+    tabId: 2,
+  });
+
+  resolveFocus();
+  setActiveTabId(2);
+  flush();
+  expect(leaf1?.getAttribute("data-pane-focused")).toBeNull();
+  expect(leaf2?.getAttribute("data-pane-focused")).toBe("true");
+});

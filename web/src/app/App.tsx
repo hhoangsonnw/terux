@@ -441,6 +441,22 @@ export function App(props: {
   const act = (command: WorkspaceCommand_Deserialize) => {
     void commands.workspaceCommand(command).catch(reportError);
   };
+  let pendingTabFocus: { tabId: number } | undefined;
+  function focusGroupedTab(tabId: number) {
+    if (
+      pendingTabFocus?.tabId === tabId ||
+      (!pendingTabFocus && space()?.activeTabId === tabId)
+    )
+      return;
+    const pending = { tabId };
+    pendingTabFocus = pending;
+    void commands
+      .workspaceCommand({ kind: "focusTab", tabId })
+      .catch(reportError)
+      .finally(() => {
+        if (pendingTabFocus === pending) pendingTabFocus = undefined;
+      });
+  }
   const pane = (action: PaneAction_Deserialize) => {
     const tab = active();
     if (tab?.kind === "terminal")
@@ -1190,14 +1206,29 @@ export function App(props: {
                           data-active-panel={String(isActive())}
                           data-group-tile={tileRect() ? tab().id : undefined}
                           hidden={!isVisible()}
-                          onMouseDown={() => {
-                            if (tileRect() && !isActive()) {
-                              act({ kind: "focusTab", tabId: tab().id });
+                          onMouseDown={(event) => {
+                            if (
+                              tileRect() &&
+                              !isActive() &&
+                              !(
+                                event.target instanceof Element &&
+                                event.target.closest("[data-tile-bar]")
+                              )
+                            ) {
+                              focusGroupedTab(tab().id);
                             }
                           }}
-                          onFocusIn={() => {
-                            if (tileRect() && !isActive()) {
-                              act({ kind: "focusTab", tabId: tab().id });
+                          onFocusIn={(event) => {
+                            if (
+                              tileRect() &&
+                              !isActive() &&
+                              !pendingTabFocus &&
+                              !(
+                                event.target instanceof Element &&
+                                event.target.closest("[data-tile-bar]")
+                              )
+                            ) {
+                              focusGroupedTab(tab().id);
                             }
                           }}
                           style={
@@ -1270,6 +1301,7 @@ export function App(props: {
                               <PaneTree
                                 tab={tab()}
                                 visible={isVisible()}
+                                focused={isActive()}
                                 registry={registry}
                                 runtime={paneRuntime}
                                 onError={reportError}

@@ -202,6 +202,8 @@ export function TextFilePane(props: TextFileProps) {
       });
   }
 
+  const isFocused = () => props.focused ?? props.visible;
+
   function jumpTo(line: number, column?: number, focus = true) {
     if (!view) {
       props.deferJump(line, column, focus);
@@ -217,14 +219,17 @@ export function TextFilePane(props: TextFileProps) {
       selection: { anchor },
       effects: EditorView.scrollIntoView(anchor, { y: "center" }),
     });
-    if (focus && props.visible) view.focus();
+    if (focus && isFocused()) view.focus();
   }
+
+  createEffect(isFocused, (focused) => {
+    if (focused) view?.focus();
+  });
 
   createEffect(
     () => props.visible,
     (visible) => {
-      if (visible) view?.focus();
-      else setSavingAs(false);
+      if (!visible) setSavingAs(false);
     },
   );
 
@@ -235,7 +240,7 @@ export function TextFilePane(props: TextFileProps) {
     const pendingJump = props.takePendingJump();
     if (pendingJump)
       jumpTo(pendingJump.line, pendingJump.column, pendingJump.focus);
-    else if (props.visible) next.focus();
+    else if (isFocused()) next.focus();
   }
 
   const diagnosticCounts = EditorView.updateListener.of((update) => {

@@ -234,3 +234,34 @@ it("preserves distinct nested separator controls for the same root slot", async 
     "pane-20-split-3-slot-1",
   ]);
 });
+
+it("keeps an unfocused visible group tile out of DOM focus", () => {
+  const host = document.createElement("button");
+  host.textContent = "Other active pane";
+  document.body.appendChild(host);
+  host.focus();
+  const states: Array<{ id: number; visible: boolean; focused: boolean }> = [];
+  const { container } = render(() => (
+    <PaneTree
+      tab={{ ...terminal, tree: left, activeLeafId: 1 }}
+      visible={true}
+      focused={false}
+      registry={{
+        terminal: (pane) => {
+          states.push({
+            id: pane.leaf.id,
+            visible: pane.visible,
+            focused: pane.focused,
+          });
+          return <div />;
+        },
+      }}
+    />
+  ));
+  flush();
+  const leaf = container.querySelector<HTMLElement>('[data-pane-leaf="1"]');
+  expect(leaf?.getAttribute("data-pane-focused")).toBeNull();
+  expect(states).toEqual([{ id: 1, visible: true, focused: false }]);
+  expect(document.activeElement).toBe(host);
+  host.remove();
+});

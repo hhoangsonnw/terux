@@ -74,6 +74,7 @@ export function capturePaneBounds(container: ParentNode): PaneBounds[] {
 type TerminalProps = {
   tab: TerminalTab;
   visible: boolean;
+  focused: boolean;
   maximized: number | undefined;
   toggleMaximize(leafId: number): void;
   focusLeaf(leafId: number): void;
@@ -84,7 +85,8 @@ type TerminalProps = {
 
 function TerminalLeaf(props: { leaf: PaneLeaf; terminal: TerminalProps }) {
   let element!: HTMLDivElement;
-  const focused = () => props.leaf.id === props.terminal.tab.activeLeafId;
+  const focused = () =>
+    props.terminal.focused && props.leaf.id === props.terminal.tab.activeLeafId;
   const focus = () => props.terminal.focusLeaf(props.leaf.id);
   const visible = () =>
     props.terminal.visible &&
@@ -285,6 +287,7 @@ function TerminalNode(props: { node: PaneNode; terminal: TerminalProps }) {
 function TerminalTree(props: {
   tab: TerminalTab;
   visible: boolean;
+  focused: boolean;
   registry?: PaneContentRegistry;
   runtime?: PaneRuntime;
   onError?(error: unknown): void;
@@ -346,7 +349,7 @@ function TerminalTree(props: {
   }
 
   const activeLeaf = createMemo(() =>
-    props.visible ? props.tab.activeLeafId : undefined,
+    props.visible && props.focused ? props.tab.activeLeafId : undefined,
   );
   createEffect(
     () => props.tab.activeLeafId,
@@ -380,6 +383,9 @@ function TerminalTree(props: {
           get visible() {
             return props.visible;
           },
+          get focused() {
+            return props.focused;
+          },
           get maximized() {
             return maximized();
           },
@@ -408,16 +414,19 @@ function TerminalTree(props: {
 export function PaneTree(props: {
   tab: Tab;
   visible?: boolean;
+  focused?: boolean;
   registry?: PaneContentRegistry;
   runtime?: PaneRuntime;
   onError?(error: unknown): void;
   onVisibleLeavesChanged?(tabId: number, ids: readonly number[]): void;
 }) {
+  const isFocused = () => props.focused ?? props.visible ?? true;
   const content = () =>
     ({
       kind: props.tab.kind,
       tab: props.tab,
       visible: props.visible ?? true,
+      focused: isFocused(),
     }) as Exclude<PaneContentData, { kind: "terminal" }>;
   return (
     <Show
@@ -433,6 +442,7 @@ export function PaneTree(props: {
       <TerminalTree
         tab={props.tab as TerminalTab}
         visible={props.visible ?? true}
+        focused={isFocused()}
         registry={props.registry}
         runtime={props.runtime}
         onError={props.onError}
