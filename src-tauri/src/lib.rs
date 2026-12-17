@@ -348,6 +348,13 @@ command_group!(
         git::commands_tasks::task_worktree_archive,
         git::commands_tasks::task_worktree_restore,
         git::commands_tasks::task_worktree_disk_usage,
+        modules::projects::project_list,
+        modules::projects::project_add_local,
+        modules::projects::project_clone,
+        modules::projects::project_clone_cancel,
+        modules::projects::project_rename,
+        modules::projects::project_remove,
+        modules::projects::project_worktree_stats,
         git::commands_review::git_worktree_remove,
         git::commands_review::git_worktree_prune,
         git::commands_review::git_checkpoint_create,
@@ -659,6 +666,7 @@ pub fn run() {
             ..Default::default()
         }))
         .manage(modules::workspace_state::WorkspaceService::default())
+        .manage(modules::projects::ProjectsState::default())
         .invoke_handler(move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
             #[cfg(feature = "bench")]
             if matches!(

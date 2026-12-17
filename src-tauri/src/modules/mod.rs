@@ -21,6 +21,7 @@ pub mod markdown;
 pub mod net;
 pub mod palette;
 pub mod proc;
+pub mod projects;
 pub mod pty;
 pub mod quick_terminal;
 pub mod runtime;
