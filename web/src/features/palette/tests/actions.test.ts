@@ -32,6 +32,8 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
     openGit: vi.fn(),
     openReplace: vi.fn(),
     toggleBroadcast: vi.fn(),
+    openNewWindow: vi.fn(),
+    toggleQuickTerminal: vi.fn(),
     newSpace: vi.fn(),
     switchSpace: vi.fn(),
     switchTab: vi.fn(),
@@ -66,6 +68,8 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
     "git.graph",
     "search.replace",
     "pane.broadcast",
+    "window.new",
+    "window.quickTerminal",
     "tab.new",
     "git.source",
     "view.zoomReset",
@@ -78,6 +82,8 @@ it("routes catalogue and workspace rows to their shell actions and keeps context
     ctx.openGit,
     ctx.openReplace,
     ctx.toggleBroadcast,
+    ctx.openNewWindow,
+    ctx.toggleQuickTerminal,
     ...Object.values(ctx.handlers),
   ])
     expect(action).toHaveBeenCalledOnce();

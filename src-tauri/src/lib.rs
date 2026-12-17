@@ -416,6 +416,8 @@ command_group!(
         vibrancy::window_backdrop_kind,
         vibrancy::window_set_backdrop,
         modules::window_presentation::window_presentation_state,
+        modules::quick_terminal::window_new,
+        modules::quick_terminal::window_toggle_quick_terminal,
     ]
 );
 
@@ -592,6 +594,8 @@ pub fn run() {
             _app.manage(SettingsStore::load(&_app.path().app_data_dir()?, publish)?);
             #[cfg(target_os = "macos")]
             modules::window_presentation::macos::install(_app.handle());
+            #[cfg(target_os = "macos")]
+            modules::quick_terminal::macos_hotkey::install(_app.handle());
             modules::updater::initialize(_app.handle());
             modules::agent_state::initialize(&_app.state::<modules::state_stream::StateStream>());
             if let Err(error) = control::start(_app.handle().clone(), control_for_setup.clone()) {
@@ -605,6 +609,11 @@ pub fn run() {
                     if matches!(event, WindowEvent::Destroyed) {
                         if let Some(settings) = handle.get_webview_window("settings") {
                             let _ = settings.destroy();
+                        }
+                        if let Some(quick) =
+                            handle.get_webview_window(modules::quick_terminal::QUICK_WINDOW_LABEL)
+                        {
+                            let _ = quick.destroy();
                         }
                     }
                 });
@@ -718,6 +727,8 @@ pub fn run() {
                 // Servers exit on stdin EOF, but destructors are not guaranteed
                 // on process exit; kill explicitly.
                 tauri::RunEvent::Exit => {
+                    #[cfg(target_os = "macos")]
+                    modules::quick_terminal::macos_hotkey::uninstall();
                     if let Some(state) = app.try_state::<modules::ai::mcp::McpState>() {
                         state.shutdown_all();
                     }

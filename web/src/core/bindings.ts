@@ -302,6 +302,8 @@ export const commands = {
 	 */
 	windowSetBackdrop: (enabled: boolean, dark: boolean, background: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("window_set_backdrop", { enabled, dark, background }, options),
 	windowPresentationState: (options?: InvokeOptions) => __TAURI_INVOKE<PresentationSnapshot>("window_presentation_state", undefined, options),
+	windowNew: (cwd: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("window_new", { cwd }, options),
+	windowToggleQuickTerminal: (cwd: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("window_toggle_quick_terminal", { cwd }, options),
 	stateStreamOpen: (options?: InvokeOptions) => __TAURI_INVOKE<string>("state_stream_open", undefined, options),
 	aiStartTurn: (request: StartTurn_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Outcome>("ai_start_turn", { request }, options),
 };

@@ -69,6 +69,8 @@ vi.mock("@/core/commands", () => ({
     scmOpen: vi.fn(async () => ({ summaryTopic: "git:1", repoRoot: "/work" })),
     ptyShellName: vi.fn(async () => "sh"),
     ptySetBroadcast: vi.fn(async (ids: number[]) => ids),
+    windowNew: vi.fn(async () => null),
+    windowToggleQuickTerminal: vi.fn(async () => true),
     fsReplaceInFiles: vi.fn(async () => ({
       files: [],
       totalMatches: 0,

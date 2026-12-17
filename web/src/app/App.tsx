@@ -25,7 +25,7 @@ import {
   type WorkspaceCommand_Deserialize,
   type WorkspaceEnv,
 } from "@/core/commands";
-import { KEY_SEP } from "@/core/platform";
+import { IS_MAC, KEY_SEP } from "@/core/platform";
 import { useStateStreamToken, useTopic } from "@/core/state";
 import { workspaceTopics } from "@/core/workspace";
 import { createAgentDecisionReadiness } from "@/features/agents";
@@ -88,6 +88,7 @@ import {
   For,
   Loading,
   lazy,
+  onSettled,
   Show,
 } from "solid-js";
 
@@ -630,6 +631,33 @@ export function App(props: {
       !!close.pending() ||
       (Object.hasOwn(runtimeHandlers(), id) && !runtimeHandlers()[id]) ||
       shellShortcutDisabled(id, e, { activeTab: active(), hasSelection }),
+  });
+  const openNewWindow = () =>
+    void commands.windowNew(cwd() ?? root() ?? null).catch(reportError);
+  const toggleQuickTerminal = () =>
+    void commands
+      .windowToggleQuickTerminal(cwd() ?? root() ?? null)
+      .catch(reportError);
+  onSettled(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (close.pending() || dialog() || palette()) return;
+      const isNewWindow = IS_MAC
+        ? event.metaKey &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.shiftKey &&
+          event.key.toLowerCase() === "n"
+        : event.ctrlKey &&
+          event.shiftKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          event.key.toLowerCase() === "n";
+      if (!isNewWindow) return;
+      event.preventDefault();
+      openNewWindow();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   });
   async function openGitHistory(path = repository.graphPath() ?? root()) {
     const spaceId = meta()?.id,
@@ -1203,6 +1231,8 @@ export function App(props: {
               launchAgents={() => launchAgents()}
               openReplace={() => setDialog({ kind: "replace" })}
               toggleBroadcast={toggleBroadcast}
+              openNewWindow={openNewWindow}
+              toggleQuickTerminal={toggleQuickTerminal}
               insertCommand={paneRuntime.terminal()?.insertCommand}
               onDismiss={() => setPalette(null)}
             />

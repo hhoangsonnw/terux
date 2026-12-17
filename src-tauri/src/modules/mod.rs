@@ -22,6 +22,7 @@ pub mod net;
 pub mod palette;
 pub mod proc;
 pub mod pty;
+pub mod quick_terminal;
 pub mod runtime;
 pub mod scm;
 pub mod secrets;

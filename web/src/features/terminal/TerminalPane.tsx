@@ -23,7 +23,7 @@ export type TerminalPaneHandle = {
 
 export type TerminalPaneProps = {
   leafId: number;
-  tabId: number;
+  tabId?: number;
   dropTarget?: boolean;
   visible: boolean;
   focused?: boolean;

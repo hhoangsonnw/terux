@@ -11,11 +11,26 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 async function start(root: HTMLElement) {
+  const params = new URLSearchParams(location.search);
+  const native = isTauri();
+  if (params.get("mode") === "quick") {
+    const { QuickTerminal } = await import("@/app/QuickTerminal");
+    const initialCwd = params.get("cwd") ?? undefined;
+    render(
+      () => (
+        <ThemeProvider>
+          <QuickTerminal initialCwd={initialCwd} />
+          <Toaster position="bottom-right" />
+        </ThemeProvider>
+      ),
+      root,
+    );
+    return;
+  }
   if (__TERAX_BENCH__) {
     const { installBenchEarly } = await import("@/features/bench");
     await installBenchEarly();
   }
-  const native = isTauri();
   if (native) {
     void migratePalette().catch((error) =>
       console.error("Could not migrate palette and updater history", error),

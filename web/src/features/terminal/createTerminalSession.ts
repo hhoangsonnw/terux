@@ -13,7 +13,7 @@ import { useTerminalSessionServices } from "./sessionServices";
 
 type Options = {
   leafId: number;
-  tabId: number;
+  tabId?: number;
   container: Accessor<HTMLDivElement | undefined>;
   visible: Accessor<boolean>;
   focused: Accessor<boolean>;

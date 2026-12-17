@@ -3,6 +3,7 @@ import type {
   SpaceMeta_Serialize,
   Tab_Serialize,
 } from "@/core/commands";
+import { IS_MAC } from "@/core/platform";
 import type { PaletteAction } from "@/features/palette/ShellPalette";
 import { paneLeafIds } from "@/features/panes";
 import { SHORTCUTS, type ShortcutHandlers } from "@/features/shortcuts";
@@ -225,6 +226,22 @@ const catalogue: Entry[] = [
     icon: SparklesIcon,
     shortcutId: "ai.askSelection",
   },
+  {
+    id: "window.new",
+    title: "New window",
+    group: "Window",
+    keywords: ["window", "new", "instance"],
+    icon: DashboardSquare01Icon,
+    trailing: IS_MAC ? "Cmd+N" : "Ctrl+Shift+N",
+  },
+  {
+    id: "window.quickTerminal",
+    title: "Toggle Quick Terminal",
+    group: "Window",
+    keywords: ["quick", "dropdown", "quake", "hotkey", "terminal"],
+    icon: TerminalIcon,
+    trailing: "Ctrl+`",
+  },
 ];
 
 type Context = {
@@ -235,6 +252,8 @@ type Context = {
   openGit(): void;
   openReplace?(): void;
   toggleBroadcast?(): void;
+  openNewWindow?(): void;
+  toggleQuickTerminal?(): void;
   saveAs?(): void;
   launchAgents?(): void;
   switchSpace(id: string): void;
@@ -284,6 +303,8 @@ export function paletteActions(ctx: Context): PaletteAction[] {
     "tab.newBlock": runShortcut("tab.newBlock"),
     "search.replace": () => ctx.openReplace?.(),
     "pane.broadcast": () => ctx.toggleBroadcast?.(),
+    "window.new": () => ctx.openNewWindow?.(),
+    "window.quickTerminal": () => ctx.toggleQuickTerminal?.(),
   };
   const actions: PaletteAction[] = catalogue.map((entry) => ({
     ...entry,
