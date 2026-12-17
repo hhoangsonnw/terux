@@ -10,7 +10,7 @@ import { Input } from "@/ui/input";
 import { Progress } from "@/ui/progress";
 import { Spinner } from "@/ui/spinner";
 import { Channel } from "@tauri-apps/api/core";
-import { createSignal, Show } from "solid-js";
+import { createSignal, createUniqueId, Show } from "solid-js";
 
 export type CloneProjectDialogProps = {
   defaultCloneDir: string;
@@ -25,6 +25,8 @@ function makeCloneId(): string {
 }
 
 export function CloneProjectDialog(props: CloneProjectDialogProps) {
+  const urlId = createUniqueId();
+  const folderId = createUniqueId();
   const [url, setUrl] = createSignal("");
   const [folderName, setFolderName] = createSignal("");
   const [folderEdited, setFolderEdited] = createSignal(false);
@@ -142,9 +144,10 @@ export function CloneProjectDialog(props: CloneProjectDialogProps) {
       class="w-[26rem]"
     >
       <form class="flex flex-col gap-3" onSubmit={(e) => void submit(e)}>
-        <label class="flex flex-col gap-1 text-xs">
+        <label for={urlId} class="flex flex-col gap-1 text-xs">
           <span class="font-medium text-foreground">Repository URL</span>
           <Input
+            id={urlId}
             type="text"
             value={url()}
             placeholder="https://github.com/org/repo.git"
@@ -155,9 +158,10 @@ export function CloneProjectDialog(props: CloneProjectDialogProps) {
           />
         </label>
 
-        <label class="flex flex-col gap-1 text-xs">
+        <label for={folderId} class="flex flex-col gap-1 text-xs">
           <span class="font-medium text-foreground">Folder name</span>
           <Input
+            id={folderId}
             type="text"
             value={folderName()}
             placeholder="repository"
