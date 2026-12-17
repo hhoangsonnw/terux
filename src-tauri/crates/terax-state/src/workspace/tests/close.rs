@@ -16,6 +16,7 @@ fn create_space(workspace: &mut Workspace, name: &str) -> String {
                 name: name.into(),
                 root: Some(format!("/{name}")),
                 env: WorkspaceEnv::Local,
+                project_id: None,
             },
             0.0,
         )

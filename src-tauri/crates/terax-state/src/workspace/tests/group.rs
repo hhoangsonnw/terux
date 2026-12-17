@@ -12,6 +12,7 @@ fn setup_workspace(tab_count: usize) -> (Workspace, SpaceId, Vec<TabId>) {
                 name: "Work".to_owned(),
                 root: Some("/repo".to_owned()),
                 env: WorkspaceEnv::Local,
+                project_id: None,
             },
             NOW,
         )

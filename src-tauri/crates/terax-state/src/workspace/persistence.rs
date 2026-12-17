@@ -568,6 +568,7 @@ pub fn boot_workspace(
                 default_env
             },
             color: None,
+            project_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -600,6 +601,7 @@ pub fn boot_workspace(
                     "Local".into(),
                     Some(cwd.clone()),
                     WorkspaceEnv::Local,
+                    None,
                     now,
                 )?;
             }

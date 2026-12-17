@@ -181,6 +181,7 @@ fn pane_commands_keep_active_leaf_valid_and_guard_renderer_limit() {
                 name: "Work".into(),
                 root: Some("/work".into()),
                 env: WorkspaceEnv::Local,
+                project_id: None,
             },
             0.0,
         )
@@ -350,6 +351,7 @@ fn blocks_disable_split_and_cwd_matching_checks_active_tab_metadata() {
                 name: "Work".into(),
                 root: Some("/work".into()),
                 env: WorkspaceEnv::Local,
+                project_id: None,
             },
             0.0,
         )

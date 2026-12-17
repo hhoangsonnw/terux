@@ -479,6 +479,7 @@ fn ssh_workspace_env_round_trips_through_persistence() {
                     user: "deploy".into(),
                     port: 2222,
                 },
+                project_id: None,
             },
             100.0,
         )
@@ -499,4 +500,26 @@ fn ssh_workspace_env_round_trips_through_persistence() {
         Some("deploy@prod.example.com:2222")
     );
     assert_eq!(prod.meta.root.as_deref(), Some("/srv/app"));
+}
+
+#[test]
+fn project_id_round_trips_through_persistence() {
+    let mut workspace = Workspace::new();
+    workspace
+        .apply(
+            crate::workspace::WorkspaceCommand::CreateSpace {
+                name: "Worktree".into(),
+                root: Some("/repos/app-wt".into()),
+                env: WorkspaceEnv::Local,
+                project_id: Some("p-1234abcd".into()),
+            },
+            100.0,
+        )
+        .unwrap();
+    let disk = disk_value(&workspace);
+    let restored = from_json(disk);
+    assert_eq!(
+        restored.spaces[0].meta.project_id.as_deref(),
+        Some("p-1234abcd")
+    );
 }

@@ -269,6 +269,7 @@ fn control_caller_stays_in_its_inactive_space() {
                 name: "Other".into(),
                 root: None,
                 env: WorkspaceEnv::Local,
+                project_id: None,
             },
             2.0,
         )

@@ -83,6 +83,7 @@ fn managed_tail_rejects_a_move_to_another_space_in_the_same_environment() {
                 name: "Other project".into(),
                 root: None,
                 env: env.clone(),
+                project_id: None,
             },
             2.0,
         )

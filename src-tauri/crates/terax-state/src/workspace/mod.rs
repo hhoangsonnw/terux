@@ -64,6 +64,8 @@ pub struct SpaceMeta {
     pub env: WorkspaceEnv,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub created_at: f64,
     pub updated_at: f64,
 }
@@ -226,6 +228,8 @@ pub enum WorkspaceCommand {
         name: String,
         root: Option<String>,
         env: WorkspaceEnv,
+        #[serde(default)]
+        project_id: Option<String>,
     },
     RenameSpace {
         space_id: SpaceId,
@@ -748,12 +752,16 @@ impl Workspace {
         name: String,
         root: Option<String>,
         env: WorkspaceEnv,
+        project_id: Option<String>,
         now: f64,
     ) -> Result<TabId, WorkspaceError> {
         validate_name(&name)?;
         validate_env(&env)?;
         if let Some(root) = &root {
             validate_name(root)?;
+        }
+        if let Some(project_id) = &project_id {
+            validate_project_id(project_id)?;
         }
         let id = loop {
             self.next_space_id = self
@@ -774,6 +782,7 @@ impl Workspace {
                 root,
                 env,
                 color: None,
+                project_id,
                 created_at: now,
                 updated_at: now,
             },
@@ -1421,9 +1430,14 @@ impl Workspace {
     ) -> Result<Option<TabId>, WorkspaceError> {
         use WorkspaceCommand::*;
         match command {
-            CreateSpace { name, root, env } => {
+            CreateSpace {
+                name,
+                root,
+                env,
+                project_id,
+            } => {
                 validate_time(now)?;
-                return self.create_space(name, root, env, now).map(Some);
+                return self.create_space(name, root, env, project_id, now).map(Some);
             }
             RenameSpace { space_id, name } => {
                 validate_name(&name)?;
@@ -1770,6 +1784,18 @@ fn preferred_match<'a>(matches: impl Iterator<Item = (usize, &'a Tab)>) -> Optio
 
 fn validate_name(value: &str) -> Result<(), WorkspaceError> {
     if value.is_empty() || value.contains('\0') {
+        return Err(WorkspaceError::InvalidValue);
+    }
+    Ok(())
+}
+
+fn validate_project_id(value: &str) -> Result<(), WorkspaceError> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
         return Err(WorkspaceError::InvalidValue);
     }
     Ok(())

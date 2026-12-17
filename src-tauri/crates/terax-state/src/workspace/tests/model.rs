@@ -8,6 +8,7 @@ fn create(ws: &mut Workspace, name: &str) -> SpaceId {
             name: name.to_owned(),
             root: None,
             env: WorkspaceEnv::Local,
+            project_id: None,
         },
         NOW,
     )
@@ -935,4 +936,45 @@ fn warm_editor_follows_its_space_and_cannot_move_a_dirty_buffer_to_another_envir
         Err(WorkspaceError::InvalidValue)
     );
     assert_eq!(ws.view().open_editors[0].space_id, a);
+}
+
+#[test]
+fn create_space_tags_and_validates_project_id() {
+    let mut ws = Workspace::new();
+    ws.apply(
+        WorkspaceCommand::CreateSpace {
+            name: "feat".into(),
+            root: Some("/work/wt".into()),
+            env: WorkspaceEnv::Local,
+            project_id: Some("p-abc".into()),
+        },
+        NOW,
+    )
+    .unwrap();
+    let created = ws.spaces.last().unwrap();
+    assert_eq!(created.meta.project_id.as_deref(), Some("p-abc"));
+
+    let before = ws.clone();
+    let too_long = "p".repeat(65);
+    for invalid in ["", "a/b", "a b", too_long.as_str()] {
+        assert_eq!(
+            ws.apply(
+                WorkspaceCommand::CreateSpace {
+                    name: "bad".into(),
+                    root: Some("/work/bad".into()),
+                    env: WorkspaceEnv::Local,
+                    project_id: Some(invalid.into()),
+                },
+                NOW,
+            ),
+            Err(WorkspaceError::InvalidValue)
+        );
+        assert_eq!(ws, before);
+    }
+
+    let raw = r#"{"id":"sp-9","name":"Legacy","root":null,"env":{"kind":"local"},"createdAt":1.0,"updatedAt":1.0}"#;
+    let decoded: SpaceMeta = serde_json::from_str(raw).unwrap();
+    assert_eq!(decoded.project_id, None);
+    let encoded = serde_json::to_string(&decoded).unwrap();
+    assert!(!encoded.contains("projectId"));
 }
