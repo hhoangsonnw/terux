@@ -17,7 +17,7 @@ export function normalizePath(path: string): string {
   return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
 }
 
-export function basename(path: string): string {
+function basename(path: string): string {
   const normalized = normalizePath(path);
   return normalized.split("/").filter(Boolean).at(-1) ?? normalized;
 }

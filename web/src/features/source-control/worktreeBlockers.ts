@@ -3,7 +3,7 @@ import type {
   WorktreeRemoveReport_Serialize,
 } from "@/core/commands";
 
-export function describeBlocker(blocker: RemoveBlocker): string {
+function describeBlocker(blocker: RemoveBlocker): string {
   switch (blocker) {
     case "dirty":
       return "modified files";
