@@ -3,6 +3,7 @@ import { WindowControls } from "@/app/WindowControls";
 import type { AgentEntity, AgentsSummary } from "@/core/commands";
 import {
   createHeaderFileDrop,
+  type HeaderDropSlot,
   type HeaderDropTarget,
 } from "@/features/header/headerFileDrop";
 import { NotificationBell } from "@/features/header/NotificationBell";
@@ -24,7 +25,11 @@ type Props = {
   onOpenCommandPalette: () => void;
   onOpenFolder?: () => void;
   onOpenFile?: () => void;
-  onDropPaths?: (paths: string[], localOnly: boolean) => void | Promise<void>;
+  onDropPaths?: (
+    paths: string[],
+    localOnly: boolean,
+    slot?: HeaderDropSlot,
+  ) => void | Promise<void>;
   registerDropTarget?: (target: HeaderDropTarget | undefined) => void;
   onOpenSettings: () => void;
   onActivateAgent: (tabId: number, leafId: number) => void;
@@ -32,7 +37,10 @@ type Props = {
   agents?: AgentsSummary;
   agentEntities?: readonly AgentEntity[];
   spaceSwitcher?: Element;
-  renderTabs: (compact: Accessor<boolean>) => Element;
+  renderTabs: (
+    compact: Accessor<boolean>,
+    dropSlot?: Accessor<HeaderDropSlot | null>,
+  ) => Element;
   searchTarget?: SearchTarget | null;
   searchShortcut?: string;
   registerSearchFocus?: (focus: (() => void) | undefined) => void;
@@ -46,7 +54,10 @@ export function Header(props: Props) {
 
   const drop = createHeaderFileDrop({
     element: () => root,
-    onDropPaths: (paths, localOnly) => props.onDropPaths?.(paths, localOnly),
+    onDropPaths: (paths, localOnly, slot) =>
+      slot
+        ? props.onDropPaths?.(paths, localOnly, slot)
+        : props.onDropPaths?.(paths, localOnly),
   });
 
   onSettled(() => {
@@ -145,7 +156,7 @@ export function Header(props: Props) {
         data-tauri-drag-region=""
       >
         {props.spaceSwitcher}
-        {props.renderTabs(compact)}
+        {props.renderTabs(compact, drop.slot)}
         <div data-tauri-drag-region="" class="h-full min-w-2 flex-1" />
       </div>
 

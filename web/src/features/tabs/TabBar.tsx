@@ -4,12 +4,20 @@ import type {
   ShortcutId,
   SpaceMeta_Serialize,
   Tab_Serialize,
+  TabGroup_Serialize,
 } from "@/core/commands";
+import type { HeaderDropSlot } from "@/features/header/headerFileDrop";
 import {
   finishTabPointerGesture,
   type TabPointerGesture,
   tabDragStarted,
 } from "@/features/tabs/tabPointerGesture";
+import {
+  groupDotClass,
+  groupPillClass,
+  groupRingClass,
+  MAX_TAB_GROUP_SIZE,
+} from "@/features/tabs/tabGroupColors";
 import { Icon } from "@/ui/Icon";
 import { type MenuAction, MenuActions } from "@/ui/menu-items";
 import { type MenuAnchor, MenuPopup } from "@/ui/menu-popup";
@@ -27,6 +35,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import {
   createEffect,
+  createMemo,
   createSignal,
   createUniqueId,
   For,
@@ -56,6 +65,8 @@ export function TabBar(props: {
   activeId: number | null;
   spaceId: string | null;
   spaces: readonly SpaceMeta_Serialize[];
+  groups?: readonly TabGroup_Serialize[];
+  fileDropSlot?: HeaderDropSlot | null;
   agents?: TabAgents;
   compact?: boolean;
   onClose: (target: CloseTarget) => void;
@@ -74,10 +85,40 @@ export function TabBar(props: {
   let previousUserSelect: string | undefined;
   let observed: HTMLElement | undefined;
   const [drop, setDrop] = createSignal<{ id: number; gap: number }>();
+  const [mergeTarget, setMergeTarget] = createSignal<
+    { kind: "tab"; tabId: number } | { kind: "group"; groupId: string }
+  >();
   const [allLanguages, setAllLanguages] = createSignal(false);
   const [editing, setEditing] = createSignal<number>();
+  const [editingGroup, setEditingGroup] = createSignal<string>();
   const [popup, setPopup] = createSignal<Popup>();
   const [menuOpen, setMenuOpen] = createSignal(false);
+
+  const groupByTab = createMemo(() => {
+    const map = new Map<number, TabGroup_Serialize>();
+    for (const group of props.groups ?? []) {
+      for (const tabId of group.tabIds) {
+        map.set(tabId, group);
+      }
+    }
+    return map;
+  });
+
+  const groupStartByTab = createMemo(() => {
+    const seen = new Set<string>();
+    const map = new Map<number, TabGroup_Serialize>();
+    const lookup = groupByTab();
+    for (const tab of props.tabs) {
+      const group = lookup.get(tab.id);
+      if (group && !seen.has(group.id)) {
+        seen.add(group.id);
+        map.set(tab.id, group);
+      }
+    }
+    return map;
+  });
+
+  const groupOf = (tabId: number) => groupByTab().get(tabId);
   const menuTrigger = () => (menuOpen() ? popup()?.anchor.trigger : undefined);
   const newTabMenuOpen = () => menuOpen() && menuTrigger() === newTabButton;
   const [pill, setPill] = createSignal<{ left: number; width: number }>();
@@ -104,7 +145,11 @@ export function TabBar(props: {
   }
 
   createEffect(
-    () => ({ active: props.activeId, ids: props.tabs.map((tab) => tab.id) }),
+    () => ({
+      active: props.activeId,
+      ids: props.tabs.map((tab) => tab.id),
+      groups: props.groups,
+    }),
     ({ ids }) => {
       measure();
       if (!initialTabsPlaced && ids.length > 0) {
@@ -195,6 +240,48 @@ export function TabBar(props: {
     });
     return found < 0 ? cells.length : found;
   }
+  function resolveDragMerge(fromId: number, clientX: number, clientY: number) {
+    const fromGroup = groupOf(fromId);
+    for (const pillEl of list.querySelectorAll<HTMLElement>(
+      "[data-group-pill]",
+    )) {
+      const groupId = pillEl.dataset.groupPill;
+      if (!groupId || fromGroup?.id === groupId) continue;
+      const group = props.groups?.find((item) => item.id === groupId);
+      if (!group || group.tabIds.length >= MAX_TAB_GROUP_SIZE) continue;
+      const rect = pillEl.getBoundingClientRect();
+      if (
+        rect.width > 0 &&
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top - 10 &&
+        clientY <= rect.bottom + 10
+      ) {
+        return { kind: "group" as const, groupId };
+      }
+    }
+    for (const cell of list.querySelectorAll<HTMLElement>("[data-tab-id]")) {
+      const targetTabId = Number(cell.dataset.tabId);
+      if (!Number.isFinite(targetTabId) || targetTabId === fromId) continue;
+      const targetGroup = groupOf(targetTabId);
+      if (fromGroup && targetGroup && fromGroup.id === targetGroup.id) continue;
+      if (targetGroup && targetGroup.tabIds.length >= MAX_TAB_GROUP_SIZE) {
+        continue;
+      }
+      const rect = cell.getBoundingClientRect();
+      if (rect.width <= 0) continue;
+      const inset = rect.width * 0.25;
+      if (
+        clientX >= rect.left + inset &&
+        clientX <= rect.right - inset &&
+        clientY >= rect.top - 10 &&
+        clientY <= rect.bottom + 10
+      ) {
+        return { kind: "tab" as const, tabId: targetTabId };
+      }
+    }
+    return undefined;
+  }
   function move(event: PointerEvent) {
     if (!drag || drag.pointerId !== event.pointerId) return;
     if (!drag.active) {
@@ -204,7 +291,13 @@ export function TabBar(props: {
       document.body.style.userSelect = "none";
     }
     event.preventDefault();
-    setDrop({ id: drag.fromId, gap: gapAtX(event.clientX) });
+    const target = resolveDragMerge(drag.fromId, event.clientX, event.clientY);
+    setMergeTarget(target);
+    if (target) {
+      setDrop(undefined);
+    } else {
+      setDrop({ id: drag.fromId, gap: gapAtX(event.clientX) });
+    }
   }
   function endDrag(pointerId: number) {
     if (!drag || drag.pointerId !== pointerId) return;
@@ -217,12 +310,32 @@ export function TabBar(props: {
       previousUserSelect = undefined;
     }
     setDrop(undefined);
+    setMergeTarget(undefined);
   }
   function finishDrag(event: PointerEvent) {
     const commit = finishTabPointerGesture(drag, event.pointerId, event.button);
     if (!commit) return;
-    const gap = commit.reorder ? gapAtX(event.clientX) : null;
+    const merge = commit.reorder
+      ? resolveDragMerge(commit.tabId, event.clientX, event.clientY)
+      : undefined;
+    const gap = commit.reorder && !merge ? gapAtX(event.clientX) : null;
     endDrag(event.pointerId);
+    if (merge?.kind === "tab") {
+      void workspaceAction({
+        kind: "groupTabs",
+        tabId: commit.tabId,
+        targetTabId: merge.tabId,
+      });
+      return;
+    }
+    if (merge?.kind === "group") {
+      void workspaceAction({
+        kind: "addTabToGroup",
+        tabId: commit.tabId,
+        groupId: merge.groupId,
+      });
+      return;
+    }
     if (gap === null) {
       activate(commit.tabId);
       return;
@@ -348,7 +461,103 @@ export function TabBar(props: {
         select: () => props.onClose({ kind: "otherTabs", anchorId: tab.id }),
       },
     );
+    const currentGroup = groupOf(tab.id);
+    if (currentGroup) {
+      actions.push(
+        { label: "Tab group", kind: "separator" },
+        {
+          label: "Ungroup tab",
+          select: () =>
+            void workspaceAction({ kind: "ungroupTab", tabId: tab.id }),
+        },
+        {
+          label: "Equalize group layout",
+          select: () =>
+            void workspaceAction({
+              kind: "resetTabGroupLayout",
+              groupId: currentGroup.id,
+            }),
+        },
+        {
+          label: "Ungroup all",
+          select: () =>
+            void workspaceAction({
+              kind: "ungroupAll",
+              groupId: currentGroup.id,
+            }),
+        },
+      );
+    } else if (props.groups !== undefined && props.tabs.length > 1) {
+      const neighbor = props.tabs[index + 1] ?? props.tabs[index - 1];
+      const neighborGroup = neighbor ? groupOf(neighbor.id) : undefined;
+      const canGroupNeighbor =
+        neighbor &&
+        (!neighborGroup || neighborGroup.tabIds.length < MAX_TAB_GROUP_SIZE);
+      const joinable = props.groups.filter(
+        (group) => group.tabIds.length < MAX_TAB_GROUP_SIZE,
+      );
+      if (canGroupNeighbor || joinable.length > 0) {
+        actions.push({ label: "Tab group", kind: "separator" });
+      }
+      if (canGroupNeighbor) {
+        actions.push({
+          label: `Group with ${tabLabel(neighbor)}`,
+          select: () =>
+            void workspaceAction({
+              kind: "groupTabs",
+              tabId: tab.id,
+              targetTabId: neighbor.id,
+            }),
+        });
+      }
+      for (const group of joinable) {
+        actions.push({
+          label: `Add to ${group.name}`,
+          select: () =>
+            void workspaceAction({
+              kind: "addTabToGroup",
+              tabId: tab.id,
+              groupId: group.id,
+            }),
+        });
+      }
+    }
     return actions;
+  }
+  function groupActionsFor(group: TabGroup_Serialize): MenuAction[] {
+    return [
+      {
+        label: "Rename group",
+        icon: PencilEdit02Icon,
+        select: () => setEditingGroup(group.id),
+      },
+      {
+        label: group.collapsed ? "Expand group" : "Collapse group",
+        select: () =>
+          void workspaceAction({
+            kind: "toggleTabGroupCollapsed",
+            groupId: group.id,
+          }),
+      },
+      {
+        label: "Equalize layout",
+        select: () =>
+          void workspaceAction({
+            kind: "resetTabGroupLayout",
+            groupId: group.id,
+          }),
+      },
+      { label: "Group actions", kind: "separator" },
+      {
+        label: "Ungroup all",
+        icon: CancelCircleIcon,
+        select: () =>
+          void workspaceAction({
+            kind: "ungroupAll",
+            groupId: group.id,
+          }),
+      },
+    ];
   }
   function editorLanguages(tab: Tab_Serialize): MenuAction[] {
     if (tab.kind !== "editor") return [];
@@ -479,6 +688,21 @@ export function TabBar(props: {
           <For each={props.tabs} keyed={(tab) => tab.id}>
             {(tab, index) => {
               const active = () => tab().id === props.activeId;
+              const memberGroup = () => groupOf(tab().id);
+              const startingGroup = () => groupStartByTab().get(tab().id);
+              const accentRing = () => {
+                const g = memberGroup();
+                return g ? groupRingClass(g.color) : undefined;
+              };
+              const isDropHighlight = () => {
+                const currentMerge = mergeTarget();
+                if (
+                  currentMerge?.kind === "tab" &&
+                  currentMerge.tabId === tab().id
+                )
+                  return true;
+                return props.fileDropSlot?.tabId === tab().id;
+              };
               const canClose = () =>
                 props.tabs.length > 1 || tab().kind === "git-history";
               const preview = () => {
@@ -494,188 +718,301 @@ export function TabBar(props: {
               };
               return (
                 <>
-                  <Show when={showGap(index())}>
-                    <DropIndicator />
-                  </Show>
-                  <div
-                    role="presentation"
-                    data-tab-id={tab().id}
-                    data-tab-active={active() ? "true" : undefined}
-                    class={[
-                      "group relative z-[1] flex h-7 shrink-0 items-center rounded-md text-xs transition-colors",
-                      active()
-                        ? "text-foreground"
-                        : "text-muted-foreground hover:text-foreground/80",
-                      drop()?.id === tab().id && "opacity-50",
-                      entered() && !entered()?.has(tab().id) && "terax-tab-in",
-                    ]}
-                  >
-                    <Show
-                      when={editing() === tab().id}
-                      fallback={
-                        <>
-                          <Show when={tab().kind === "editor"}>
+                  <Show when={startingGroup()}>
+                    {(group) => {
+                      const pillClass = () => groupPillClass(group().color);
+                      const pillDot = () => groupDotClass(group().color);
+                      const pillHighlight = () => {
+                        const target = mergeTarget();
+                        return (
+                          (target?.kind === "group" &&
+                            target.groupId === group().id) ||
+                          props.fileDropSlot?.groupId === group().id
+                        );
+                      };
+                      const groupHasActive = () =>
+                        props.activeId !== null &&
+                        group().tabIds.includes(props.activeId);
+                      return (
+                        <Show
+                          when={editingGroup() === group().id}
+                          fallback={
                             <button
                               type="button"
-                              aria-label="Editor language"
-                              aria-haspopup="menu"
-                              aria-expanded={
-                                menuTrigger()?.dataset.tabLanguage ===
-                                String(tab().id)
-                                  ? "true"
-                                  : "false"
+                              data-group-pill={group().id}
+                              aria-label={`Tab group ${group().name} (${group().tabIds.length})`}
+                              title={`${group().name} (${group().tabIds.length}/${MAX_TAB_GROUP_SIZE}) - click to ${group().collapsed ? "expand" : "collapse"}, double-click to rename`}
+                              onClick={() => {
+                                if (group().collapsed && !groupHasActive()) {
+                                  const firstId = group().tabIds[0];
+                                  if (firstId !== undefined) activate(firstId);
+                                }
+                                void workspaceAction({
+                                  kind: "toggleTabGroupCollapsed",
+                                  groupId: group().id,
+                                });
+                              }}
+                              onDblClick={(event) => {
+                                event.stopPropagation();
+                                setEditingGroup(group().id);
+                              }}
+                              onContextMenu={(event) => {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                const usePointer =
+                                  event.clientX !== 0 || event.clientY !== 0;
+                                openTabContext(
+                                  event.currentTarget,
+                                  () => groupActionsFor(group()),
+                                  usePointer
+                                    ? { x: event.clientX, y: event.clientY }
+                                    : undefined,
+                                );
+                              }}
+                              class={[
+                                "ms-1 flex h-6 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors",
+                                pillClass(),
+                                groupHasActive()
+                                  ? "text-foreground"
+                                  : "text-muted-foreground hover:text-foreground",
+                                pillHighlight() && "ring-2 ring-primary",
+                              ]}
+                            >
+                              <span
+                                aria-hidden="true"
+                                class={[
+                                  "size-2 shrink-0 rounded-full",
+                                  pillDot(),
+                                ]}
+                              />
+                              <span class="max-w-24 truncate">
+                                {group().name}
+                              </span>
+                              <span class="rounded bg-background/50 px-1 text-[10px] tabular-nums opacity-75">
+                                {group().tabIds.length}
+                              </span>
+                            </button>
+                          }
+                        >
+                          <div class="ms-1 flex h-6 items-center gap-1.5 rounded-md bg-accent px-2 text-xs text-foreground">
+                            <span
+                              aria-hidden="true"
+                              class={[
+                                "size-2 shrink-0 rounded-full",
+                                pillDot(),
+                              ]}
+                            />
+                            <InlineRename
+                              initial={group().name}
+                              label="Rename tab group"
+                              class="w-24"
+                              onCommit={(name) => {
+                                if (name.trim()) {
+                                  void workspaceAction({
+                                    kind: "renameTabGroup",
+                                    groupId: group().id,
+                                    name,
+                                  });
+                                }
+                                setEditingGroup(undefined);
+                              }}
+                              onCancel={() => setEditingGroup(undefined)}
+                            />
+                          </div>
+                        </Show>
+                      );
+                    }}
+                  </Show>
+                  <Show when={!memberGroup()?.collapsed}>
+                    <Show when={showGap(index())}>
+                      <DropIndicator />
+                    </Show>
+                    <div
+                      role="presentation"
+                      data-tab-id={tab().id}
+                      data-tab-active={active() ? "true" : undefined}
+                      data-tab-group={memberGroup()?.id}
+                      class={[
+                        "group relative z-[1] flex h-7 shrink-0 items-center rounded-md text-xs transition-colors",
+                        active()
+                          ? "text-foreground"
+                          : "text-muted-foreground hover:text-foreground/80",
+                        accentRing() && `border-b-2 ${accentRing()}`,
+                        isDropHighlight() &&
+                          "bg-primary/15 ring-2 ring-primary",
+                        drop()?.id === tab().id && "opacity-50",
+                        entered() &&
+                          !entered()?.has(tab().id) &&
+                          "terax-tab-in",
+                      ]}
+                    >
+                      <Show
+                        when={editing() === tab().id}
+                        fallback={
+                          <>
+                            <Show when={tab().kind === "editor"}>
+                              <button
+                                type="button"
+                                aria-label="Editor language"
+                                aria-haspopup="menu"
+                                aria-expanded={
+                                  menuTrigger()?.dataset.tabLanguage ===
+                                  String(tab().id)
+                                    ? "true"
+                                    : "false"
+                                }
+                                aria-controls={
+                                  menuTrigger()?.dataset.tabLanguage ===
+                                  String(tab().id)
+                                    ? menuId
+                                    : undefined
+                                }
+                                data-tab-language={tab().id}
+                                class="ms-2 flex shrink-0 items-center rounded-sm hover:ring-1 hover:ring-primary/30"
+                                onClick={(event) => {
+                                  openEditorLanguages(event.currentTarget, () =>
+                                    editorLanguages(tab()),
+                                  );
+                                }}
+                                onKeyDown={(event) => {
+                                  if (
+                                    event.key !== "ArrowDown" &&
+                                    event.key !== "ArrowUp"
+                                  )
+                                    return;
+                                  event.preventDefault();
+                                  openEditorLanguages(
+                                    event.currentTarget,
+                                    () => editorLanguages(tab()),
+                                    event.key === "ArrowUp" ? "last" : "first",
+                                  );
+                                }}
+                              >
+                                <TabIcon tab={tab()} agents={props.agents} />
+                              </button>
+                            </Show>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={active() ? "true" : "false"}
+                              tabindex={
+                                active() ||
+                                (props.activeId === null && index() === 0)
+                                  ? 0
+                                  : -1
                               }
-                              aria-controls={
-                                menuTrigger()?.dataset.tabLanguage ===
-                                String(tab().id)
-                                  ? menuId
-                                  : undefined
+                              onPointerDown={(event) =>
+                                startDrag(event, tab().id)
                               }
-                              data-tab-language={tab().id}
-                              class="ms-2 flex shrink-0 items-center rounded-sm hover:ring-1 hover:ring-primary/30"
+                              onPointerMove={move}
+                              onPointerUp={finishDrag}
+                              onPointerCancel={(event) =>
+                                endDrag(event.pointerId)
+                              }
+                              onLostPointerCapture={(event) =>
+                                endDrag(event.pointerId)
+                              }
+                              onMouseDown={(event) => {
+                                if (event.button <= 1) event.preventDefault();
+                                // Some webviews never send auxclick for a middle press.
+                                if (event.button === 1 && canClose())
+                                  closeTab(tab().id);
+                              }}
                               onClick={(event) => {
-                                openEditorLanguages(event.currentTarget, () =>
-                                  editorLanguages(tab()),
+                                if (event.detail === 0) activate(tab().id);
+                              }}
+                              onDblClick={() => {
+                                if (preview())
+                                  void workspaceAction({
+                                    kind: "pinTab",
+                                    tabId: tab().id,
+                                  });
+                              }}
+                              onContextMenu={(event) => {
+                                event.preventDefault();
+                                const usePointer =
+                                  event.clientX !== 0 || event.clientY !== 0;
+                                openTabContext(
+                                  event.currentTarget,
+                                  () => actionsFor(tab()),
+                                  usePointer
+                                    ? { x: event.clientX, y: event.clientY }
+                                    : undefined,
                                 );
                               }}
                               onKeyDown={(event) => {
                                 if (
-                                  event.key !== "ArrowDown" &&
-                                  event.key !== "ArrowUp"
-                                )
-                                  return;
-                                event.preventDefault();
-                                openEditorLanguages(
-                                  event.currentTarget,
-                                  () => editorLanguages(tab()),
-                                  event.key === "ArrowUp" ? "last" : "first",
-                                );
+                                  event.key === "ContextMenu" ||
+                                  (event.key === "F10" && event.shiftKey)
+                                ) {
+                                  event.preventDefault();
+                                  openTabContext(event.currentTarget, () =>
+                                    actionsFor(tab()),
+                                  );
+                                } else focusRelative(event, tab().id);
                               }}
+                              class={[
+                                "flex h-full min-w-0 items-center gap-1.5 rounded-md py-1 font-medium whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                props.compact
+                                  ? "max-w-48 px-1.5"
+                                  : canClose()
+                                    ? "max-w-80 ps-2 pe-1"
+                                    : "max-w-80 px-2",
+                                tab().kind === "editor" && "ps-1.5",
+                              ]}
                             >
-                              <TabIcon tab={tab()} agents={props.agents} />
+                              <Show when={tab().kind !== "editor"}>
+                                <TabIcon tab={tab()} agents={props.agents} />
+                              </Show>
+                              <span class={["truncate", preview() && "italic"]}>
+                                {tabLabel(tab())}
+                              </span>
+                              <Show when={dirty()}>
+                                <span
+                                  role="img"
+                                  aria-label="Unsaved changes"
+                                  class="size-1.5 shrink-0 rounded-full bg-foreground/70"
+                                />
+                              </Show>
                             </button>
-                          </Show>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={active() ? "true" : "false"}
-                            tabindex={
-                              active() ||
-                              (props.activeId === null && index() === 0)
-                                ? 0
-                                : -1
-                            }
-                            onPointerDown={(event) =>
-                              startDrag(event, tab().id)
-                            }
-                            onPointerMove={move}
-                            onPointerUp={finishDrag}
-                            onPointerCancel={(event) =>
-                              endDrag(event.pointerId)
-                            }
-                            onLostPointerCapture={(event) =>
-                              endDrag(event.pointerId)
-                            }
-                            onMouseDown={(event) => {
-                              if (event.button <= 1) event.preventDefault();
-                              // Some webviews never send auxclick for a middle press.
-                              if (event.button === 1 && canClose())
-                                closeTab(tab().id);
-                            }}
-                            onClick={(event) => {
-                              if (event.detail === 0) activate(tab().id);
-                            }}
-                            onDblClick={() => {
-                              if (preview())
-                                void workspaceAction({
-                                  kind: "pinTab",
-                                  tabId: tab().id,
-                                });
-                            }}
-                            onContextMenu={(event) => {
-                              event.preventDefault();
-                              const usePointer =
-                                event.clientX !== 0 || event.clientY !== 0;
-                              openTabContext(
-                                event.currentTarget,
-                                () => actionsFor(tab()),
-                                usePointer
-                                  ? { x: event.clientX, y: event.clientY }
-                                  : undefined,
-                              );
-                            }}
-                            onKeyDown={(event) => {
-                              if (
-                                event.key === "ContextMenu" ||
-                                (event.key === "F10" && event.shiftKey)
-                              ) {
-                                event.preventDefault();
-                                openTabContext(event.currentTarget, () =>
-                                  actionsFor(tab()),
-                                );
-                              } else focusRelative(event, tab().id);
-                            }}
-                            class={[
-                              "flex h-full min-w-0 items-center gap-1.5 rounded-md py-1 font-medium whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-                              props.compact
-                                ? "max-w-48 px-1.5"
-                                : canClose()
-                                  ? "max-w-80 ps-2 pe-1"
-                                  : "max-w-80 px-2",
-                              tab().kind === "editor" && "ps-1.5",
-                            ]}
-                          >
-                            <Show when={tab().kind !== "editor"}>
-                              <TabIcon tab={tab()} agents={props.agents} />
+                            <Show when={canClose()}>
+                              <button
+                                type="button"
+                                tabindex={-1}
+                                aria-label="Close tab"
+                                class="mr-1 rounded p-0.5 opacity-0 transition-opacity hover:bg-accent hover:opacity-100 group-hover:opacity-60 group-focus-within:opacity-60"
+                                onClick={() => closeTab(tab().id)}
+                              >
+                                <Icon
+                                  icon={Cancel01Icon}
+                                  size={11}
+                                  strokeWidth={2}
+                                />
+                              </button>
                             </Show>
-                            <span class={["truncate", preview() && "italic"]}>
-                              {tabLabel(tab())}
-                            </span>
-                            <Show when={dirty()}>
-                              <span
-                                role="img"
-                                aria-label="Unsaved changes"
-                                class="size-1.5 shrink-0 rounded-full bg-foreground/70"
-                              />
-                            </Show>
-                          </button>
-                          <Show when={canClose()}>
-                            <button
-                              type="button"
-                              tabindex={-1}
-                              aria-label="Close tab"
-                              class="mr-1 rounded p-0.5 opacity-0 transition-opacity hover:bg-accent hover:opacity-100 group-hover:opacity-60 group-focus-within:opacity-60"
-                              onClick={() => closeTab(tab().id)}
-                            >
-                              <Icon
-                                icon={Cancel01Icon}
-                                size={11}
-                                strokeWidth={2}
-                              />
-                            </button>
-                          </Show>
-                        </>
-                      }
-                    >
-                      <div class="flex h-7 items-center gap-1.5 rounded-md bg-accent px-2 text-foreground">
-                        <TabIcon tab={tab()} agents={props.agents} />
-                        <InlineRename
-                          initial={tabLabel(tab())}
-                          label="Rename tab"
-                          class="w-28"
-                          onCommit={(title) => {
-                            void workspaceAction({
-                              kind: "renameTab",
-                              tabId: tab().id,
-                              title,
-                            });
-                            setEditing(undefined);
-                          }}
-                          onCancel={() => setEditing(undefined)}
-                        />
-                      </div>
-                    </Show>
-                  </div>
+                          </>
+                        }
+                      >
+                        <div class="flex h-7 items-center gap-1.5 rounded-md bg-accent px-2 text-foreground">
+                          <TabIcon tab={tab()} agents={props.agents} />
+                          <InlineRename
+                            initial={tabLabel(tab())}
+                            label="Rename tab"
+                            class="w-28"
+                            onCommit={(title) => {
+                              void workspaceAction({
+                                kind: "renameTab",
+                                tabId: tab().id,
+                                title,
+                              });
+                              setEditing(undefined);
+                            }}
+                            onCancel={() => setEditing(undefined)}
+                          />
+                        </div>
+                      </Show>
+                    </div>
+                  </Show>
                 </>
               );
             }}

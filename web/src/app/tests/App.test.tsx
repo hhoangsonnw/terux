@@ -831,3 +831,153 @@ it("opens folders as terminal tabs and files as tabs from header picker buttons 
     });
   });
 });
+
+it("renders tiled tab groups with dynamic scaling, overlay dividers, and drop-onto-tab grouping", async () => {
+  vi.mocked(useTopic).mockImplementation(((topic: string) => {
+    if (topic === "workspace")
+      return {
+        get value() {
+          return {
+            activeId: "a",
+            spaces: [
+              {
+                id: "a",
+                name: "Project",
+                root: "/work",
+                env: { kind: "local" },
+              },
+            ],
+          };
+        },
+      };
+    if (topic === "space:a")
+      return {
+        get value() {
+          return {
+            activeTabId: 2,
+            tabMru: [2, 1, 3],
+            tabs: [
+              {
+                id: 1,
+                kind: "terminal",
+                title: "Shell",
+                cold: false,
+                blocks: false,
+                private: false,
+                activeLeafId: 1,
+                tree: { kind: "leaf", id: 1, slotId: 1, cwd: "/work" },
+                cwd: "/work",
+                customTitle: null,
+              },
+              {
+                id: 2,
+                kind: "editor",
+                title: "a.ts",
+                cold: false,
+                path: "/work/a.ts",
+                dirty: false,
+                preview: false,
+                overrideLanguage: null,
+              },
+              {
+                id: 3,
+                kind: "editor",
+                title: "b.ts",
+                cold: false,
+                path: "/work/b.ts",
+                dirty: false,
+                preview: false,
+                overrideLanguage: null,
+              },
+            ],
+            groups: [
+              {
+                id: "grp-1",
+                name: "Review",
+                color: 1,
+                tabIds: [1, 2, 3],
+                collapsed: false,
+                rowRatios: [0.5, 0.5],
+                colRatios: [[0.5, 0.5], [1]],
+              },
+            ],
+          };
+        },
+      };
+    return {};
+  }) as typeof useTopic);
+
+  const view = render(() => (
+    <App
+      registry={{
+        editor: (pane) => <div>editor:{pane.tab.title}</div>,
+        explorer: () => null,
+      }}
+    />
+  ));
+  await vi.dynamicImportSettled();
+  flush();
+
+  const tile1 = view.container.querySelector<HTMLElement>(
+    '[data-group-tile="1"]',
+  );
+  const tile2 = view.container.querySelector<HTMLElement>(
+    '[data-group-tile="2"]',
+  );
+  const tile3 = view.container.querySelector<HTMLElement>(
+    '[data-group-tile="3"]',
+  );
+  expect(tile1?.style.width).toBe("50%");
+  expect(tile1?.style.height).toBe("50%");
+  expect(tile2?.style.left).toBe("50%");
+  expect(tile3?.style.top).toBe("50%");
+  expect(tile3?.style.width).toBe("100%");
+
+  // Shared terminal canvas stays visible while an editor in the group is focused.
+  const area = view.container.querySelector<HTMLElement>(
+    "[data-terminal-area]",
+  );
+  expect(area?.classList.contains("opacity-0")).toBe(false);
+
+  // Lazy TabGroupOverlay dividers render (1 col divider in top row + 1 row divider).
+  const dividers = view.container.querySelectorAll("[data-group-divider]");
+  expect(dividers).toHaveLength(2);
+  fireEvent.dblClick(dividers[0]);
+  expect(commands.workspaceCommand).toHaveBeenCalledWith({
+    kind: "resetTabGroupLayout",
+    groupId: "grp-1",
+  });
+
+  // Dropping a folder onto tab 1 groups the newly created terminal tab into tab 1's group.
+  const headerRoot = screen
+    .getByRole("button", { name: "Open folder" })
+    .closest("[data-tauri-drag-region]") as HTMLElement;
+  headerRoot.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 40);
+  const tab1El = view.container.querySelector<HTMLElement>('[data-tab-id="1"]');
+  if (tab1El) tab1El.getBoundingClientRect = () => new DOMRect(200, 6, 90, 28);
+
+  vi.mocked(commands.fsClassifyPaths).mockResolvedValueOnce([
+    { path: "/dropped/sub", kind: "dir" },
+  ]);
+  vi.mocked(commands.workspaceCommand)
+    .mockResolvedValueOnce(99)
+    .mockResolvedValueOnce(null);
+
+  for (const listener of webviewDropListeners) {
+    listener({
+      payload: {
+        type: "drop",
+        paths: ["/dropped/sub"],
+        position: { x: 240, y: 20 },
+      },
+    });
+  }
+
+  await vi.waitFor(() => {
+    expect(commands.workspaceCommand).toHaveBeenCalledWith({
+      kind: "groupTabs",
+      tabId: 99,
+      targetTabId: 1,
+    });
+  });
+});

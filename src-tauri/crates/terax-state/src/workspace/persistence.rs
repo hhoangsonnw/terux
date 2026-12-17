@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::group::TabGroup;
 use super::pane::{SplitDir, equal_ratios, normalized_ratios};
 use super::{
     DEFAULT_SPACE_ID, PaneNode, Space, SpaceMeta, Tab, TabId, TabKind, TerminalTab, Workspace,
@@ -64,6 +65,22 @@ enum DiskTab {
     Markdown {
         path: String,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskTabGroup {
+    id: String,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<u8>,
+    tab_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    collapsed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    row_ratios: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    col_ratios: Vec<Vec<f64>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -131,13 +148,51 @@ pub fn load_workspace(bytes: &[u8]) -> Result<Workspace, PersistenceError> {
             .get(saved_index)
             .or_else(|| tabs.first())
             .map(|tab| tab.id);
-        workspace.spaces.push(Space {
+        let mut groups = Vec::new();
+        let group_values = state
+            .as_object_mut()
+            .and_then(|state| state.remove("groups"));
+        if let Some(Value::Array(values)) = group_values {
+            for value in values {
+                if let Ok(disk_group) = serde_json::from_value::<DiskTabGroup>(value) {
+                    if let Some(seq) = disk_group
+                        .id
+                        .strip_prefix("grp-")
+                        .and_then(|rest| rest.parse::<u32>().ok())
+                    {
+                        workspace.next_group_id = workspace.next_group_id.max(seq);
+                    }
+                    let tab_ids: Vec<_> = disk_group
+                        .tab_indices
+                        .into_iter()
+                        .filter_map(|idx| tabs.get(idx).map(|tab| tab.id))
+                        .collect();
+                    let mut group = TabGroup {
+                        id: disk_group.id,
+                        name: disk_group.name,
+                        color: disk_group.color.filter(|c| *c < super::TAB_GROUP_COLORS),
+                        tab_ids,
+                        collapsed: disk_group.collapsed,
+                        row_ratios: disk_group.row_ratios,
+                        col_ratios: disk_group.col_ratios,
+                    };
+                    group.normalize_ratios();
+                    if group.tab_ids.len() >= 2 {
+                        groups.push(group);
+                    }
+                }
+            }
+        }
+        let mut space = Space {
             meta,
             tabs,
             active_tab_id,
             tab_mru: active_tab_id.into_iter().collect(),
             persisted_active_tab_id: active_tab_id,
-        });
+            groups,
+        };
+        space.prune_groups();
+        workspace.spaces.push(space);
     }
     workspace.active_id = saved_active
         .as_ref()
@@ -374,14 +429,42 @@ pub fn save_workspace(workspace: &Workspace) -> Result<Vec<u8>, PersistenceError
     let spaces: Vec<_> = workspace.spaces.iter().map(|space| &space.meta).collect();
     store.insert("spaces".into(), serde_json::to_value(spaces)?);
     for space in &workspace.spaces {
-        let tabs: Vec<_> = space.tabs.iter().filter_map(write_tab).collect();
-        store.insert(
-            format!("state:{}", space.meta.id),
-            serde_json::json!({
-                "tabs": tabs,
-                "activeTabIndex": active_disk_tab(workspace, space).map_or(0, |(index, _)| index),
-            }),
-        );
+        let mut persisted_ids = Vec::new();
+        let mut tabs = Vec::new();
+        for tab in &space.tabs {
+            if let Some(disk_tab) = write_tab(tab) {
+                persisted_ids.push(tab.id);
+                tabs.push(disk_tab);
+            }
+        }
+        let groups: Vec<_> = space
+            .groups
+            .iter()
+            .filter_map(|group| {
+                let tab_indices: Vec<_> = group
+                    .tab_ids
+                    .iter()
+                    .filter_map(|id| persisted_ids.iter().position(|candidate| candidate == id))
+                    .collect();
+                (tab_indices.len() >= 2).then(|| DiskTabGroup {
+                    id: group.id.clone(),
+                    name: group.name.clone(),
+                    color: group.color,
+                    tab_indices,
+                    collapsed: group.collapsed,
+                    row_ratios: group.row_ratios.clone(),
+                    col_ratios: group.col_ratios.clone(),
+                })
+            })
+            .collect();
+        let mut space_state = serde_json::json!({
+            "tabs": tabs,
+            "activeTabIndex": active_disk_tab(workspace, space).map_or(0, |(index, _)| index),
+        });
+        if !groups.is_empty() {
+            space_state["groups"] = serde_json::to_value(groups)?;
+        }
+        store.insert(format!("state:{}", space.meta.id), space_state);
     }
     Ok(serde_json::to_vec_pretty(&store)?)
 }
@@ -496,6 +579,7 @@ pub fn boot_workspace(
             active_tab_id: None,
             tab_mru: Vec::new(),
             persisted_active_tab_id: None,
+            groups: Vec::new(),
         });
     }
     if let Some(cwd) = &explicit_launch_dir {

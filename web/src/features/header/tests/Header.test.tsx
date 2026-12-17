@@ -275,3 +275,44 @@ it("tracks native and internal drops over the header bar and forwards dropped pa
   view.unmount();
   expect(dropTarget).toBeUndefined();
 });
+
+it("forwards the hovered tab target when dropping files or folders onto a tab", () => {
+  const onDropPaths = vi.fn();
+  let dropTarget: HeaderDropTarget | undefined;
+  const view = render(() => (
+    <Header
+      onToggleSidebar={vi.fn()}
+      onOpenCommandPalette={vi.fn()}
+      onOpenSettings={vi.fn()}
+      onActivateAgent={vi.fn()}
+      onActivateLocalAgent={vi.fn()}
+      onDropPaths={onDropPaths}
+      registerDropTarget={(target) => {
+        dropTarget = target;
+      }}
+      renderTabs={(_compact, dropSlot) => (
+        <div
+          data-tab-id="42"
+          data-drop-tab={String(dropSlot?.()?.tabId ?? "")}
+        />
+      )}
+    />
+  ));
+  flush();
+
+  const headerRoot = view.container.firstElementChild as HTMLElement;
+  headerRoot.getBoundingClientRect = () => new DOMRect(0, 0, 900, 40);
+  const tabEl = view.container.querySelector<HTMLElement>('[data-tab-id="42"]');
+  expect(tabEl).toBeTruthy();
+  if (tabEl) tabEl.getBoundingClientRect = () => new DOMRect(300, 4, 120, 32);
+
+  expect(dropTarget?.updateTarget(350, 20)).toBe(true);
+  flush();
+  expect(tabEl?.getAttribute("data-drop-tab")).toBe("42");
+
+  expect(dropTarget?.dropPath(["/repo/sub"], 350, 20)).toBe(true);
+  flush();
+  expect(onDropPaths).toHaveBeenCalledExactlyOnceWith(["/repo/sub"], false, {
+    tabId: 42,
+  });
+});

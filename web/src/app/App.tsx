@@ -1,6 +1,4 @@
-import { CloseDialog } from "@/app/CloseDialog";
 import { reportError } from "@/app/close";
-import { NewFileDialog } from "@/app/NewFileDialog";
 import { providerAvailability } from "@/app/providerAvailability";
 import { repositorySummary } from "@/app/repositorySummary";
 import {
@@ -35,7 +33,11 @@ import { installControlBridge } from "@/features/control";
 import type { InlineCompletionProvider } from "@/features/editor";
 import { editorRegistry } from "@/features/editor";
 import type { FileExplorerHandle } from "@/features/explorer";
-import { Header, type HeaderDropTarget } from "@/features/header";
+import {
+  Header,
+  type HeaderDropSlot,
+  type HeaderDropTarget,
+} from "@/features/header";
 import {
   activeTerminalCwd,
   type InputMode,
@@ -65,6 +67,8 @@ import { createSidebar, Sidebar } from "@/features/sidebar";
 import { SpaceSwitcher } from "@/features/spaces";
 import { StatusBar } from "@/features/statusbar";
 import { loadAgentLauncher, TabBar } from "@/features/tabs";
+import { groupRingClass } from "@/features/tabs/tabGroupColors";
+import type { computeGroupLayout } from "@/features/tabs/tabGroupLayout";
 import type { createTerminalFeature } from "@/features/terminal";
 import {
   loadTerminalDiagnostics,
@@ -107,6 +111,17 @@ const SshConnectDialog = lazy(
   () => import("@/features/spaces/SshConnectDialog"),
   { export: "SshConnectDialog" },
 );
+const CloseDialog = lazy(() => import("@/app/CloseDialog"), {
+  export: "CloseDialog",
+});
+const NewFileDialog = lazy(() => import("@/app/NewFileDialog"), {
+  export: "NewFileDialog",
+});
+const loadTabGroupOverlay = () => import("@/features/tabs/TabGroupOverlay");
+const TabGroupOverlay = lazy(loadTabGroupOverlay);
+const TabGroupTileBar = lazy(loadTabGroupOverlay, {
+  export: "TabGroupTileBar",
+});
 const BenchBridge = __TERAX_BENCH__ ? lazy(loadBenchBridge) : null;
 
 function filePath(tab?: Tab_Serialize) {
@@ -273,10 +288,78 @@ export function App(props: {
     if (mode === "ai") openAssistant();
     else setAssistantVisible(false);
   };
-  const [visible, setVisible] = createSignal<{
-    tab: number;
-    leaves: readonly number[];
-  }>();
+  const [visibleLeaves, setVisibleLeaves] = createSignal<
+    Record<number, readonly number[]>
+  >({});
+  const [maximizedGroupTabId, setMaximizedGroupTabId] = createSignal<
+    number | null
+  >(null);
+  const [liveGroupLayout, setLiveGroupLayout] = createSignal<{
+    groupId: string;
+    rowRatios: number[];
+    colRatios: number[][];
+  } | null>(null);
+  const [groupCompute, setGroupCompute] =
+    createSignal<typeof computeGroupLayout>();
+
+  const activeGroup = createMemo(() => {
+    const id = space()?.activeTabId;
+    if (id == null) return undefined;
+    const group = (space()?.groups ?? []).find((item) =>
+      item.tabIds.includes(id),
+    );
+    return group && group.tabIds.length >= 2 ? group : undefined;
+  });
+
+  let groupComputeRequested = false;
+  createEffect(
+    () => !!activeGroup(),
+    (active) => {
+      if (active && !groupComputeRequested) {
+        groupComputeRequested = true;
+        void loadTabGroupOverlay()
+          .then((mod) => setGroupCompute(() => mod.computeGroupLayout))
+          .catch((error) => {
+            groupComputeRequested = false;
+            reportError(error);
+          });
+      }
+    },
+  );
+
+  createEffect(
+    () => activeGroup()?.id,
+    () => {
+      setMaximizedGroupTabId(null);
+      setLiveGroupLayout(null);
+    },
+  );
+
+  const visibleTabIds = createMemo(() => {
+    const activeId = space()?.activeTabId;
+    if (activeId == null) return new Set<number>();
+    const group = activeGroup();
+    const maxId = maximizedGroupTabId();
+    if (group && (maxId == null || !group.tabIds.includes(maxId))) {
+      return new Set<number>(group.tabIds);
+    }
+    return new Set<number>([activeId]);
+  });
+
+  const groupLayout = createMemo(() => {
+    const group = activeGroup();
+    const compute = groupCompute();
+    const maxId = maximizedGroupTabId();
+    if (!group || !compute || (maxId != null && group.tabIds.includes(maxId))) {
+      return undefined;
+    }
+    const live = liveGroupLayout();
+    const rowRatios =
+      live && live.groupId === group.id ? live.rowRatios : group.rowRatios;
+    const colRatios =
+      live && live.groupId === group.id ? live.colRatios : group.colRatios;
+    return compute(group.tabIds, rowRatios, colRatios);
+  });
   const [attachment, setAttachment] = createSignal<string>();
   function attachFile(path: string) {
     if (privateTerminal() || !canOpenAssistant()) return;
@@ -382,8 +465,13 @@ export function App(props: {
     root,
     agents: () => entities?.value,
     assistantVisible: () => assistantVisible() || mini(),
-    visiblePaneIds: () =>
-      visible()?.tab === active()?.id ? visible()?.leaves : undefined,
+    visiblePaneIds: () => {
+      const leavesByTab = visibleLeaves();
+      const ids = Array.from(visibleTabIds()).flatMap(
+        (id) => leavesByTab[id] ?? [],
+      );
+      return ids.length > 0 ? ids : undefined;
+    },
     activateAgent: (notification) => {
       if (notification.source === "local") openConversation();
       else if (notification.tabId != null)
@@ -407,6 +495,10 @@ export function App(props: {
         .filter(({ tab }) => !currentIds.has(tab.id))
         .map(({ tab }) => tab),
     ];
+  });
+  const hasVisibleTerminal = createMemo(() => {
+    const ids = visibleTabIds();
+    return panels().some((tab) => tab.kind === "terminal" && ids.has(tab.id));
   });
   const openEditor = createEditorOpener({
     spaceId: () => meta()?.id,
@@ -723,14 +815,50 @@ export function App(props: {
       if (native) void commands.ptySetBroadcast(state.ids).catch(reportError);
     },
   );
-  async function openDroppedPaths(paths: string[], localOnly: boolean) {
+  async function openTerminalAsync(path: string): Promise<number | null> {
+    const id = meta()?.id;
+    if (!id) return null;
+    return commands.workspaceCommand({
+      kind: "openTab",
+      spaceId: id,
+      tab: { kind: "terminal", cwd: path, blocks: false, private: false },
+      activate: true,
+    });
+  }
+  async function openDroppedPaths(
+    paths: string[],
+    localOnly: boolean,
+    slot?: HeaderDropSlot,
+  ) {
     const entries = await commands.fsClassifyPaths(
       paths,
       localOnly ? null : (environment() ?? null),
     );
+    let targetGroupId = slot?.groupId;
+    const anchorTabId = slot?.tabId;
     for (const entry of entries) {
-      if (entry.kind === "dir") openTerminal(entry.path);
-      else await previews.openFile(entry.path, true);
+      const createdId =
+        entry.kind === "dir"
+          ? await openTerminalAsync(entry.path)
+          : ((await previews.openFile(entry.path, true)) ?? null);
+      if (createdId == null) continue;
+      if (targetGroupId) {
+        await commands.workspaceCommand({
+          kind: "addTabToGroup",
+          tabId: createdId,
+          groupId: targetGroupId,
+        });
+      } else if (anchorTabId != null && createdId !== anchorTabId) {
+        await commands.workspaceCommand({
+          kind: "groupTabs",
+          tabId: createdId,
+          targetTabId: anchorTabId,
+        });
+        const createdGroup = (space()?.groups ?? []).find((g) =>
+          g.tabIds.includes(createdId),
+        );
+        if (createdGroup) targetGroupId = createdGroup.id;
+      }
     }
   }
   async function pickAndOpenFolder() {
@@ -955,8 +1083,8 @@ export function App(props: {
           onOpenCommandPalette={() => setPalette("commands")}
           onOpenFolder={() => void pickAndOpenFolder().catch(reportError)}
           onOpenFile={() => void pickAndOpenFile().catch(reportError)}
-          onDropPaths={(paths, localOnly) =>
-            void openDroppedPaths(paths, localOnly).catch(reportError)
+          onDropPaths={(paths, localOnly, slot) =>
+            void openDroppedPaths(paths, localOnly, slot).catch(reportError)
           }
           registerDropTarget={(target) => {
             headerDrop = target;
@@ -984,12 +1112,14 @@ export function App(props: {
               onClose={close.request}
             />
           }
-          renderTabs={(compact) => (
+          renderTabs={(compact, dropSlot) => (
             <TabBar
               tabs={space()?.tabs ?? []}
               activeId={space()?.activeTabId ?? null}
               spaceId={meta()?.id ?? null}
               spaces={workspace()?.spaces ?? []}
+              groups={space()?.groups}
+              fileDropSlot={dropSlot?.() ?? null}
               agents={entities?.value}
               compact={compact()}
               onClose={close.request}
@@ -1039,39 +1169,167 @@ export function App(props: {
                   aria-hidden="true"
                   class={[
                     "zoom-exempt pointer-events-none absolute inset-0 overflow-hidden",
-                    !activeTerminal() && "opacity-0",
+                    !hasVisibleTerminal() && "opacity-0",
                   ]}
                 />
                 <For each={panels()} keyed={(tab) => tab.id}>
-                  {(tab) => (
-                    <Show
-                      when={!tab().cold || tab().id === space()?.activeTabId}
-                    >
-                      <div
-                        data-active-panel={String(
-                          tab().id === space()?.activeTabId,
-                        )}
-                        hidden={tab().id !== space()?.activeTabId}
-                        class={[
-                          "absolute inset-0",
-                          tab().kind === "terminal" && "px-3 pt-2 pb-2",
-                        ]}
-                      >
-                        <PaneTree
-                          tab={tab()}
-                          visible={tab().id === space()?.activeTabId}
-                          registry={registry}
-                          runtime={paneRuntime}
-                          onError={reportError}
-                          onVisibleLeavesChanged={(id, leaves) => {
-                            if (id === space()?.activeTabId)
-                              setVisible({ tab: id, leaves });
+                  {(tab) => {
+                    const isVisible = () => visibleTabIds().has(tab().id);
+                    const tileRect = () => groupLayout()?.tiles.get(tab().id);
+                    const isActive = () => tab().id === space()?.activeTabId;
+                    const groupRing = () => {
+                      const g = activeGroup();
+                      return g ? groupRingClass(g.color) : undefined;
+                    };
+                    const isMaximized = () =>
+                      maximizedGroupTabId() === tab().id;
+                    return (
+                      <Show when={!tab().cold || isVisible()}>
+                        {/* biome-ignore lint/a11y/noStaticElementInteractions: Tiled container focuses its member tab when clicked or focused. */}
+                        <div
+                          data-active-panel={String(isActive())}
+                          data-group-tile={tileRect() ? tab().id : undefined}
+                          hidden={!isVisible()}
+                          onMouseDown={() => {
+                            if (tileRect() && !isActive()) {
+                              act({ kind: "focusTab", tabId: tab().id });
+                            }
                           }}
-                        />
-                      </div>
-                    </Show>
-                  )}
+                          onFocusIn={() => {
+                            if (tileRect() && !isActive()) {
+                              act({ kind: "focusTab", tabId: tab().id });
+                            }
+                          }}
+                          style={
+                            tileRect()
+                              ? {
+                                  top: `${tileRect()?.topPct}%`,
+                                  left: `${tileRect()?.leftPct}%`,
+                                  width: `${tileRect()?.widthPct}%`,
+                                  height: `${tileRect()?.heightPct}%`,
+                                }
+                              : undefined
+                          }
+                          class={[
+                            "absolute flex flex-col overflow-hidden",
+                            tileRect()
+                              ? "p-[2px]"
+                              : [
+                                  "inset-0",
+                                  tab().kind === "terminal" && "px-3 pt-2 pb-2",
+                                ],
+                          ]}
+                        >
+                          <div
+                            class={[
+                              "flex min-h-0 flex-1 flex-col overflow-hidden",
+                              (tileRect() || isMaximized()) &&
+                                "rounded-md border",
+                              (tileRect() || isMaximized()) &&
+                                (isActive()
+                                  ? (groupRing() ?? "border-primary/60")
+                                  : "border-border/50"),
+                            ]}
+                          >
+                            <Show when={tileRect() || isMaximized()}>
+                              <Loading>
+                                <TabGroupTileBar
+                                  title={tab().title}
+                                  active={isActive()}
+                                  color={activeGroup()?.color}
+                                  maximized={isMaximized()}
+                                  onToggleMaximize={() =>
+                                    setMaximizedGroupTabId((current) =>
+                                      current === tab().id ? null : tab().id,
+                                    )
+                                  }
+                                  onUngroup={() =>
+                                    act({
+                                      kind: "ungroupTab",
+                                      tabId: tab().id,
+                                    })
+                                  }
+                                  onClose={() =>
+                                    close.request({
+                                      kind: "tab",
+                                      tabId: tab().id,
+                                    })
+                                  }
+                                />
+                              </Loading>
+                            </Show>
+                            <div
+                              class={[
+                                "relative min-h-0 flex-1 overflow-hidden",
+                                (tileRect() || isMaximized()) &&
+                                  (tab().kind === "terminal"
+                                    ? "p-1.5"
+                                    : "bg-background"),
+                              ]}
+                            >
+                              <PaneTree
+                                tab={tab()}
+                                visible={isVisible()}
+                                registry={registry}
+                                runtime={paneRuntime}
+                                onError={reportError}
+                                onVisibleLeavesChanged={(id, leaves) => {
+                                  setVisibleLeaves((current) => ({
+                                    ...current,
+                                    [id]: leaves,
+                                  }));
+                                }}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      </Show>
+                    );
+                  }}
                 </For>
+                <Show when={groupLayout()}>
+                  {(layout) => (
+                    <Loading>
+                      <TabGroupOverlay
+                        rowRatios={layout().rowRatios}
+                        colRatios={layout().colRatios}
+                        dividers={layout().dividers}
+                        onPreview={(rowRatios, colRatios) => {
+                          const g = activeGroup();
+                          if (g) {
+                            setLiveGroupLayout({
+                              groupId: g.id,
+                              rowRatios,
+                              colRatios,
+                            });
+                          }
+                        }}
+                        onCommit={(rowRatios, colRatios) => {
+                          const g = activeGroup();
+                          setLiveGroupLayout(null);
+                          if (g) {
+                            act({
+                              kind: "resizeTabGroup",
+                              groupId: g.id,
+                              rowRatios,
+                              colRatios,
+                            });
+                          }
+                        }}
+                        onReset={() => {
+                          const g = activeGroup();
+                          setLiveGroupLayout(null);
+                          if (g) {
+                            act({
+                              kind: "resetTabGroupLayout",
+                              groupId: g.id,
+                            });
+                          }
+                        }}
+                      />
+                    </Loading>
+                  )}
+                </Show>
               </div>
               <WorkspaceInputBar
                 native={native}
@@ -1290,12 +1548,14 @@ export function App(props: {
       </Show>
       <Show when={dialog()?.kind === "editor" && meta()}>
         {(s) => (
-          <NewFileDialog
-            root={root()}
-            spaceId={s().id}
-            env={s().env}
-            dismiss={() => setDialog(null)}
-          />
+          <Loading>
+            <NewFileDialog
+              root={root()}
+              spaceId={s().id}
+              env={s().env}
+              dismiss={() => setDialog(null)}
+            />
+          </Loading>
         )}
       </Show>
       <Show when={agentLaunchDialog()} keyed>
@@ -1354,12 +1614,16 @@ export function App(props: {
           />
         </Loading>
       )}
-      <CloseDialog
-        plan={close.pending()}
-        tabs={panels()}
-        onCancel={close.cancel}
-        onConfirm={close.confirm}
-      />
+      <Show when={close.pending()}>
+        <Loading>
+          <CloseDialog
+            plan={close.pending()}
+            tabs={panels()}
+            onCancel={close.cancel}
+            onConfirm={close.confirm}
+          />
+        </Loading>
+      </Show>
     </div>
   );
   return (

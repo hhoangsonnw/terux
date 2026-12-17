@@ -427,6 +427,7 @@ impl Workspace {
             }
             space.tabs.retain(|tab| !close_ids.contains(&tab.id));
             space.tab_mru.retain(|id| !close_ids.contains(id));
+            space.prune_groups();
         }
         for (index, replacement, replaced_id) in replacements {
             let id = replacement.id;

@@ -4,6 +4,11 @@ import { listenWindowFileDrop } from "@/core/windowFileDrop";
 import { isTauri } from "@tauri-apps/api/core";
 import { createSignal, onCleanup, onSettled } from "solid-js";
 
+export type HeaderDropSlot = {
+  tabId?: number;
+  groupId?: string;
+};
+
 export type HeaderDropTarget = {
   updateTarget(x: number, y: number): boolean;
   dropPath(paths: string[], x: number, y: number): boolean;
@@ -27,33 +32,65 @@ function pointInElement(
   );
 }
 
+function slotAtPoint(
+  container: HTMLElement | undefined,
+  x: number,
+  y: number,
+): HeaderDropSlot | null {
+  if (!container || !pointInElement(container, x, y)) return null;
+  for (const el of container.querySelectorAll<HTMLElement>("[data-tab-id]")) {
+    if (!pointInElement(el, x, y)) continue;
+    const id = Number(el.dataset.tabId);
+    if (Number.isFinite(id)) return { tabId: id };
+  }
+  for (const el of container.querySelectorAll<HTMLElement>(
+    "[data-group-pill]",
+  )) {
+    if (!pointInElement(el, x, y)) continue;
+    const groupId = el.dataset.groupPill;
+    if (groupId) return { groupId };
+  }
+  return null;
+}
+
 export function createHeaderFileDrop(options: {
   element: () => HTMLElement | undefined;
-  onDropPaths?: (paths: string[], localOnly: boolean) => void | Promise<void>;
+  onDropPaths?: (
+    paths: string[],
+    localOnly: boolean,
+    slot?: HeaderDropSlot,
+  ) => void | Promise<void>;
 }) {
   const [active, setActive] = createSignal(false);
+  const [slot, setSlot] = createSignal<HeaderDropSlot | null>(null);
   let mounted = true;
   onCleanup(() => {
     mounted = false;
     setActive(false);
+    setSlot(null);
   });
 
   function updateTarget(x: number, y: number): boolean {
     if (!mounted || !options.onDropPaths) {
       setActive(false);
+      setSlot(null);
       return false;
     }
     const inside = pointInElement(options.element(), x, y);
     setActive(inside);
+    setSlot(inside ? slotAtPoint(options.element(), x, y) : null);
     return inside;
   }
 
   function clearTarget() {
     setActive(false);
+    setSlot(null);
   }
 
   function dropPath(paths: string[], x: number, y: number): boolean {
+    const targetSlot = slotAtPoint(options.element(), x, y);
     setActive(false);
+    setSlot(null);
     if (
       !mounted ||
       !options.onDropPaths ||
@@ -62,7 +99,8 @@ export function createHeaderFileDrop(options: {
     ) {
       return false;
     }
-    void options.onDropPaths(paths, false);
+    if (targetSlot) void options.onDropPaths(paths, false, targetSlot);
+    else void options.onDropPaths(paths, false);
     return true;
   }
 
@@ -81,10 +119,13 @@ export function createHeaderFileDrop(options: {
           window.devicePixelRatio,
         );
         if (payload.type === "drop") {
+          const targetSlot = slotAtPoint(options.element(), x, y);
           const inside = pointInElement(options.element(), x, y);
           clearTarget();
           if (inside && payload.paths.length) {
-            void options.onDropPaths(payload.paths, true);
+            if (targetSlot)
+              void options.onDropPaths(payload.paths, true, targetSlot);
+            else void options.onDropPaths(payload.paths, true);
           }
           return;
         }
@@ -94,5 +135,5 @@ export function createHeaderFileDrop(options: {
     );
   });
 
-  return { active, updateTarget, dropPath, clearTarget };
+  return { active, slot, updateTarget, dropPath, clearTarget };
 }

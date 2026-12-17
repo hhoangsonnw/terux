@@ -389,3 +389,86 @@ it("returns from the agent launcher and inherits the same terminal cwd as the ke
     },
   });
 });
+
+it("groups tabs when dropping a tab onto the center of another tab", () => {
+  const ui = render(() => (
+    <TabBar
+      tabs={[terminal(1, "One"), terminal(2, "Two")]}
+      activeId={1}
+      spaces={[]}
+      spaceId="a"
+      groups={[]}
+      onClose={vi.fn()}
+    />
+  ));
+  flush();
+  const tab = ui.getByRole("tab", { name: "One" });
+  const cells = ui.container.querySelectorAll("[data-tab-id]");
+  cells.forEach((cell, index) => {
+    vi.spyOn(cell, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(index * 100, 0, 100, 25),
+    );
+  });
+  fireEvent.pointerDown(tab, { button: 0, pointerId: 1, clientX: 10 });
+  fireEvent.pointerMove(tab, { pointerId: 1, clientX: 150 });
+  fireEvent.pointerUp(tab, { button: 0, pointerId: 1, clientX: 150 });
+  expect(commands.workspaceCommand).toHaveBeenCalledExactlyOnceWith({
+    kind: "groupTabs",
+    tabId: 1,
+    targetTabId: 2,
+  });
+});
+
+it("renders group pill controls and supports dropping onto and collapsing a group pill", () => {
+  const ui = render(() => (
+    <TabBar
+      tabs={[terminal(1, "One"), terminal(2, "Two"), terminal(3, "Three")]}
+      activeId={1}
+      spaces={[]}
+      spaceId="a"
+      groups={[
+        {
+          id: "grp-1",
+          name: "Group 1",
+          color: 0,
+          tabIds: [1, 2],
+          collapsed: false,
+          rowRatios: [1],
+          colRatios: [[0.5, 0.5]],
+        },
+      ]}
+      onClose={vi.fn()}
+    />
+  ));
+  flush();
+  const pill = ui.container.querySelector<HTMLElement>(
+    '[data-group-pill="grp-1"]',
+  );
+  expect(pill).toBeTruthy();
+  if (!pill) return;
+  vi.spyOn(pill, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, 80, 24),
+  );
+  const cells = ui.container.querySelectorAll<HTMLElement>("[data-tab-id]");
+  cells.forEach((cell, index) => {
+    vi.spyOn(cell, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(100 + index * 100, 0, 100, 25),
+    );
+  });
+
+  const three = ui.getByRole("tab", { name: "Three" });
+  fireEvent.pointerDown(three, { button: 0, pointerId: 3, clientX: 320 });
+  fireEvent.pointerMove(three, { pointerId: 3, clientX: 40 });
+  fireEvent.pointerUp(three, { button: 0, pointerId: 3, clientX: 40 });
+  expect(commands.workspaceCommand).toHaveBeenLastCalledWith({
+    kind: "addTabToGroup",
+    tabId: 3,
+    groupId: "grp-1",
+  });
+
+  fireEvent.click(pill);
+  expect(commands.workspaceCommand).toHaveBeenLastCalledWith({
+    kind: "toggleTabGroupCollapsed",
+    groupId: "grp-1",
+  });
+});

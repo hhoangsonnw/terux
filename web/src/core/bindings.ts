@@ -2720,12 +2720,14 @@ export type SpaceView_Deserialize = {
 	tabs: Tab_Deserialize[],
 	activeTabId?: number | null,
 	tabMru: number[],
+	groups?: TabGroup_Deserialize[],
 };
 
 export type SpaceView_Serialize = {
 	tabs: Tab_Serialize[],
 	activeTabId: number | null,
 	tabMru: number[],
+	groups?: TabGroup_Serialize[],
 };
 
 export type SplitDir = "row" | "col";
@@ -2815,6 +2817,28 @@ export type SubagentSummary_Serialize = {
 export type Tab = Tab_Serialize | Tab_Deserialize;
 
 export type TabEdge = "before" | "after";
+
+export type TabGroup = TabGroup_Serialize | TabGroup_Deserialize;
+
+export type TabGroup_Deserialize = {
+	id: string,
+	name: string,
+	color?: number | null,
+	tabIds: number[],
+	collapsed?: boolean,
+	rowRatios: (number | null)[],
+	colRatios: ((number | null)[])[],
+};
+
+export type TabGroup_Serialize = {
+	id: string,
+	name: string,
+	color?: number,
+	tabIds: number[],
+	collapsed: boolean,
+	rowRatios: (number | null)[],
+	colRatios: ((number | null)[])[],
+};
 
 export type TabKind = TabKind_Serialize | TabKind_Deserialize;
 
@@ -3166,9 +3190,9 @@ export type WaitingReason = "permission" | "input" | "idle" | "elicitation" | "a
 
 export type WorkspaceCommand = WorkspaceCommand_Serialize | WorkspaceCommand_Deserialize;
 
-export type WorkspaceCommand_Deserialize = { kind: "createSpace"; name: string; root?: string | null; env: WorkspaceEnv } | { kind: "renameSpace"; spaceId: string; name: string } | { kind: "setSpaceColor"; spaceId: string; color?: number | null } | { kind: "reorderSpaces"; orderedIds: string[] } | { kind: "switchSpace"; spaceId: string } | { kind: "cycleSpace"; step: Step } | { kind: "openTab"; spaceId: string; tab: OpenTab_Deserialize; activate: boolean } | { kind: "focusTab"; tabId: number } | { kind: "focusTabByIndex"; spaceId: string; index: number } | { kind: "reorderTabByGap"; tabId: number; gap: number } | { kind: "moveTab"; tabId: number; targetSpaceId: string } | { kind: "placeTab"; tabId: number; targetTabId: number; edge: TabEdge } | { kind: "renameTab"; tabId: number; title: string } | { kind: "pinTab"; tabId: number } | { kind: "setEditorDirty"; tabId: number; dirty: boolean } | { kind: "setOverrideLanguage"; tabId: number; language?: string | null } | { kind: "setMarkdownView"; tabId: number; rendered: boolean } | { kind: "setPreviewUrl"; tabId: number; url: string } | { kind: "setAiDiffStatus"; approvalId: string; status: AiDiffStatus } | { kind: "retargetPath"; env?: WorkspaceEnv; from: string; to: string };
+export type WorkspaceCommand_Deserialize = { kind: "createSpace"; name: string; root?: string | null; env: WorkspaceEnv } | { kind: "renameSpace"; spaceId: string; name: string } | { kind: "setSpaceColor"; spaceId: string; color?: number | null } | { kind: "reorderSpaces"; orderedIds: string[] } | { kind: "switchSpace"; spaceId: string } | { kind: "cycleSpace"; step: Step } | { kind: "openTab"; spaceId: string; tab: OpenTab_Deserialize; activate: boolean } | { kind: "focusTab"; tabId: number } | { kind: "focusTabByIndex"; spaceId: string; index: number } | { kind: "reorderTabByGap"; tabId: number; gap: number } | { kind: "moveTab"; tabId: number; targetSpaceId: string } | { kind: "placeTab"; tabId: number; targetTabId: number; edge: TabEdge } | { kind: "renameTab"; tabId: number; title: string } | { kind: "groupTabs"; tabId: number; targetTabId: number } | { kind: "addTabToGroup"; tabId: number; groupId: string } | { kind: "ungroupTab"; tabId: number } | { kind: "ungroupAll"; groupId: string } | { kind: "renameTabGroup"; groupId: string; name: string } | { kind: "setTabGroupColor"; groupId: string; color?: number | null } | { kind: "toggleTabGroupCollapsed"; groupId: string } | { kind: "resizeTabGroup"; groupId: string; rowRatios: (number | null)[]; colRatios: ((number | null)[])[] } | { kind: "resetTabGroupLayout"; groupId: string } | { kind: "pinTab"; tabId: number } | { kind: "setEditorDirty"; tabId: number; dirty: boolean } | { kind: "setOverrideLanguage"; tabId: number; language?: string | null } | { kind: "setMarkdownView"; tabId: number; rendered: boolean } | { kind: "setPreviewUrl"; tabId: number; url: string } | { kind: "setAiDiffStatus"; approvalId: string; status: AiDiffStatus } | { kind: "retargetPath"; env?: WorkspaceEnv; from: string; to: string };
 
-export type WorkspaceCommand_Serialize = { kind: "createSpace"; name: string; root: string | null; env: WorkspaceEnv } | { kind: "renameSpace"; spaceId: string; name: string } | { kind: "setSpaceColor"; spaceId: string; color: number | null } | { kind: "reorderSpaces"; orderedIds: string[] } | { kind: "switchSpace"; spaceId: string } | { kind: "cycleSpace"; step: Step } | { kind: "openTab"; spaceId: string; tab: OpenTab_Serialize; activate: boolean } | { kind: "focusTab"; tabId: number } | { kind: "focusTabByIndex"; spaceId: string; index: number } | { kind: "reorderTabByGap"; tabId: number; gap: number } | { kind: "moveTab"; tabId: number; targetSpaceId: string } | { kind: "placeTab"; tabId: number; targetTabId: number; edge: TabEdge } | { kind: "renameTab"; tabId: number; title: string } | { kind: "pinTab"; tabId: number } | { kind: "setEditorDirty"; tabId: number; dirty: boolean } | { kind: "setOverrideLanguage"; tabId: number; language: string | null } | { kind: "setMarkdownView"; tabId: number; rendered: boolean } | { kind: "setPreviewUrl"; tabId: number; url: string } | { kind: "setAiDiffStatus"; approvalId: string; status: AiDiffStatus } | { kind: "retargetPath"; env: WorkspaceEnv; from: string; to: string };
+export type WorkspaceCommand_Serialize = { kind: "createSpace"; name: string; root: string | null; env: WorkspaceEnv } | { kind: "renameSpace"; spaceId: string; name: string } | { kind: "setSpaceColor"; spaceId: string; color: number | null } | { kind: "reorderSpaces"; orderedIds: string[] } | { kind: "switchSpace"; spaceId: string } | { kind: "cycleSpace"; step: Step } | { kind: "openTab"; spaceId: string; tab: OpenTab_Serialize; activate: boolean } | { kind: "focusTab"; tabId: number } | { kind: "focusTabByIndex"; spaceId: string; index: number } | { kind: "reorderTabByGap"; tabId: number; gap: number } | { kind: "moveTab"; tabId: number; targetSpaceId: string } | { kind: "placeTab"; tabId: number; targetTabId: number; edge: TabEdge } | { kind: "renameTab"; tabId: number; title: string } | { kind: "groupTabs"; tabId: number; targetTabId: number } | { kind: "addTabToGroup"; tabId: number; groupId: string } | { kind: "ungroupTab"; tabId: number } | { kind: "ungroupAll"; groupId: string } | { kind: "renameTabGroup"; groupId: string; name: string } | { kind: "setTabGroupColor"; groupId: string; color: number | null } | { kind: "toggleTabGroupCollapsed"; groupId: string } | { kind: "resizeTabGroup"; groupId: string; rowRatios: (number | null)[]; colRatios: ((number | null)[])[] } | { kind: "resetTabGroupLayout"; groupId: string } | { kind: "pinTab"; tabId: number } | { kind: "setEditorDirty"; tabId: number; dirty: boolean } | { kind: "setOverrideLanguage"; tabId: number; language: string | null } | { kind: "setMarkdownView"; tabId: number; rendered: boolean } | { kind: "setPreviewUrl"; tabId: number; url: string } | { kind: "setAiDiffStatus"; approvalId: string; status: AiDiffStatus } | { kind: "retargetPath"; env: WorkspaceEnv; from: string; to: string };
 
 export type WorkspaceEnv = { kind: "local" } | { kind: "wsl"; distro: string } | { kind: "ssh"; host: string; user: string; port: number };
 
