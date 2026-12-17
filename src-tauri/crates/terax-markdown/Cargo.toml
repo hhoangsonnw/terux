@@ -10,7 +10,7 @@ default = []
 specta = ["dep:specta"]
 
 [dependencies]
-dom_query = "0.28"
+dom_query = "0.30"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
