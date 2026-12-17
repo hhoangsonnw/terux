@@ -1,7 +1,6 @@
 import {
   type CopyResult,
   commands,
-  type GitCode,
   type Preferences,
   type SearchHit,
   type WorkspaceEnv,
@@ -13,6 +12,7 @@ import { writeClipboardText } from "@/core/textClipboard";
 import { excludeNestedSources } from "@/features/explorer/lib/batchMove";
 import { Button } from "@/ui/button";
 import { FileIcon, FolderIcon } from "@/ui/FileIcon";
+import { GIT_TEXT } from "@/ui/gitColors";
 import { Icon } from "@/ui/Icon";
 import { type MenuAction, MenuActions } from "@/ui/menu-items";
 import { type MenuAnchor, MenuPopup } from "@/ui/menu-popup";
@@ -99,14 +99,6 @@ type Scope = {
   rootPath: string;
   spaceId: string;
   workspace: WorkspaceEnv | null;
-};
-
-const gitText: Record<GitCode, string> = {
-  M: "text-amber-200/85",
-  A: "text-[#73C991]/90",
-  U: "text-[#73C991]/90",
-  R: "text-sky-300/85",
-  D: "text-rose-200/80",
 };
 
 // Rust keeps one file clipboard per webview, shared across workspace changes.
@@ -940,7 +932,7 @@ function Explorer(props: Props & { scope: Scope }) {
         row.kind === "entry" &&
         !row.gitignored &&
         value?.gitStatus
-        ? gitText[value.gitStatus]
+        ? GIT_TEXT[value.gitStatus]
         : "";
     };
 

@@ -1,11 +1,13 @@
 import type {
   CloseTarget,
+  GitCode,
   OpenTab_Deserialize,
   ShortcutId,
   SpaceMeta_Serialize,
   Tab_Serialize,
   TabGroup_Serialize,
 } from "@/core/commands";
+import { GIT_TEXT } from "@/ui/gitColors";
 import type { HeaderDropSlot } from "@/features/header/headerFileDrop";
 import {
   finishTabPointerGesture,
@@ -68,6 +70,7 @@ export function TabBar(props: {
   groups?: readonly TabGroup_Serialize[];
   fileDropSlot?: HeaderDropSlot | null;
   agents?: TabAgents;
+  gitStatus?: (tab: Tab_Serialize) => GitCode | undefined;
   compact?: boolean;
   onClose: (target: CloseTarget) => void;
   terminalCwd?: string | null;
@@ -964,7 +967,18 @@ export function TabBar(props: {
                               <Show when={tab().kind !== "editor"}>
                                 <TabIcon tab={tab()} agents={props.agents} />
                               </Show>
-                              <span class={["truncate", preview() && "italic"]}>
+                              <span
+                                class={[
+                                  "truncate",
+                                  preview() && "italic",
+                                  (tab().kind === "editor" ||
+                                    tab().kind === "markdown") &&
+                                    (() => {
+                                      const code = props.gitStatus?.(tab());
+                                      return code ? GIT_TEXT[code] : undefined;
+                                    })(),
+                                ]}
+                              >
                                 {tabLabel(tab())}
                               </span>
                               <Show when={dirty()}>

@@ -472,3 +472,45 @@ it("renders group pill controls and supports dropping onto and collapsing a grou
     groupId: "grp-1",
   });
 });
+
+it("colors editor and markdown tab titles by git status while leaving terminals uncolored", () => {
+  const ui = render(() => (
+    <TabBar
+      tabs={[
+        terminal(1, "Shell"),
+        {
+          id: 2,
+          title: "app.ts",
+          cold: false,
+          kind: "editor",
+          path: "/repo/app.ts",
+          dirty: false,
+          preview: false,
+          overrideLanguage: null,
+        },
+        {
+          id: 3,
+          title: "README.md",
+          cold: false,
+          kind: "markdown",
+          path: "/repo/README.md",
+          overrideLanguage: null,
+        },
+      ]}
+      activeId={1}
+      spaces={[]}
+      spaceId="a"
+      gitStatus={(tab) => (tab.id === 1 || tab.id === 2 ? "M" : "U")}
+      onClose={vi.fn()}
+    />
+  ));
+  flush();
+
+  const shellLabel = ui.getByText("Shell");
+  const editorLabel = ui.getByText("app.ts");
+  const mdLabel = ui.getByText("README.md");
+
+  expect(shellLabel.className).not.toContain("text-amber-200/85");
+  expect(editorLabel.className).toContain("text-amber-200/85");
+  expect(mdLabel.className).toContain("text-[#73C991]/90");
+});

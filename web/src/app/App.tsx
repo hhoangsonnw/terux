@@ -17,6 +17,8 @@ import {
   type AgentsSummary_Serialize,
   type Attachment,
   commands,
+  type GitChangedFile_Serialize,
+  type GitCode,
   type OpenTab_Deserialize,
   type PaneAction_Deserialize,
   type Settings_Serialize,
@@ -68,6 +70,10 @@ import { createSidebar, Sidebar } from "@/features/sidebar";
 import { SpaceSwitcher } from "@/features/spaces";
 import { StatusBar } from "@/features/statusbar";
 import { loadAgentLauncher, TabBar } from "@/features/tabs";
+import {
+  buildTabGitStatus,
+  normalizeGitPath,
+} from "@/features/tabs/tabGitStatus";
 import { groupRingClass } from "@/features/tabs/tabGroupColors";
 import type { computeGroupLayout } from "@/features/tabs/tabGroupLayout";
 import type { createTerminalFeature } from "@/features/terminal";
@@ -414,6 +420,12 @@ export function App(props: {
   const hasGitTab = createMemo(
     () => !!space()?.tabs.some((tab) => "repoRoot" in tab && !!tab.repoRoot),
   );
+  const hasFileTab = createMemo(
+    () =>
+      !!space()?.tabs.some(
+        (tab) => tab.kind === "editor" || tab.kind === "markdown",
+      ),
+  );
   const repository = repositorySummary({
     native,
     spaceId: () => meta()?.id,
@@ -431,6 +443,21 @@ export function App(props: {
     showBranch: () => !!cwd() && (blockTab() || assistantVisible()),
   });
   const repo = repository.summary;
+  const repoFilesStore = createMemo(() => {
+    if (!hasFileTab()) return undefined;
+    const topics = repository.topics();
+    return topics
+      ? (useTopic(topics.filesTopic) as {
+          value?: Record<string, GitChangedFile_Serialize>;
+        })
+      : undefined;
+  });
+  const tabGitStatuses = createMemo<ReadonlyMap<string, GitCode>>(() => {
+    const topics = repository.topics();
+    const files = repoFilesStore()?.value;
+    if (!topics?.repoRoot || !files) return new Map();
+    return buildTabGitStatus(topics.repoRoot, Object.values(files));
+  });
   createEffect(environment, (env) => {
     let current = true;
     setHome(null);
@@ -1161,6 +1188,11 @@ export function App(props: {
               agents={entities?.value}
               compact={compact()}
               onClose={close.request}
+              gitStatus={(tab) =>
+                tab.kind === "editor" || tab.kind === "markdown"
+                  ? tabGitStatuses().get(normalizeGitPath(tab.path))
+                  : undefined
+              }
               terminalCwd={root()}
               shortcut={(id) => shortcut(id).split(" ").join(KEY_SEP)}
               onNewEditor={() => setDialog({ kind: "editor" })}
