@@ -353,6 +353,13 @@ export function ToolOutput(props: {
           </p>
         );
       default:
+        if (
+          props.name.startsWith("mcp__") &&
+          typeof data.output === "string" &&
+          !data.structuredContent
+        ) {
+          return <OutputText text={data.output} empty="No output" />;
+        }
         return (
           <pre class="max-h-56 overflow-auto font-mono text-[10.5px] whitespace-pre-wrap wrap-anywhere">
             {typeof props.output === "string"

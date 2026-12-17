@@ -1,5 +1,6 @@
 mod composer;
 pub(crate) mod integrations;
+pub(crate) mod mcp;
 mod registry;
 pub(crate) mod storage;
 pub(crate) mod tool_host;
@@ -276,10 +277,20 @@ pub(crate) async fn ai_start_turn(
         Some(document.clone()),
     );
     let mut cancel = lease.control.cancellation();
-    let (target, key, system) = tokio::select! {
+    let (target, key, system, dynamic_tools) = tokio::select! {
         biased;
         _ = cancel.wait_for(|v| *v) => return Err("turn cancelled".into()),
-        result = prepare_model(&app,request.model_id,request.environment.workspace_root.as_deref(),request.workspace.clone()) => result?,
+        result = async {
+            let (target, key, system) = prepare_model(
+                &app,
+                request.model_id,
+                request.environment.workspace_root.as_deref(),
+                request.workspace.clone(),
+            )
+            .await?;
+            let dynamic_tools = app.state::<mcp::McpState>().dynamic_tools_for_turn(&app).await;
+            Ok::<_, String>((target, key, system, dynamic_tools))
+        } => result?,
     };
     let mut conversation = ai_sessions::load_conversation(&app, id)
         .await?
@@ -314,6 +325,7 @@ pub(crate) async fn ai_start_turn(
         workspace_root: request.environment.workspace_root,
         plan_mode: request.plan_mode,
         read_only: false,
+        dynamic_tools,
         state: state.tools(window.label(), id)?,
     };
     let sink = SessionSink::new(&stream, &document, id, &turn_id, &attempt_id)?;
@@ -452,6 +464,7 @@ pub async fn ai_plan_decision(
         workspace_root: None,
         read_only: false,
         plan_mode: false,
+        dynamic_tools: Vec::new(),
         state: tools,
     };
     let host = NativeToolHost::new(app.clone(), workspace, window.label().into(), None);

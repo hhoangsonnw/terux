@@ -30,6 +30,15 @@ impl ToolState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicTool {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub requires_approval: bool,
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub session_id: String,
@@ -37,6 +46,7 @@ pub struct ToolContext {
     pub workspace_root: Option<String>,
     pub plan_mode: bool,
     pub read_only: bool,
+    pub dynamic_tools: Vec<DynamicTool>,
     pub state: Arc<ToolState>,
 }
 
@@ -106,6 +116,10 @@ pub enum HostRequest {
     Todos {
         todos: Vec<Value>,
     },
+    DynamicTool {
+        name: String,
+        input: Value,
+    },
 }
 
 pub trait ToolHost: Send + Sync {
@@ -118,11 +132,30 @@ pub trait ToolHost: Send + Sync {
     ) -> BoxFuture<'a, Result<Value, String>>;
 }
 
+fn dynamic_plan_blocked(ctx: &ToolContext, name: &str) -> bool {
+    ctx.dynamic_tools
+        .iter()
+        .any(|tool| tool.name == name && tool.requires_approval)
+}
+
 pub fn schemas(ctx: &ToolContext) -> Vec<Value> {
-    schemas::definitions(ctx.read_only)
+    let mut out: Vec<Value> = schemas::definitions(ctx.read_only)
         .into_iter()
         .filter(|tool| !ctx.plan_mode || !plan_blocked(tool["name"].as_str().unwrap_or_default()))
-        .collect()
+        .collect();
+    if !ctx.read_only {
+        for tool in &ctx.dynamic_tools {
+            if ctx.plan_mode && tool.requires_approval {
+                continue;
+            }
+            out.push(json!({
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+            }));
+        }
+    }
+    out
 }
 
 fn plan_blocked(name: &str) -> bool {
@@ -146,6 +179,15 @@ pub fn requires_approval(name: &str) -> bool {
     )
 }
 
+pub fn requires_approval_in(ctx: &ToolContext, name: &str) -> bool {
+    requires_approval(name)
+        || ctx
+            .dynamic_tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .is_some_and(|tool| tool.requires_approval)
+}
+
 fn subagent_allowed(name: &str) -> bool {
     matches!(name, "read_file" | "list_directory" | "grep" | "glob")
 }
@@ -164,10 +206,10 @@ pub async fn execute(
     if ctx.read_only && !subagent_allowed(name) {
         return json!({"error": "tool unavailable in read-only mode"});
     }
-    if ctx.plan_mode && plan_blocked(name) {
+    if ctx.plan_mode && (plan_blocked(name) || dynamic_plan_blocked(ctx, name)) {
         return json!({"error":"tool unavailable in plan mode"});
     }
-    if requires_approval(name) && !approved {
+    if requires_approval_in(ctx, name) && !approved {
         return json!({"error": "tool requires user approval"});
     }
     let result = if subagent_allowed(name)
@@ -354,6 +396,10 @@ async fn execute_inner(
             host.call(ctx, HostRequest::Todos { todos }, cancel).await?;
             return Ok(json!({"ok":true,"count":count,"inProgress":progress}));
         }
+        _ if ctx.dynamic_tools.iter().any(|tool| tool.name == name) => HostRequest::DynamicTool {
+            name: name.to_owned(),
+            input,
+        },
         _ => return Err(format!("unknown tool {name}")),
     };
     if let HostRequest::Subagent { kind, .. } = &request {

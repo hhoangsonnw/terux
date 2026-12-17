@@ -177,6 +177,7 @@ impl Fixture {
                     workspace_root: None,
                     plan_mode: false,
                     read_only: false,
+                    dynamic_tools: Vec::new(),
                     state: Default::default(),
                 },
                 sink: Sink(sender),

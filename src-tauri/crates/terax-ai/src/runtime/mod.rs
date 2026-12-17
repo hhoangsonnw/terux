@@ -178,7 +178,7 @@ impl Turn<'_> {
                 called = true;
                 let mut approved = false;
                 let available = tools.iter().any(|t| t["name"] == name);
-                if available && tools::requires_approval(&name) {
+                if available && tools::requires_approval_in(ctx, &name) {
                     let (id, answer) = match self.control.request() {
                         Ok(pending) => pending,
                         Err(error) => {
@@ -281,6 +281,7 @@ impl Turn<'_> {
             workspace_root: parent.workspace_root.clone(),
             plan_mode: false,
             read_only: true,
+            dynamic_tools: Vec::new(),
             state: parent.state.clone(),
         };
         let start = Instant::now();

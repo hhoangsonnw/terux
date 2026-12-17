@@ -4,6 +4,8 @@ import {
   type AssistantLibraryEdit,
   type AssistantLibrarySnapshot,
   commands,
+  type McpServerConfig_Serialize as McpServer,
+  type McpServerStatus_Serialize as McpStatus,
   type PromptSnippet as Snippet,
 } from "@/core/settingsBindings";
 import { useTopic } from "@/core/state";
@@ -93,6 +95,41 @@ export function AgentsSection() {
   const [editingSnippet, setEditingSnippet] = createSignal<Snippet | null>(
     null,
   );
+  const [mcpServers, setMcpServers] = createSignal<McpServer[]>([]);
+  const [mcpStatuses, setMcpStatuses] = createSignal<McpStatus[]>([]);
+  const [mcpRefreshing, setMcpRefreshing] = createSignal(false);
+  const [editingMcp, setEditingMcp] = createSignal<{
+    server: McpServer;
+    isNew: boolean;
+  } | null>(null);
+
+  async function refreshMcp(force: boolean) {
+    setMcpRefreshing(true);
+    try {
+      const [servers, statuses] = await Promise.all([
+        commands.aiMcpList(),
+        commands.aiMcpStatus(force),
+      ]);
+      setMcpServers(servers);
+      setMcpStatuses(statuses);
+    } finally {
+      setMcpRefreshing(false);
+    }
+  }
+
+  onSettled(() => {
+    void refreshMcp(false).catch(() => {});
+  });
+
+  async function saveMcpList(next: McpServer[]) {
+    const statuses = await commands.aiMcpSave(next);
+    setMcpServers(next);
+    setMcpStatuses(statuses);
+  }
+
+  function statusFor(id: string) {
+    return mcpStatuses().find((item) => item.id === id);
+  }
   return (
     <div class="flex flex-col gap-7">
       <SectionHeader
@@ -230,6 +267,145 @@ export function AgentsSection() {
         )}
       </section>
 
+      <section class="flex flex-col gap-2">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex flex-col">
+            <Label>MCP Servers</Label>
+            <span class="text-[10.5px] text-muted-foreground">
+              External stdio commands or Streamable HTTP endpoints exposed as
+              tools in AI chat.
+            </span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="ghost"
+              class="h-7 px-2 text-[11px]"
+              disabled={mcpRefreshing()}
+              onClick={() => form.submit(() => refreshMcp(true))}
+            >
+              Refresh
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-7 gap-1.5 px-2 text-[11px]"
+              onClick={() =>
+                setEditingMcp({
+                  isNew: true,
+                  server: {
+                    id: "",
+                    name: "",
+                    enabled: true,
+                    transport: {
+                      kind: "stdio",
+                      command: "",
+                      args: [],
+                      env: {},
+                    },
+                  },
+                })
+              }
+            >
+              <Icon icon={Add01Icon} size={12} strokeWidth={1.75} />
+              Add server
+            </Button>
+          </div>
+        </div>
+
+        {mcpServers().length === 0 ? (
+          <div class="rounded-lg border border-dashed border-border/60 bg-card/30 px-4 py-6 text-center text-[11px] text-muted-foreground">
+            No MCP servers configured. Add a stdio or HTTP server to attach
+            external tools.
+          </div>
+        ) : (
+          <ul class="flex flex-col gap-1.5">
+            <For each={mcpServers()}>
+              {(server) => {
+                const status = () => statusFor(server.id);
+                const summary = () => {
+                  if (!server.enabled) return "Disabled";
+                  const current = status();
+                  if (!current) return "Checking...";
+                  if (current.error) return current.error;
+                  if (current.connected) {
+                    return `Connected (${current.tools.length} tools)`;
+                  }
+                  return "Disconnected";
+                };
+                return (
+                  <li class="flex items-center gap-2 rounded-lg border border-border/60 bg-card/60 px-3 py-2">
+                    <span class="rounded bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
+                      {server.transport.kind}
+                    </span>
+                    <div class="flex min-w-0 flex-1 flex-col">
+                      <span class="truncate text-[12px] font-medium">
+                        {server.name}
+                      </span>
+                      <span
+                        class={cn(
+                          "truncate text-[10.5px]",
+                          status()?.error
+                            ? "text-destructive"
+                            : "text-muted-foreground",
+                        )}
+                        title={summary()}
+                      >
+                        {summary()}
+                      </span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      class="h-7 px-2 text-[11px]"
+                      onClick={() =>
+                        form.submit(() =>
+                          saveMcpList(
+                            mcpServers().map((item) =>
+                              item.id === server.id
+                                ? { ...item, enabled: !item.enabled }
+                                : item,
+                            ),
+                          ),
+                        )
+                      }
+                    >
+                      {server.enabled ? "Disable" : "Enable"}
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      class="size-7"
+                      onClick={() => setEditingMcp({ server, isNew: false })}
+                      title="Edit"
+                    >
+                      <Icon icon={Edit02Icon} size={12} strokeWidth={1.75} />
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      class="size-7 text-muted-foreground hover:text-destructive"
+                      onClick={() =>
+                        form.submit(() =>
+                          saveMcpList(
+                            mcpServers().filter(
+                              (item) => item.id !== server.id,
+                            ),
+                          ),
+                        )
+                      }
+                      title="Delete"
+                    >
+                      <Icon icon={Delete02Icon} size={12} strokeWidth={1.75} />
+                    </Button>
+                  </li>
+                );
+              }}
+            </For>
+          </ul>
+        )}
+      </section>
+
       <Show when={editingAgent()} keyed>
         {(agent) => (
           <AgentEditorDialog
@@ -253,6 +429,27 @@ export function AgentsSection() {
               )
             }
             onSave={(s) => change({ kind: "saveSnippet", value: s })}
+          />
+        )}
+      </Show>
+      <Show when={editingMcp()} keyed>
+        {(entry) => (
+          <McpServerEditorDialog
+            server={entry.server}
+            isNew={entry.isNew}
+            existingIds={mcpServers().map((item) => item.id)}
+            onClose={() =>
+              setEditingMcp((current) => (current === entry ? null : current))
+            }
+            onSave={(saved) =>
+              saveMcpList(
+                entry.isNew
+                  ? [...mcpServers(), saved]
+                  : mcpServers().map((item) =>
+                      item.id === saved.id ? saved : item,
+                    ),
+              )
+            }
           />
         )}
       </Show>
@@ -626,5 +823,226 @@ function Label(props: { children: Element }) {
     <span class="text-[11px] font-medium tracking-tight text-muted-foreground">
       {props.children}
     </span>
+  );
+}
+
+function parseKeyValueLines(raw: string, separator: "=" | ":") {
+  const record: Record<string, string> = {};
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const index = trimmed.indexOf(separator);
+    if (index <= 0) continue;
+    const key = trimmed.slice(0, index).trim();
+    const value = trimmed.slice(index + 1).trim();
+    if (key) record[key] = value;
+  }
+  return record;
+}
+
+function formatKeyValueLines(
+  record: Record<string, string>,
+  separator: "=" | ":",
+) {
+  return Object.entries(record)
+    .map(([key, value]) =>
+      separator === "=" ? `${key}=${value}` : `${key}: ${value}`,
+    )
+    .join("\n");
+}
+
+function generateMcpId(name: string, existingIds: readonly string[]) {
+  const base =
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "mcp-server";
+  if (!existingIds.includes(base)) return base;
+  let suffix = 2;
+  while (existingIds.includes(`${base}-${suffix}`)) suffix += 1;
+  return `${base}-${suffix}`;
+}
+
+function McpServerEditorDialog(props: {
+  server: McpServer;
+  isNew: boolean;
+  existingIds: readonly string[];
+  onClose: () => void;
+  onSave: (server: McpServer) => Promise<unknown>;
+}) {
+  const initialTransport = untrack(() => props.server.transport);
+  const [name, setName] = createSignal(untrack(() => props.server.name));
+  const [enabled, setEnabled] = createSignal(
+    untrack(() => props.server.enabled),
+  );
+  const [kind, setKind] = createSignal<"stdio" | "http">(initialTransport.kind);
+  const [command, setCommand] = createSignal(
+    initialTransport.kind === "stdio" ? initialTransport.command : "",
+  );
+  const [argsText, setArgsText] = createSignal(
+    initialTransport.kind === "stdio" ? initialTransport.args.join(" ") : "",
+  );
+  const [envText, setEnvText] = createSignal(
+    initialTransport.kind === "stdio"
+      ? formatKeyValueLines(initialTransport.env, "=")
+      : "",
+  );
+  const [url, setUrl] = createSignal(
+    initialTransport.kind === "http" ? initialTransport.url : "",
+  );
+  const [headersText, setHeadersText] = createSignal(
+    initialTransport.kind === "http"
+      ? formatKeyValueLines(initialTransport.headers, ":")
+      : "",
+  );
+
+  const canSave = () => {
+    if (!name().trim()) return false;
+    return kind() === "stdio"
+      ? command().trim().length > 0
+      : url().trim().length > 0;
+  };
+
+  function build(): McpServer {
+    const serverName = name().trim();
+    const id = props.isNew
+      ? generateMcpId(serverName, props.existingIds)
+      : props.server.id;
+    const args = argsText()
+      .split(/\s+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    return {
+      id,
+      name: serverName,
+      enabled: enabled(),
+      transport:
+        kind() === "stdio"
+          ? {
+              kind: "stdio",
+              command: command().trim(),
+              args,
+              env: parseKeyValueLines(envText(), "="),
+            }
+          : {
+              kind: "http",
+              url: url().trim(),
+              headers: parseKeyValueLines(headersText(), ":"),
+            },
+    };
+  }
+
+  return (
+    <Dialog
+      title={props.isNew ? "Add MCP server" : "Edit MCP server"}
+      onDismiss={props.onClose}
+    >
+      <div class="flex flex-col gap-3">
+        <div class="flex flex-col gap-1">
+          <Label>Name</Label>
+          <Input
+            aria-label="Server name"
+            value={name()}
+            onInput={(e) => setName(e.currentTarget.value)}
+            placeholder="e.g. Filesystem or Docs"
+          />
+        </div>
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant={kind() === "stdio" ? "secondary" : "outline"}
+              onClick={() => setKind("stdio")}
+            >
+              Stdio
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={kind() === "http" ? "secondary" : "outline"}
+              onClick={() => setKind("http")}
+            >
+              HTTP
+            </Button>
+          </div>
+          <label class="flex items-center gap-1.5 text-[11px] text-foreground">
+            <input
+              type="checkbox"
+              aria-label="Enabled"
+              checked={enabled()}
+              onChange={(e) => setEnabled(e.currentTarget.checked)}
+            />
+            Enabled
+          </label>
+        </div>
+
+        <Show
+          when={kind() === "stdio"}
+          fallback={
+            <>
+              <div class="flex flex-col gap-1">
+                <Label>Server URL</Label>
+                <Input
+                  aria-label="Server URL"
+                  value={url()}
+                  onInput={(e) => setUrl(e.currentTarget.value)}
+                  placeholder="https://example.com/mcp"
+                  class="font-mono text-[11.5px]"
+                />
+              </div>
+              <div class="flex flex-col gap-1">
+                <Label>Headers (optional, Key: Value per line)</Label>
+                <Textarea
+                  aria-label="HTTP headers"
+                  value={headersText()}
+                  onInput={(e) => setHeadersText(e.currentTarget.value)}
+                  placeholder="Authorization: Bearer ..."
+                  class="min-h-20 resize-y font-mono text-[11px]"
+                />
+              </div>
+            </>
+          }
+        >
+          <div class="flex flex-col gap-1">
+            <Label>Command</Label>
+            <Input
+              aria-label="Command"
+              value={command()}
+              onInput={(e) => setCommand(e.currentTarget.value)}
+              placeholder="npx"
+              class="font-mono text-[11.5px]"
+            />
+          </div>
+          <div class="flex flex-col gap-1">
+            <Label>Arguments (space-separated)</Label>
+            <Input
+              aria-label="Arguments"
+              value={argsText()}
+              onInput={(e) => setArgsText(e.currentTarget.value)}
+              placeholder="-y @modelcontextprotocol/server-everything"
+              class="font-mono text-[11.5px]"
+            />
+          </div>
+          <div class="flex flex-col gap-1">
+            <Label>Environment variables (KEY=VALUE per line)</Label>
+            <Textarea
+              aria-label="Environment variables"
+              value={envText()}
+              onInput={(e) => setEnvText(e.currentTarget.value)}
+              placeholder="API_TOKEN=..."
+              class="min-h-20 resize-y font-mono text-[11px]"
+            />
+          </div>
+        </Show>
+      </div>
+      <EditorActions
+        canSave={canSave()}
+        onSave={() => props.onSave(build())}
+        onClose={props.onClose}
+      />
+    </Dialog>
   );
 }

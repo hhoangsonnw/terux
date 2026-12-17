@@ -20,7 +20,12 @@ vi.mock("@/core/commands", () => ({
   },
 }));
 vi.mock("@/core/settingsBindings", () => ({
-  commands: { settingsAssistantLibrary: vi.fn(async () => null) },
+  commands: {
+    settingsAssistantLibrary: vi.fn(async () => null),
+    aiMcpList: vi.fn(async () => []),
+    aiMcpStatus: vi.fn(async () => []),
+    aiMcpSave: vi.fn(async () => []),
+  },
 }));
 vi.mock("@/core/state", () => ({
   useTopic: (name: string) => ({
@@ -150,4 +155,72 @@ it("normalizes a snippet handle, rejects duplicates and sends the completed draf
     }),
   });
   await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+it("adds an MCP stdio server and renders connected tool count", async () => {
+  vi.mocked(library.aiMcpSave).mockResolvedValueOnce([
+    {
+      id: "docs-server",
+      name: "Docs Server",
+      enabled: true,
+      connected: true,
+      tools: [
+        {
+          serverId: "docs-server",
+          serverName: "Docs Server",
+          name: "mcp__docs-server__search",
+          rawName: "search",
+          description: "Search docs",
+          inputSchema: { type: "object", properties: {} },
+          readOnly: true,
+        },
+      ],
+      error: null,
+    },
+  ]);
+
+  const view = open();
+  await vi.waitFor(() => expect(library.aiMcpList).toHaveBeenCalledOnce());
+
+  fireEvent.click(view.getByRole("button", { name: "Add server" }));
+  flush();
+
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Add MCP server" }),
+  );
+  fireEvent.input(dialog.getByLabelText("Server name"), {
+    target: { value: "Docs Server" },
+  });
+  fireEvent.input(dialog.getByLabelText("Command"), {
+    target: { value: "npx" },
+  });
+  fireEvent.input(dialog.getByLabelText("Arguments"), {
+    target: { value: "-y @example/mcp" },
+  });
+  fireEvent.input(dialog.getByLabelText("Environment variables"), {
+    target: { value: "MCP_ENV=prod" },
+  });
+  flush();
+
+  fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+
+  await vi.waitFor(() =>
+    expect(library.aiMcpSave).toHaveBeenCalledWith([
+      {
+        id: "docs-server",
+        name: "Docs Server",
+        enabled: true,
+        transport: {
+          kind: "stdio",
+          command: "npx",
+          args: ["-y", "@example/mcp"],
+          env: { MCP_ENV: "prod" },
+        },
+      },
+    ]),
+  );
+
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(view.getByText("Docs Server")).toBeTruthy();
+  expect(view.getByText("Connected (1 tools)")).toBeTruthy();
 });

@@ -170,6 +170,9 @@ impl ToolHost for RecordedHost {
             } => {
                 json!({"op":"subagent","kind":kind,"prompt":prompt,"description":description})
             }
+            HostRequest::DynamicTool { name, input } => {
+                json!({"op":"dynamic","name":name,"input":input})
+            }
             _ => Value::Null,
         };
         self.requests.lock().unwrap().push(observed);

@@ -9,6 +9,9 @@ export const commands = {
 	settingsAssistantLibrary: (edit: AssistantLibraryEdit | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("settings_assistant_library", { edit }, options),
 	settingsEditEndpoint: (id: string, edit: EndpointEdit, durable: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("settings_edit_endpoint", { id, edit, durable }, options),
 	settingsKeyMasks: (service: string, accounts: string[], options?: InvokeOptions) => __TAURI_INVOKE<(string | null)[]>("settings_key_masks", { service, accounts }, options),
+	aiMcpList: (options?: InvokeOptions) => __TAURI_INVOKE<McpServerConfig_Serialize[]>("ai_mcp_list", undefined, options),
+	aiMcpSave: (servers: McpServerConfig_Deserialize[], options?: InvokeOptions) => __TAURI_INVOKE<McpServerStatus_Serialize[]>("ai_mcp_save", { servers }, options),
+	aiMcpStatus: (refresh: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<McpServerStatus_Serialize[]>("ai_mcp_status", { refresh }, options),
 };
 
 /* Types */
@@ -33,6 +36,58 @@ export type AssistantLibrarySnapshot = {
 
 export type EndpointEdit = { kind: "add" } | { kind: "name"; value: string } | { kind: "baseURL"; value: string } | { kind: "modelId"; value: string } | { kind: "contextLimit"; value: number | null } | { kind: "remove" };
 
+export type McpServerConfig = McpServerConfig_Serialize | McpServerConfig_Deserialize;
+
+export type McpServerConfig_Deserialize = {
+	id: string,
+	name: string,
+	enabled: boolean,
+	transport: McpTransport_Deserialize,
+};
+
+export type McpServerConfig_Serialize = {
+	id: string,
+	name: string,
+	enabled: boolean,
+	transport: McpTransport_Serialize,
+};
+
+export type McpServerStatus = McpServerStatus_Serialize | McpServerStatus_Deserialize;
+
+export type McpServerStatus_Deserialize = {
+	id: string,
+	name: string,
+	enabled: boolean,
+	connected: boolean,
+	tools: McpToolInfo[],
+	error?: string | null,
+};
+
+export type McpServerStatus_Serialize = {
+	id: string,
+	name: string,
+	enabled: boolean,
+	connected: boolean,
+	tools: McpToolInfo[],
+	error: string | null,
+};
+
+export type McpToolInfo = {
+	serverId: string,
+	serverName: string,
+	name: string,
+	rawName: string,
+	description: string,
+	inputSchema: Value,
+	readOnly: boolean,
+};
+
+export type McpTransport = McpTransport_Serialize | McpTransport_Deserialize;
+
+export type McpTransport_Deserialize = { kind: "stdio"; command: string; args?: string[]; env?: { [key in string]: string } } | { kind: "http"; url: string; headers?: { [key in string]: string } };
+
+export type McpTransport_Serialize = { kind: "stdio"; command: string; args: string[]; env: { [key in string]: string } } | { kind: "http"; url: string; headers: { [key in string]: string } };
+
 export type PromptSnippet = {
 	id: string,
 	handle: string,
@@ -40,3 +95,5 @@ export type PromptSnippet = {
 	description: string,
 	content: string,
 };
+
+export type Value = null | boolean | number | string | Value[] | { [key in string]: Value };

@@ -82,6 +82,16 @@ impl ToolHost for Host {
                         .insert("saved", Ok(json!(todos)));
                     return Ok(Value::Null);
                 }
+                HostRequest::DynamicTool { name, input } => {
+                    self.seen.lock().unwrap().push("dynamic");
+                    return self
+                        .overrides
+                        .lock()
+                        .unwrap()
+                        .get("dynamic")
+                        .cloned()
+                        .unwrap_or_else(|| Ok(json!({"name": name, "input": input})));
+                }
                 _ => return Err("unhandled test request".into()),
             };
             self.seen.lock().unwrap().push(operation);
@@ -106,6 +116,7 @@ fn context() -> ToolContext {
         workspace_root: Some("/project".into()),
         read_only: false,
         plan_mode: false,
+        dynamic_tools: Vec::new(),
         state: Arc::default(),
     }
 }
@@ -845,4 +856,76 @@ fn quoted_secret_assignments_redact_spaces_and_escapes() {
         output,
         r#"DB_PASSWORD="<REDACTED>" CLIENT_SECRET='<REDACTED>' PASSWORD=<REDACTED> keep"#
     );
+}
+
+#[tokio::test]
+async fn dynamic_tools_follow_modes_approval_and_dispatch() {
+    use super::DynamicTool;
+    let host = Host::default();
+    let mut ctx = context();
+    ctx.dynamic_tools = vec![
+        DynamicTool {
+            name: "mcp__srv__lookup".into(),
+            description: "Lookup docs".into(),
+            parameters: json!({"type":"object","properties":{"q":{"type":"string"}}}),
+            requires_approval: false,
+        },
+        DynamicTool {
+            name: "mcp__srv__mutate".into(),
+            description: "Mutate remote".into(),
+            parameters: json!({"type":"object","properties":{}}),
+            requires_approval: true,
+        },
+    ];
+
+    let normal_names: Vec<_> = schemas(&ctx)
+        .into_iter()
+        .filter_map(|v| v["name"].as_str().map(str::to_owned))
+        .collect();
+    assert!(normal_names.contains(&"mcp__srv__lookup".to_string()));
+    assert!(normal_names.contains(&"mcp__srv__mutate".to_string()));
+
+    let mut ro_ctx = ctx.clone();
+    ro_ctx.read_only = true;
+    let ro_names: Vec<_> = schemas(&ro_ctx)
+        .into_iter()
+        .filter_map(|v| v["name"].as_str().map(str::to_owned))
+        .collect();
+    assert!(!ro_names.contains(&"mcp__srv__lookup".to_string()));
+
+    let mut plan_ctx = ctx.clone();
+    plan_ctx.plan_mode = true;
+    let plan_names: Vec<_> = schemas(&plan_ctx)
+        .into_iter()
+        .filter_map(|v| v["name"].as_str().map(str::to_owned))
+        .collect();
+    assert!(plan_names.contains(&"mcp__srv__lookup".to_string()));
+    assert!(!plan_names.contains(&"mcp__srv__mutate".to_string()));
+
+    let (_token, cancel) = watch::channel(false);
+    let ro_out = execute(
+        &host,
+        &ctx,
+        "mcp__srv__lookup",
+        json!({"q":"rust"}),
+        false,
+        cancel.clone(),
+    )
+    .await;
+    assert_eq!(ro_out["name"], "mcp__srv__lookup");
+    assert_eq!(ro_out["input"]["q"], "rust");
+
+    let unapproved = execute(
+        &host,
+        &ctx,
+        "mcp__srv__mutate",
+        json!({}),
+        false,
+        cancel.clone(),
+    )
+    .await;
+    assert_eq!(unapproved["error"], "tool requires user approval");
+
+    let approved = execute(&host, &ctx, "mcp__srv__mutate", json!({}), true, cancel).await;
+    assert_eq!(approved["name"], "mcp__srv__mutate");
 }

@@ -726,6 +726,11 @@ impl ToolHost for NativeToolHost {
                     })
                     .await
                 }
+                HostRequest::DynamicTool { name, input } => {
+                    app.state::<super::mcp::McpState>()
+                        .call_tool(&name, input, cancel)
+                        .await
+                }
             }
         })
     }

@@ -439,6 +439,9 @@ command_group!(
         modules::settings::library::settings_assistant_library,
         modules::settings::settings_edit_endpoint,
         modules::secrets::settings_key_masks::<tauri::Wry>,
+        modules::ai::mcp::ai_mcp_list,
+        modules::ai::mcp::ai_mcp_save,
+        modules::ai::mcp::ai_mcp_status,
     ]
 );
 
@@ -617,6 +620,7 @@ pub fn run() {
         .manage(modules::state_stream::StateStream::default())
         .manage(net::AiStreamState::default())
         .manage(modules::ai::RuntimeState::default())
+        .manage(modules::ai::mcp::McpState::default())
         .manage(modules::ai::tool_host::NativeToolResources::default())
         .manage(modules::ai_sessions::SessionFilesState::default())
         .manage(modules::window_presentation::WindowPresentationState::default())
@@ -660,9 +664,12 @@ pub fn run() {
                 | "ai_complete_inline"
                 | "ai_voice_status"
                 | "ai_transcribe_voice" => chat_handler(invoke),
-                "settings_assistant_library" | "settings_edit_endpoint" | "settings_key_masks" => {
-                    settings_handler(invoke)
-                }
+                "settings_assistant_library"
+                | "settings_edit_endpoint"
+                | "settings_key_masks"
+                | "ai_mcp_list"
+                | "ai_mcp_save"
+                | "ai_mcp_status" => settings_handler(invoke),
                 "fs_read_editor_file" | "fs_save_editor_file" | "fs_save_file_as" | "lsp_probe" => {
                     editor_handler(invoke)
                 }
@@ -711,6 +718,9 @@ pub fn run() {
                 // Servers exit on stdin EOF, but destructors are not guaranteed
                 // on process exit; kill explicitly.
                 tauri::RunEvent::Exit => {
+                    if let Some(state) = app.try_state::<modules::ai::mcp::McpState>() {
+                        state.shutdown_all();
+                    }
                     if let Err(e) = app
                         .state::<modules::workspace_state::WorkspaceService>()
                         .flush()
