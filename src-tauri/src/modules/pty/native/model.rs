@@ -37,6 +37,8 @@ pub(in crate::modules::pty) struct NativeModel {
     event_bytes: usize,
     overflow: usize,
     selection_seq: u32,
+    selection_swap_endpoints: bool,
+    selection_swap_columns: bool,
     search_generation: u32,
     search_changed: bool,
     presented: Option<(Cursor, FrameMetadata)>,
@@ -69,6 +71,8 @@ impl NativeModel {
             event_bytes: 0,
             overflow: 0,
             selection_seq: 0,
+            selection_swap_endpoints: false,
+            selection_swap_columns: false,
             search_generation: 0,
             search_changed: true,
             presented: None,
@@ -291,13 +295,26 @@ impl NativeModel {
                 let rectangular = selection
                     .as_ref()
                     .is_some_and(|selection| selection.rectangular);
-                let range = selection.map(|selection| {
-                    ordered(selection.anchor.into(), selection.focus.into(), rectangular)
-                });
-                if self.terminal.select_rectangle(range, rectangular).is_err() {
+                let (range, swap_endpoints, swap_columns) = match selection {
+                    Some(selection) => {
+                        let (start, end, swap_endpoints, swap_columns) = ordered_with_flags(
+                            selection.anchor.into(),
+                            selection.focus.into(),
+                            rectangular,
+                        );
+                        (Some((start, end)), swap_endpoints, swap_columns)
+                    }
+                    None => (None, false, false),
+                };
+                if self.terminal.select_rectangle(range, rectangular).is_ok() {
+                    self.selection_swap_endpoints = swap_endpoints;
+                    self.selection_swap_columns = swap_columns;
+                } else {
                     // The frontend may still have the previous viewport after a
                     // prune or resize. Clear an obsolete selection.
                     self.terminal.select(None).map_err(NativeFailure::fault)?;
+                    self.selection_swap_endpoints = false;
+                    self.selection_swap_columns = false;
                 }
                 self.selection_seq = seq;
             }
@@ -679,17 +696,23 @@ impl NativeModel {
                 selected_index: -1,
             }
         };
-        let selection =
-            self.terminal
-                .current_selection()
-                .map_err(error)?
-                .map(|(start, end, rectangular)| FrameSelection {
+        let selection = self.terminal.current_selection().map_err(error)?.map(
+            |(mut start, mut end, rectangular)| {
+                if rectangular && self.selection_swap_columns {
+                    std::mem::swap(&mut start.col, &mut end.col);
+                }
+                if self.selection_swap_endpoints {
+                    std::mem::swap(&mut start, &mut end);
+                }
+                FrameSelection {
                     anchor_line: start.row,
                     anchor_column: start.col,
                     focus_line: end.row,
                     focus_column: end.col,
                     rectangular,
-                });
+                }
+            },
+        );
         Ok((
             FrameMetadata {
                 modes,
@@ -715,13 +738,26 @@ fn error(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn ordered(mut start: Cell, mut end: Cell, rectangular: bool) -> (Cell, Cell) {
+fn ordered_with_flags(
+    mut start: Cell,
+    mut end: Cell,
+    rectangular: bool,
+) -> (Cell, Cell, bool, bool) {
+    let mut swap_endpoints = false;
     if (start.row, start.col) > (end.row, end.col) {
         std::mem::swap(&mut start, &mut end);
+        swap_endpoints = true;
     }
+    let mut swap_columns = false;
     if rectangular && start.col > end.col {
         std::mem::swap(&mut start.col, &mut end.col);
+        swap_columns = true;
     }
+    (start, end, swap_endpoints, swap_columns)
+}
+
+fn ordered(start: Cell, end: Cell, rectangular: bool) -> (Cell, Cell) {
+    let (start, end, _, _) = ordered_with_flags(start, end, rectangular);
     (start, end)
 }
 

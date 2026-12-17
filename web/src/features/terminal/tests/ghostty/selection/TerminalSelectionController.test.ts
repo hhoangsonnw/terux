@@ -839,4 +839,35 @@ describe("terminal selection geometry", () => {
     expect(selectionContains(selection, { line: 5, column: 9 })).toBe(false);
     expect(selectionContains(selection, { line: 1, column: 6 })).toBe(false);
   });
+
+  it("keeps the anchor pinned at the starting bottom cell during upward multi-row drags with reconcile", () => {
+    const fixture = dragFixture();
+    try {
+      fixture.pointer("pointerdown", 85, 70);
+      fixture.controller.reconcile();
+      fixture.pointer("pointermove", 55, 50);
+      fixture.controller.reconcile();
+      fixture.pointer("pointermove", 25, 30);
+      fixture.controller.reconcile();
+      fixture.pointer("pointerup", 15, 10);
+
+      expect(fixture.controller.value).toEqual({
+        anchor: { line: 3, column: 8 },
+        focus: { line: 0, column: 1 },
+        rectangular: false,
+      });
+      const bounds = fixture.controller.normalizedBounds();
+      expect(bounds).toEqual({
+        startLine: 0,
+        startColumn: 1,
+        endLine: 3,
+        endColumn: 8,
+        left: 1,
+        right: 8,
+        rectangular: false,
+      });
+    } finally {
+      fixture.controller.dispose();
+    }
+  });
 });

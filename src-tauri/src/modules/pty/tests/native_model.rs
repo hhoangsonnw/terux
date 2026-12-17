@@ -264,3 +264,82 @@ fn binary_metadata_encodes_modes_markers_selection_search_and_events() {
     assert_eq!(json_value["searchMatches"].as_array().unwrap().len(), 1);
     assert_eq!(json_value["selectionSeq"], 3);
 }
+
+#[test]
+fn selection_metadata_preserves_anchor_and_focus_orientation_across_all_drag_directions() {
+    use crate::modules::pty::native::{BufferPoint, BufferSelection};
+
+    let mut model = NativeModel::new(16, 6, None, false).unwrap();
+    let queue = OutputQueue::new(None);
+    queue.enable_native();
+    queue.set_native_visible(true, Instant::now());
+    model.feed(
+        b"row zero line 0\r\nrow one line 01\r\nrow two line 02\r\nrow three line3\r\n",
+        &queue,
+    );
+
+    let capture_selection = |model: &mut NativeModel,
+                             anchor: (u32, u16),
+                             focus: (u32, u16),
+                             rectangular: bool,
+                             seq: u32| {
+        model
+            .intent(NativeIntent::Selection {
+                selection: Some(BufferSelection {
+                    anchor: BufferPoint {
+                        line: anchor.0,
+                        column: anchor.1,
+                    },
+                    focus: BufferPoint {
+                        line: focus.0,
+                        column: focus.1,
+                    },
+                    rectangular,
+                }),
+                seq,
+            })
+            .unwrap();
+        let meta = model.metadata().unwrap().0;
+        meta.selection
+    };
+
+    // Upward multi-line selection (bottom-to-top).
+    let upward = capture_selection(&mut model, (3, 8), (1, 2), false, 1).expect("upward");
+    assert_eq!(upward.anchor_line, 3);
+    assert_eq!(upward.anchor_column, 8);
+    assert_eq!(upward.focus_line, 1);
+    assert_eq!(upward.focus_column, 2);
+    assert!(!upward.rectangular);
+
+    // Same-line right-to-left selection.
+    let rtl = capture_selection(&mut model, (2, 10), (2, 3), false, 2).expect("rtl");
+    assert_eq!(rtl.anchor_line, 2);
+    assert_eq!(rtl.anchor_column, 10);
+    assert_eq!(rtl.focus_line, 2);
+    assert_eq!(rtl.focus_column, 3);
+
+    // Reversed rectangular quadrants.
+    let rect_up_right =
+        capture_selection(&mut model, (3, 2), (1, 9), true, 3).expect("rect up right");
+    assert_eq!(rect_up_right.anchor_line, 3);
+    assert_eq!(rect_up_right.anchor_column, 2);
+    assert_eq!(rect_up_right.focus_line, 1);
+    assert_eq!(rect_up_right.focus_column, 9);
+    assert!(rect_up_right.rectangular);
+
+    let rect_down_left =
+        capture_selection(&mut model, (1, 9), (3, 2), true, 4).expect("rect down left");
+    assert_eq!(rect_down_left.anchor_line, 1);
+    assert_eq!(rect_down_left.anchor_column, 9);
+    assert_eq!(rect_down_left.focus_line, 3);
+    assert_eq!(rect_down_left.focus_column, 2);
+    assert!(rect_down_left.rectangular);
+
+    model
+        .intent(NativeIntent::Selection {
+            selection: None,
+            seq: 5,
+        })
+        .unwrap();
+    assert!(model.metadata().unwrap().0.selection.is_none());
+}
