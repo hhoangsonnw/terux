@@ -11,6 +11,11 @@ export const SourceControlPanel = lazy(() =>
     default: m.SourceControlPanel,
   })),
 );
+export const ProjectsView = lazy(() =>
+  import("@/features/projects/ProjectsView").then((m) => ({
+    default: m.ProjectsView,
+  })),
+);
 export const GitHistoryPane = lazy(() =>
   import("@/features/git-history").then((m) => ({
     default: m.GitHistoryPane,

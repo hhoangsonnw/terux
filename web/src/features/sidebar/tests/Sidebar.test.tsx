@@ -62,6 +62,11 @@ it("restores persisted view, collapse and width; saves only user width changes",
   await vi.advanceTimersByTimeAsync(200);
   expect(localStorage.getItem("terax.sidebar.width")).toBe("480");
 
+  fireEvent.click(ui.getByRole("button", { name: "Projects" }));
+  flush();
+  expect(ui.getByTestId("view").textContent).toBe("projects");
+  expect(localStorage.getItem("terax.sidebar.view")).toBe("projects");
+
   fireEvent.click(ui.getByRole("button", { name: "Files" }));
   flush();
   expect(localStorage.getItem("terax.sidebar.view")).toBe("explorer");

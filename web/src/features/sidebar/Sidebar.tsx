@@ -5,11 +5,15 @@ import {
   ResizablePanelGroup,
   type ResizablePanelHandle,
 } from "@/ui/resizable/Resizable";
-import { FolderGitTwoIcon, FolderTreeIcon } from "@hugeicons/core-free-icons";
+import {
+  FolderGitTwoIcon,
+  FolderLibraryIcon,
+  FolderTreeIcon,
+} from "@hugeicons/core-free-icons";
 import type { JSX } from "@solidjs/web";
 import { createSignal, For, onCleanup, Show } from "solid-js";
 
-type SidebarView = "explorer" | "source-control";
+type SidebarView = "projects" | "explorer" | "source-control";
 type Explorer = { focus(): void; isFocused(): boolean };
 
 const widthKey = "terax.sidebar.width";
@@ -39,8 +43,11 @@ function clampWidth(width: number) {
 export function createSidebar(explorer?: () => Explorer | undefined) {
   const storedWidth = Number.parseInt(read(widthKey) ?? "", 10);
   let width = Number.isFinite(storedWidth) ? clampWidth(storedWidth) : 260;
+  const storedView = read(viewKey);
   let currentView: SidebarView =
-    read(viewKey) === "source-control" ? "source-control" : "explorer";
+    storedView === "projects" || storedView === "source-control"
+      ? storedView
+      : "explorer";
   let hidden = read(collapsedKey) === "1";
   const initialWidth = hidden ? 0 : width;
   const [view, setView] = createSignal(currentView);
@@ -125,6 +132,7 @@ export function createSidebar(explorer?: () => Explorer | undefined) {
 }
 
 const views = [
+  { id: "projects", label: "Projects", icon: FolderLibraryIcon },
   { id: "explorer", label: "Files", icon: FolderTreeIcon },
   { id: "source-control", label: "Git", icon: FolderGitTwoIcon },
 ] as const;

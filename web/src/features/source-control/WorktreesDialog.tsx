@@ -2,13 +2,12 @@ import {
   type CheckpointInfo_Serialize,
   commands,
   type DiskUsage,
-  type RemoveBlocker,
   type RestoreRefusal,
   type TaskRecord_Serialize,
   type WorktreeEntry_Serialize,
-  type WorktreeRemoveReport_Serialize,
   type WorkspaceEnv,
 } from "@/core/commands";
+import { summarizeRemovalBlocker } from "@/features/source-control/worktreeBlockers";
 import { notifyRepositoryChanged } from "@/core/gitChanges";
 import { Button } from "@/ui/button";
 import { Dialog } from "@/ui/dialog";
@@ -49,39 +48,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024 * 1024)
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function summarizeRemovalBlocker(
-  report: WorktreeRemoveReport_Serialize,
-): string {
-  const parts: string[] = [];
-  if (report.dirtyTotal > 0) parts.push(`${report.dirtyTotal} modified files`);
-  if (report.untrackedCount > 0)
-    parts.push(`${report.untrackedCount} untracked files`);
-  if (report.unmergedCommits > 0)
-    parts.push(`${report.unmergedCommits} unmerged commits`);
-  for (const blocker of report.blockers) {
-    const label = describeBlocker(blocker);
-    if (label && !parts.includes(label)) parts.push(label);
-  }
-  return parts.length
-    ? `Blocked (${parts.join(", ")}). Force to discard.`
-    : "Worktree has uncommitted or unmerged changes. Force to discard.";
-}
-
-function describeBlocker(blocker: RemoveBlocker): string {
-  switch (blocker) {
-    case "dirty":
-      return "modified files";
-    case "unmerged":
-      return "unmerged commits";
-    case "locked":
-      return "worktree locked";
-    case "ignored":
-      return "ignored files";
-    case "inconclusive":
-      return "incomplete safety check";
-  }
 }
 
 function summarizeRefusal(

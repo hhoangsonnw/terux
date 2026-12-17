@@ -6,6 +6,7 @@ import {
   FileExplorer,
   GitDiffPane,
   GitHistoryPane,
+  ProjectsView,
   SourceControlPanel,
 } from "@/app/repositoryViews";
 import { createTabSwitcher, TabSwitcherHud } from "@/app/TabSwitcher";
@@ -421,7 +422,10 @@ export function App(props: {
     cwd,
     tab: active,
     hasGitTab,
-    sidebar: sidebar.view,
+    sidebar: () => {
+      const view = sidebar.view();
+      return view === "projects" ? "other" : view;
+    },
     collapsed: sidebar.collapsed,
     decorations: () => prefs?.value?.explorerGitDecorations ?? true,
     showBranch: () => !!cwd() && (blockTab() || assistantVisible()),
@@ -995,6 +999,19 @@ export function App(props: {
                 handle.focusSearch();
               }
             }}
+            onError={reportError}
+          />
+        </Loading>
+      </AfterFirstShow>
+    ),
+    projects: (p) => (
+      <AfterFirstShow visible={p.visible && native}>
+        <Loading>
+          <ProjectsView
+            visible={p.visible}
+            spaces={workspace()?.spaces ?? []}
+            activeSpaceId={meta()?.id ?? null}
+            onCloseSpace={(spaceId) => close.request({ kind: "space", spaceId })}
             onError={reportError}
           />
         </Loading>

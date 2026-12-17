@@ -15,7 +15,7 @@ type TerminalPathDrop = {
   clearTarget(): void;
 };
 
-type AuxiliaryKind = "chat" | "explorer" | "source-control";
+type AuxiliaryKind = "projects" | "chat" | "explorer" | "source-control";
 type PaneKind = Tab["kind"] | AuxiliaryKind;
 
 export type PaneContentData<K extends PaneKind = PaneKind> =
@@ -71,6 +71,7 @@ const LABELS: Record<PaneKind, string> = {
   "git-history": "Git history",
   "git-commit-file": "Commit file",
   chat: "Chat",
+  projects: "Projects",
   explorer: "Explorer",
   "source-control": "Source control",
 };

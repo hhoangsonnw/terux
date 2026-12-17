@@ -1,0 +1,1059 @@
+import {
+  commands,
+  type ProjectView,
+  type SpaceMeta_Serialize,
+  type TaskRecord_Serialize,
+  type WorktreeChangeStats_Serialize,
+} from "@/core/commands";
+import {
+  notifyRepositoryChanged,
+  onRepositoryChanged,
+} from "@/core/gitChanges";
+import { summarizeRemovalBlocker } from "@/features/source-control/worktreeBlockers";
+import { workspaceAction } from "@/features/tabs/workspaceAction";
+import { Button } from "@/ui/button";
+import { AlertDialog } from "@/ui/dialog";
+import { Icon } from "@/ui/Icon";
+import { InlineRename } from "@/ui/InlineRename";
+import { Input } from "@/ui/input";
+import { MenuItem } from "@/ui/menu-items";
+import { DropdownMenu } from "@/ui/menu-popup";
+import { Spinner } from "@/ui/spinner";
+import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  Download01Icon,
+  FolderAddIcon,
+  FolderLibraryIcon,
+  GitBranchIcon,
+  MoreHorizontalIcon,
+  PlusSignIcon,
+} from "@hugeicons/core-free-icons";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Loading,
+  lazy,
+  onCleanup,
+  onSettled,
+  Show,
+  untrack,
+} from "solid-js";
+import { CloneProjectDialog } from "./CloneProjectDialog";
+import {
+  findWorktreeSpace,
+  normalizePath,
+  type WorktreeRow,
+  worktreeRows,
+} from "./projectModel";
+
+const WorktreesDialog = lazy(
+  () => import("@/features/source-control/WorktreesDialog"),
+  { export: "WorktreesDialog" },
+);
+
+const expandedStorageKey = "terax.projects.expanded";
+const statsPollMs = 15_000;
+const statsBatchSize = 32;
+
+type ProjectWorktreeState = {
+  loading: boolean;
+  rows: WorktreeRow[];
+  archived: TaskRecord_Serialize[];
+  error?: string;
+};
+
+type ForcePrompt =
+  | {
+      kind: "archive";
+      project: ProjectView;
+      row: WorktreeRow & { task: TaskRecord_Serialize };
+      message: string;
+    }
+  | {
+      kind: "remove";
+      project: ProjectView;
+      row: WorktreeRow;
+      message: string;
+    };
+
+export type Props = {
+  visible: boolean;
+  spaces: readonly SpaceMeta_Serialize[];
+  activeSpaceId: string | null;
+  onCloseSpace: (spaceId: string) => void;
+  onError?: (error: unknown) => void;
+};
+
+function readExpanded(): ReadonlySet<string> {
+  try {
+    const raw = localStorage.getItem(expandedStorageKey);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === "string"));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeExpanded(ids: ReadonlySet<string>) {
+  try {
+    localStorage.setItem(expandedStorageKey, JSON.stringify([...ids]));
+  } catch {
+    /* storage may be unavailable */
+  }
+}
+
+export function ProjectsView(props: Props) {
+  let mounted = true;
+  let statsInFlight = false;
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+
+  const [loading, setLoading] = createSignal(true);
+  const [projects, setProjects] = createSignal<ProjectView[]>([]);
+  const [defaultCloneDir, setDefaultCloneDir] = createSignal("");
+  const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(
+    readExpanded(),
+  );
+  const [worktreesByProject, setWorktreesByProject] = createSignal<
+    ReadonlyMap<string, ProjectWorktreeState>
+  >(new Map());
+  const [statsByPath, setStatsByPath] = createSignal<
+    ReadonlyMap<string, WorktreeChangeStats_Serialize>
+  >(new Map());
+  const [renamingId, setRenamingId] = createSignal<string | null>(null);
+  const [newWorktreeProjectId, setNewWorktreeProjectId] = createSignal<
+    string | null
+  >(null);
+  const [newWorktreeName, setNewWorktreeName] = createSignal("");
+  const [busyKey, setBusyKey] = createSignal<string | null>(null);
+  const [cloneOpen, setCloneOpen] = createSignal(false);
+  const [worktreesDialogProject, setWorktreesDialogProject] =
+    createSignal<ProjectView | null>(null);
+  const [removeConfirm, setRemoveConfirm] = createSignal<ProjectView | null>(
+    null,
+  );
+  const [forcePrompt, setForcePrompt] = createSignal<ForcePrompt | null>(null);
+
+  const activeRoot = createMemo(() => {
+    const active = props.spaces.find((s) => s.id === props.activeSpaceId);
+    return active?.root ? normalizePath(active.root) : null;
+  });
+
+  function report(cause: unknown) {
+    props.onError?.(cause);
+  }
+
+  function updateProjectWorktrees(
+    projectId: string,
+    next: ProjectWorktreeState,
+  ) {
+    if (!mounted) return;
+    setWorktreesByProject((prev) => {
+      const map = new Map(prev);
+      map.set(projectId, next);
+      return map;
+    });
+  }
+
+  function visibleWorktreePaths(): string[] {
+    return untrack(() => {
+      const ids = expanded();
+      const byProject = worktreesByProject();
+      const seen = new Set<string>();
+      const paths: string[] = [];
+      for (const project of projects()) {
+        if (!project.exists || !ids.has(project.id)) continue;
+        const state = byProject.get(project.id);
+        if (!state) continue;
+        for (const row of state.rows) {
+          const key = normalizePath(row.path);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          paths.push(row.path);
+        }
+      }
+      return paths;
+    });
+  }
+
+  async function refreshVisibleStats() {
+    if (!mounted || statsInFlight || !props.visible) return;
+    const paths = visibleWorktreePaths();
+    if (paths.length === 0) return;
+
+    statsInFlight = true;
+    try {
+      const results: WorktreeChangeStats_Serialize[] = [];
+      for (let i = 0; i < paths.length; i += statsBatchSize) {
+        const batch = paths.slice(i, i + statsBatchSize);
+        const batchStats = await commands.projectWorktreeStats(batch);
+        results.push(...batchStats);
+      }
+      if (!mounted) return;
+      setStatsByPath((prev) => {
+        const next = new Map(prev);
+        for (const stat of results) {
+          next.set(normalizePath(stat.path), stat);
+        }
+        return next;
+      });
+    } catch {
+      /* stats polling stays quiet on transient errors */
+    } finally {
+      statsInFlight = false;
+    }
+  }
+
+  async function loadProjectWorktrees(
+    project: ProjectView,
+    withStats = true,
+  ) {
+    if (!project.exists) return;
+    const existing = untrack(() => worktreesByProject().get(project.id));
+    updateProjectWorktrees(project.id, {
+      loading: true,
+      rows: existing?.rows ?? [],
+      archived: existing?.archived ?? [],
+    });
+    try {
+      const gitList = await commands.gitWorktreeList(project.root, null);
+      let taskList: TaskRecord_Serialize[] = [];
+      try {
+        taskList = await commands.taskWorktreeList(project.root, null);
+      } catch {
+        taskList = [];
+      }
+      if (!mounted) return;
+      const { rows, archived } = worktreeRows(gitList, taskList);
+      updateProjectWorktrees(project.id, { loading: false, rows, archived });
+      if (withStats) void refreshVisibleStats();
+    } catch (cause) {
+      updateProjectWorktrees(project.id, {
+        loading: false,
+        rows: existing?.rows ?? [],
+        archived: existing?.archived ?? [],
+        error: String(cause),
+      });
+    }
+  }
+
+  async function loadProjects() {
+    setLoading(true);
+    try {
+      const snapshot = await commands.projectList();
+      if (!mounted) return;
+      setProjects(snapshot.projects);
+      setDefaultCloneDir(snapshot.cloneDir);
+      const ids = untrack(expanded);
+      await Promise.all(
+        snapshot.projects
+          .filter((project) => project.exists && ids.has(project.id))
+          .map((project) => loadProjectWorktrees(project, false)),
+      );
+      if (mounted) void refreshVisibleStats();
+    } catch (cause) {
+      report(cause);
+    } finally {
+      if (mounted) setLoading(false);
+    }
+  }
+
+  function setProjectExpanded(projectId: string, expand: boolean) {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (expand) next.add(projectId);
+      else next.delete(projectId);
+      writeExpanded(next);
+      return next;
+    });
+  }
+
+  function toggleExpanded(project: ProjectView) {
+    const next = !expanded().has(project.id);
+    setProjectExpanded(project.id, next);
+    if (next && project.exists) {
+      void loadProjectWorktrees(project);
+    }
+  }
+
+  async function openWorktreeSpace(
+    projectId: string,
+    label: string,
+    path: string,
+  ) {
+    const existing = findWorktreeSpace(props.spaces, path);
+    if (existing) {
+      await workspaceAction({ kind: "switchSpace", spaceId: existing.id });
+      return;
+    }
+    await workspaceAction({
+      kind: "createSpace",
+      name: label,
+      root: path,
+      env: { kind: "local" },
+      projectId,
+    });
+  }
+
+  async function handleAddFolder() {
+    try {
+      const picked = await commands.fsPickPaths("folder", null);
+      if (!picked[0]) return;
+      const added = await commands.projectAddLocal(picked[0]);
+      if (!mounted) return;
+      setProjectExpanded(added.id, true);
+      await loadProjects();
+    } catch (cause) {
+      report(cause);
+    }
+  }
+
+  async function handleCreateWorktree(project: ProjectView) {
+    const trimmed = newWorktreeName().trim();
+    if (!trimmed) return;
+    const key = `create:${project.id}`;
+    if (busyKey()) return;
+    setBusyKey(key);
+    try {
+      const created = await commands.taskWorktreeCreate(
+        project.root,
+        { name: trimmed, base: { kind: "current" } },
+        null,
+      );
+      if (!mounted) return;
+      setNewWorktreeProjectId(null);
+      setNewWorktreeName("");
+      notifyRepositoryChanged(project.root, null);
+      setProjectExpanded(project.id, true);
+      await loadProjectWorktrees(project);
+      await openWorktreeSpace(project.id, trimmed, created.task.path);
+    } catch (cause) {
+      report(cause);
+    } finally {
+      if (mounted) setBusyKey(null);
+    }
+  }
+
+  async function handleArchiveTask(
+    project: ProjectView,
+    row: WorktreeRow & { task: TaskRecord_Serialize },
+    force = false,
+  ) {
+    const key = `worktree:${row.path}`;
+    if (busyKey()) return;
+    setBusyKey(key);
+    try {
+      const result = await commands.taskWorktreeArchive(
+        project.root,
+        row.task.id,
+        force,
+        null,
+      );
+      if (!mounted) return;
+      if (!result.removal.removed) {
+        setForcePrompt({
+          kind: "archive",
+          project,
+          row,
+          message: summarizeRemovalBlocker(result.removal),
+        });
+        return;
+      }
+      const space = findWorktreeSpace(props.spaces, row.path);
+      if (space) props.onCloseSpace(space.id);
+      notifyRepositoryChanged(project.root, null);
+      await loadProjectWorktrees(project);
+    } catch (cause) {
+      report(cause);
+    } finally {
+      if (mounted) setBusyKey(null);
+    }
+  }
+
+  async function handleRemoveWorktree(
+    project: ProjectView,
+    row: WorktreeRow,
+    force = false,
+  ) {
+    const key = `worktree:${row.path}`;
+    if (busyKey()) return;
+    setBusyKey(key);
+    try {
+      const reportResult = await commands.gitWorktreeRemove(
+        project.root,
+        row.path,
+        force,
+        null,
+      );
+      if (!mounted) return;
+      if (!reportResult.removed) {
+        setForcePrompt({
+          kind: "remove",
+          project,
+          row,
+          message: summarizeRemovalBlocker(reportResult),
+        });
+        return;
+      }
+      const space = findWorktreeSpace(props.spaces, row.path);
+      if (space) props.onCloseSpace(space.id);
+      notifyRepositoryChanged(project.root, null);
+      await loadProjectWorktrees(project);
+    } catch (cause) {
+      report(cause);
+    } finally {
+      if (mounted) setBusyKey(null);
+    }
+  }
+
+  async function handleRestoreTask(
+    project: ProjectView,
+    task: TaskRecord_Serialize,
+  ) {
+    const key = `restore:${task.id}`;
+    if (busyKey()) return;
+    setBusyKey(key);
+    try {
+      await commands.taskWorktreeRestore(project.root, task.id, null, null);
+      if (!mounted) return;
+      notifyRepositoryChanged(project.root, null);
+      await loadProjectWorktrees(project);
+    } catch (cause) {
+      report(cause);
+    } finally {
+      if (mounted) setBusyKey(null);
+    }
+  }
+
+  async function handleRenameProject(project: ProjectView, nextName: string) {
+    setRenamingId(null);
+    const trimmed = nextName.trim();
+    if (!trimmed || trimmed === project.name) return;
+    try {
+      await commands.projectRename(project.id, trimmed);
+      await loadProjects();
+    } catch (cause) {
+      report(cause);
+    }
+  }
+
+  async function handleConfirmRemoveProject(project: ProjectView) {
+    setRemoveConfirm(null);
+    try {
+      await commands.projectRemove(project.id);
+      await loadProjects();
+    } catch (cause) {
+      report(cause);
+    }
+  }
+
+  onSettled(() => {
+    void loadProjects();
+  });
+
+  createEffect(
+    () => props.visible,
+    (visible) => {
+      if (visible) void refreshVisibleStats();
+    },
+  );
+
+  const onWindowFocus = () => {
+    if (props.visible) void refreshVisibleStats();
+  };
+  window.addEventListener("focus", onWindowFocus);
+
+  const stopRepoListener = onRepositoryChanged((repoRoot) => {
+    const normalized = normalizePath(repoRoot);
+    const match = projects().find(
+      (project) => normalizePath(project.root) === normalized,
+    );
+    if (match && expanded().has(match.id)) {
+      void loadProjectWorktrees(match);
+    }
+  });
+
+  pollTimer = setInterval(() => {
+    if (
+      props.visible &&
+      document.visibilityState === "visible" &&
+      document.hasFocus()
+    ) {
+      void refreshVisibleStats();
+    }
+  }, statsPollMs);
+
+  onCleanup(() => {
+    mounted = false;
+    window.removeEventListener("focus", onWindowFocus);
+    stopRepoListener();
+    if (pollTimer !== undefined) clearInterval(pollTimer);
+  });
+
+  return (
+    <div class="flex h-full min-h-0 flex-col select-none">
+      <div class="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-2.5">
+        <span class="truncate text-xs font-semibold text-foreground">
+          Projects
+        </span>
+        <div class="flex items-center gap-0.5">
+          <button
+            type="button"
+            aria-label="Add folder"
+            title="Add folder"
+            class="flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            onClick={() => void handleAddFolder()}
+          >
+            <Icon icon={FolderAddIcon} size={14} strokeWidth={1.75} />
+          </button>
+          <button
+            type="button"
+            aria-label="Clone repository"
+            title="Clone repository"
+            class="flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            onClick={() => setCloneOpen(true)}
+          >
+            <Icon icon={Download01Icon} size={14} strokeWidth={1.75} />
+          </button>
+        </div>
+      </div>
+
+      <Show
+        when={!loading() || projects().length > 0}
+        fallback={
+          <div class="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Spinner class="size-3.5" />
+            <span>Loading projects...</span>
+          </div>
+        }
+      >
+        <Show
+          when={projects().length > 0}
+          fallback={
+            <div class="flex flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
+              <div class="flex size-9 items-center justify-center rounded-full border border-border/60 text-muted-foreground">
+                <Icon icon={FolderLibraryIcon} size={16} strokeWidth={1.6} />
+              </div>
+              <div class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-foreground">
+                  No projects yet
+                </span>
+                <span class="text-[11px] text-muted-foreground">
+                  Open a local Git repository or clone one.
+                </span>
+              </div>
+              <div class="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleAddFolder()}
+                >
+                  Add folder
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => setCloneOpen(true)}
+                >
+                  Clone repository
+                </Button>
+              </div>
+            </div>
+          }
+        >
+          <div class="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
+            <div class="flex flex-col gap-1">
+              <For each={projects()} keyed={(project) => project.id}>
+                {(project) => {
+                  const isExpanded = () => expanded().has(project().id);
+                  const isRenaming = () => renamingId() === project().id;
+                  const worktreeState = () =>
+                    worktreesByProject().get(project().id);
+
+                  return (
+                    <div class="flex flex-col gap-0.5">
+                      <div
+                        title={project().root}
+                        class={[
+                          "group flex h-7 items-center gap-1 rounded-md px-1 text-xs transition-colors hover:bg-foreground/[0.045]",
+                          !project().exists && "opacity-60",
+                        ]}
+                      >
+                        <button
+                          type="button"
+                          aria-label={
+                            isExpanded()
+                              ? `Collapse ${project().name}`
+                              : `Expand ${project().name}`
+                          }
+                          aria-expanded={isExpanded() ? "true" : "false"}
+                          onClick={() => toggleExpanded(project())}
+                          class="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                        >
+                          <Icon
+                            icon={
+                              isExpanded()
+                                ? ArrowDown01Icon
+                                : ArrowRight01Icon
+                            }
+                            size={12}
+                            strokeWidth={1.75}
+                          />
+                        </button>
+
+                        <Show
+                          when={!isRenaming()}
+                          fallback={
+                            <div class="min-w-0 flex-1 pr-1">
+                              <InlineRename
+                                initial={project().name}
+                                label="Rename project"
+                                class="w-full"
+                                onCommit={(next) =>
+                                  void handleRenameProject(project(), next)
+                                }
+                                onCancel={() => setRenamingId(null)}
+                              />
+                            </div>
+                          }
+                        >
+                          <button
+                            type="button"
+                            onClick={() => toggleExpanded(project())}
+                            class="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                          >
+                            <span class="truncate font-medium text-foreground">
+                              {project().name}
+                            </span>
+                            <Show when={!project().exists}>
+                              <span class="shrink-0 text-[10px] text-muted-foreground">
+                                Folder not found
+                              </span>
+                            </Show>
+                          </button>
+                        </Show>
+
+                        <div class="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
+                          <Show when={project().exists}>
+                            <button
+                              type="button"
+                              aria-label={`New worktree in ${project().name}`}
+                              title="New worktree"
+                              onClick={() => {
+                                setProjectExpanded(project().id, true);
+                                setNewWorktreeName("");
+                                setNewWorktreeProjectId((curr) =>
+                                  curr === project().id ? null : project().id,
+                                );
+                              }}
+                              class="flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                            >
+                              <Icon
+                                icon={PlusSignIcon}
+                                size={12}
+                                strokeWidth={1.75}
+                              />
+                            </button>
+                          </Show>
+
+                          <DropdownMenu
+                            label={`Project actions for ${project().name}`}
+                            align="end"
+                            class="[--menu-content-min-width:11rem] rounded-2xl p-1"
+                            trigger={(triggerProps) => (
+                              <button
+                                type="button"
+                                aria-label={`More actions for ${project().name}`}
+                                aria-haspopup="menu"
+                                aria-expanded={
+                                  triggerProps.open() ? "true" : "false"
+                                }
+                                aria-controls={
+                                  triggerProps.open()
+                                    ? triggerProps.id
+                                    : undefined
+                                }
+                                onClick={triggerProps.toggle}
+                                onKeyDown={triggerProps.onKeyDown}
+                                class="flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                              >
+                                <Icon
+                                  icon={MoreHorizontalIcon}
+                                  size={12}
+                                  strokeWidth={1.75}
+                                />
+                              </button>
+                            )}
+                          >
+                            {() => (
+                              <>
+                                <MenuItem
+                                  class="rounded-xl px-2.5 py-1.5 text-xs"
+                                  onSelect={() => setRenamingId(project().id)}
+                                >
+                                  Rename
+                                </MenuItem>
+                                <MenuItem
+                                  class="rounded-xl px-2.5 py-1.5 text-xs"
+                                  disabled={!project().exists}
+                                  onSelect={() =>
+                                    void revealItemInDir(project().root).catch(
+                                      report,
+                                    )
+                                  }
+                                >
+                                  Reveal in Finder
+                                </MenuItem>
+                                <MenuItem
+                                  class="rounded-xl px-2.5 py-1.5 text-xs"
+                                  disabled={!project().exists}
+                                  onSelect={() =>
+                                    setWorktreesDialogProject(project())
+                                  }
+                                >
+                                  Manage worktrees
+                                </MenuItem>
+                                <MenuItem
+                                  destructive
+                                  class="rounded-xl px-2.5 py-1.5 text-xs"
+                                  onSelect={() => setRemoveConfirm(project())}
+                                >
+                                  Remove from Terux
+                                </MenuItem>
+                              </>
+                            )}
+                          </DropdownMenu>
+                        </div>
+                      </div>
+
+                      <Show when={isExpanded() && project().exists}>
+                        <div class="ml-3 flex flex-col gap-0.5 border-l border-border/50 pl-2">
+                          <Show when={newWorktreeProjectId() === project().id}>
+                            <form
+                              class="flex items-center gap-1 py-0.5"
+                              onSubmit={(event) => {
+                                event.preventDefault();
+                                void handleCreateWorktree(project());
+                              }}
+                            >
+                              <Input
+                                type="text"
+                                value={newWorktreeName()}
+                                placeholder="worktree-name"
+                                aria-label="New worktree name"
+                                autofocus
+                                onInput={(e) =>
+                                  setNewWorktreeName(e.currentTarget.value)
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setNewWorktreeProjectId(null);
+                                  }
+                                }}
+                                class="h-6 flex-1 rounded-md px-2 text-xs"
+                              />
+                              <Button
+                                type="submit"
+                                size="sm"
+                                disabled={
+                                  !newWorktreeName().trim() ||
+                                  busyKey() === `create:${project().id}`
+                                }
+                                class="h-6 px-2 text-[11px]"
+                              >
+                                Create
+                              </Button>
+                            </form>
+                          </Show>
+
+                          <Show when={worktreeState()?.error}>
+                            {(err) => (
+                              <span class="px-1.5 py-1 text-[11px] text-destructive">
+                                {err()}
+                              </span>
+                            )}
+                          </Show>
+
+                          <Show
+                            when={
+                              !worktreeState()?.loading ||
+                              (worktreeState()?.rows.length ?? 0) > 0
+                            }
+                            fallback={
+                              <div class="flex items-center gap-1.5 px-1.5 py-1 text-[11px] text-muted-foreground">
+                                <Spinner class="size-3" />
+                                <span>Loading worktrees...</span>
+                              </div>
+                            }
+                          >
+                            <For
+                              each={worktreeState()?.rows ?? []}
+                              keyed={(row) => row.path}
+                            >
+                              {(row) => {
+                                const stat = () =>
+                                  statsByPath().get(normalizePath(row().path));
+                                const isActive = () =>
+                                  activeRoot() === normalizePath(row().path);
+                                const rowBusy = () =>
+                                  busyKey() === `worktree:${row().path}`;
+                                const dirty = () => (stat()?.files ?? 0) > 0;
+                                const added = () => stat()?.added ?? 0;
+                                const removed = () => stat()?.removed ?? 0;
+
+                                return (
+                                  <div
+                                    class={[
+                                      "group/wt flex h-6.5 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors",
+                                      isActive()
+                                        ? "bg-foreground/[0.08] font-medium text-foreground"
+                                        : "text-foreground/85 hover:bg-foreground/[0.045]",
+                                    ]}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void openWorktreeSpace(
+                                          project().id,
+                                          row().label,
+                                          row().path,
+                                        ).catch(report)
+                                      }
+                                      title={row().path}
+                                      class="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                                    >
+                                      <Icon
+                                        icon={GitBranchIcon}
+                                        size={12}
+                                        strokeWidth={1.75}
+                                        class="shrink-0 text-muted-foreground"
+                                      />
+                                      <span class="truncate">{row().label}</span>
+                                      <Show when={dirty()}>
+                                        <span
+                                          role="img"
+                                          aria-label="Uncommitted changes"
+                                          class="size-1.5 shrink-0 rounded-full bg-amber-400"
+                                        />
+                                      </Show>
+                                      <Show when={added() > 0 || removed() > 0}>
+                                        <span class="ml-auto flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums">
+                                          <Show when={added() > 0}>
+                                            <span class="text-[#73C991]/90">
+                                              +{added()}
+                                            </span>
+                                          </Show>
+                                          <Show when={removed() > 0}>
+                                            <span class="text-rose-300/85">
+                                              -{removed()}
+                                            </span>
+                                          </Show>
+                                        </span>
+                                      </Show>
+                                    </button>
+
+                                    <Show when={!row().isMain}>
+                                      <button
+                                        type="button"
+                                        disabled={rowBusy()}
+                                        onClick={() => {
+                                          const currentRow = row();
+                                          if (currentRow.task) {
+                                            void handleArchiveTask(
+                                              project(),
+                                              {
+                                                ...currentRow,
+                                                task: currentRow.task,
+                                              },
+                                              false,
+                                            );
+                                          } else {
+                                            void handleRemoveWorktree(
+                                              project(),
+                                              currentRow,
+                                              false,
+                                            );
+                                          }
+                                        }}
+                                        class="shrink-0 cursor-pointer rounded px-1 py-0.5 text-[10px] text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/wt:opacity-100 group-focus-within/wt:opacity-100 focus-visible:opacity-100 disabled:opacity-50"
+                                      >
+                                        {rowBusy()
+                                          ? "..."
+                                          : row().task
+                                            ? "Archive"
+                                            : "Remove"}
+                                      </button>
+                                    </Show>
+                                  </div>
+                                );
+                              }}
+                            </For>
+
+                            <Show
+                              when={
+                                (worktreeState()?.archived.length ?? 0) > 0
+                              }
+                            >
+                              <div class="mt-1 flex flex-col gap-0.5 pt-1">
+                                <span class="px-1.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                                  Archived
+                                </span>
+                                <For
+                                  each={worktreeState()?.archived ?? []}
+                                  keyed={(task) => task.id}
+                                >
+                                  {(task) => {
+                                    const restoring = () =>
+                                      busyKey() === `restore:${task().id}`;
+                                    return (
+                                      <div class="flex h-6 items-center justify-between gap-1.5 rounded-md px-1.5 text-[11px] text-muted-foreground">
+                                        <span class="truncate">{task().name}</span>
+                                        <button
+                                          type="button"
+                                          disabled={restoring()}
+                                          onClick={() =>
+                                            void handleRestoreTask(
+                                              project(),
+                                              task(),
+                                            )
+                                          }
+                                          class="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-foreground/85 hover:bg-accent hover:text-foreground disabled:opacity-50"
+                                        >
+                                          {restoring() ? "..." : "Restore"}
+                                        </button>
+                                      </div>
+                                    );
+                                  }}
+                                </For>
+                              </div>
+                            </Show>
+                          </Show>
+                        </div>
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </div>
+        </Show>
+      </Show>
+
+      <Show when={cloneOpen()}>
+        <CloneProjectDialog
+          defaultCloneDir={defaultCloneDir()}
+          onCloned={async (project) => {
+            setProjectExpanded(project.id, true);
+            await loadProjects();
+          }}
+          onDismiss={() => setCloneOpen(false)}
+        />
+      </Show>
+
+      <Show when={worktreesDialogProject()}>
+        {(project) => (
+          <Loading>
+            <WorktreesDialog
+              repoRoot={project().root}
+              workspace={null}
+              onOpenTerminal={(path) => {
+                const projectId = project().id;
+                const label = path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+                setWorktreesDialogProject(null);
+                void openWorktreeSpace(projectId, label, path).catch(report);
+              }}
+              onDismiss={() => {
+                const current = worktreesDialogProject();
+                setWorktreesDialogProject(null);
+                if (current) void loadProjectWorktrees(current);
+              }}
+            />
+          </Loading>
+        )}
+      </Show>
+
+      <Show when={removeConfirm()}>
+        {(project) => (
+          <AlertDialog
+            title={`Remove ${project().name}?`}
+            description="Files on disk are not deleted."
+            onDismiss={() => setRemoveConfirm(null)}
+          >
+            <div class="flex justify-end gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-dialog-initial-focus
+                onClick={() => setRemoveConfirm(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={() => void handleConfirmRemoveProject(project())}
+              >
+                Remove
+              </Button>
+            </div>
+          </AlertDialog>
+        )}
+      </Show>
+
+      <Show when={forcePrompt()}>
+        {(prompt) => (
+          <AlertDialog
+            title={
+              prompt().kind === "archive"
+                ? `Force archive ${prompt().row.label}?`
+                : `Force remove ${prompt().row.label}?`
+            }
+            description={prompt().message}
+            onDismiss={() => setForcePrompt(null)}
+          >
+            <div class="flex justify-end gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-dialog-initial-focus
+                onClick={() => setForcePrompt(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={() => {
+                  const current = prompt();
+                  setForcePrompt(null);
+                  if (current.kind === "archive") {
+                    void handleArchiveTask(current.project, current.row, true);
+                  } else {
+                    void handleRemoveWorktree(
+                      current.project,
+                      current.row,
+                      true,
+                    );
+                  }
+                }}
+              >
+                {prompt().kind === "archive" ? "Force archive" : "Force remove"}
+              </Button>
+            </div>
+          </AlertDialog>
+        )}
+      </Show>
+    </div>
+  );
+}
