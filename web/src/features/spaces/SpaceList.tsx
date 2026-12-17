@@ -1,10 +1,12 @@
-import type {
-  SpaceMeta_Serialize,
-  SpaceView_Serialize,
-  Tab_Serialize,
-  TabEdge,
+import {
+  commands,
+  type SpaceMeta_Serialize,
+  type SpaceView_Serialize,
+  type Tab_Serialize,
+  type TabEdge,
 } from "@/core/commands";
 import { useTopic } from "@/core/state";
+import { groupSpaces, type ProjectRef } from "./spaceGroups";
 import { InlineRename } from "@/ui/InlineRename";
 import { type TabAgents, TabIcon, tabLabel } from "@/features/tabs";
 import { workspaceAction } from "@/features/tabs";
@@ -19,7 +21,15 @@ import {
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
 import { type JSX, Portal } from "@solidjs/web";
-import { createSignal, For, Show, untrack } from "solid-js";
+import {
+  createMemo,
+  createSignal,
+  For,
+  onCleanup,
+  onSettled,
+  Show,
+  untrack,
+} from "solid-js";
 
 import Panel from "@/ui/AnchoredPopover";
 import type { SpaceSwitcherProps } from "./SpaceSwitcher";
@@ -92,10 +102,24 @@ export default function SpaceList(props: {
   toggle(id: string): void;
 }) {
   const state = props.state;
+  const [projects, setProjects] = createSignal<ProjectRef[]>([]);
   const [editing, setEditing] = createSignal<string>();
   const [dragging, setDragging] = createSignal<Source>();
   const [drop, setDrop] = createSignal<Target>();
   const [overlay, setOverlay] = createSignal<{ x: number; y: number }>();
+  const groups = createMemo(() => groupSpaces(state.spaces, projects()));
+  let mounted = true;
+  onSettled(() => {
+    void commands
+      .projectList?.()
+      .then((snapshot) => {
+        if (mounted) setProjects(snapshot.projects);
+      })
+      .catch(() => {});
+  });
+  onCleanup(() => {
+    mounted = false;
+  });
   let panel!: HTMLDivElement;
   let drag:
     | {
@@ -240,8 +264,18 @@ export default function SpaceList(props: {
             </Show>
           </div>
           <div class="-mx-0.5 max-h-[60vh] overflow-y-auto px-0.5">
-            <For each={state.spaces} keyed={(space) => space.id}>
-              {(space) => {
+            <For each={groups()} keyed={(group) => group.key}>
+              {(group) => (
+                <div class="flex flex-col">
+                  <Show when={group().label}>
+                    {(label) => (
+                      <div class="px-1.5 pt-1.5 pb-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                        {label()}
+                      </div>
+                    )}
+                  </Show>
+                  <For each={group().spaces} keyed={(space) => space.id}>
+                    {(space) => {
                 const id = untrack(() => space().id);
                 const isActive = () => state.activeId === id;
                 const expanded = () => props.expanded().has(id);
@@ -418,6 +452,9 @@ export default function SpaceList(props: {
                   </ConnectedSpace>
                 );
               }}
+                  </For>
+                </div>
+              )}
             </For>
           </div>
           <div class="mt-1.5 border-t border-border/60 pt-1.5">

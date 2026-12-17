@@ -19,7 +19,10 @@ const { opened, closed } = vi.hoisted(() => ({
   closed: vi.fn(),
 }));
 vi.mock("@/core/commands", () => ({
-  commands: { workspaceCommand: vi.fn().mockResolvedValue(null) },
+  commands: {
+    workspaceCommand: vi.fn().mockResolvedValue(null),
+    projectList: vi.fn().mockResolvedValue({ projects: [], cloneDir: "" }),
+  },
 }));
 vi.mock("@/core/state", () => ({
   useTopic(name: string) {
@@ -217,4 +220,31 @@ it("renders inactive topic tabs on expansion and dispatches cross-space drops", 
     tabId: 3,
     targetSpaceId: "a",
   });
+});
+
+it("groups spaces by project and renders project group headers", async () => {
+  vi.mocked(commands.projectList).mockResolvedValueOnce({
+    projects: [
+      { id: "p-terux", name: "Terux", root: "/repos/terux", addedAt: 1, exists: true },
+    ],
+    cloneDir: "/Users/dev/Terux/Projects",
+  });
+  const groupedSpaces: SpaceMeta_Serialize[] = [
+    space("loose", "Scratch"),
+    { ...space("wt-1", "feat-auth"), projectId: "p-terux" },
+  ];
+  render(() => (
+    <SpaceSwitcher
+      open
+      activeId="loose"
+      spaces={groupedSpaces}
+      onOpenChange={vi.fn()}
+      onClose={vi.fn()}
+    />
+  ));
+  flush();
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(await dialog.findByText("Terux")).toBeTruthy();
+  expect(dialog.getByRole("button", { name: "Scratch" })).toBeTruthy();
+  expect(dialog.getByRole("button", { name: "feat-auth" })).toBeTruthy();
 });
