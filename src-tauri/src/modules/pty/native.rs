@@ -154,6 +154,16 @@ pub(crate) fn block_search_limit(max_matches: Option<u32>) -> usize {
     terax_block_search::clamp_match_limit(max_matches)
 }
 
+#[cfg_attr(not(feature = "native-vt"), allow(dead_code))]
+pub(crate) fn use_json_metadata() -> bool {
+    static USE_JSON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE_JSON.get_or_init(|| {
+        terax_frame_meta::use_json_fallback_env(
+            std::env::var("TERAX_NATIVE_META_FORMAT").ok().as_deref(),
+        )
+    })
+}
+
 #[cfg(feature = "native-vt")]
 impl From<BufferPoint> for terax_vt::Cell {
     fn from(value: BufferPoint) -> Self {
@@ -174,5 +184,11 @@ mod tests {
         assert_eq!(block_search_limit(Some(0)), 1);
         assert_eq!(block_search_limit(Some(25)), 25);
         assert_eq!(block_search_limit(Some(2000)), 500);
+    }
+
+    #[test]
+    fn json_metadata_env_flag_checks_json_literal() {
+        assert!(!terax_frame_meta::use_json_fallback_env(None));
+        assert!(terax_frame_meta::use_json_fallback_env(Some("json")));
     }
 }

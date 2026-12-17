@@ -45,7 +45,10 @@ fn semantic_events_survive_partial_delivery_and_retire_after_final_ack() {
     model.feed(b"\x07", &queue);
     assert_eq!(model.event_start, 2);
     assert_eq!(model.events.len(), 1);
-    assert_eq!(model.events.front().unwrap().1["type"], "bell");
+    assert_eq!(
+        model.events.front().unwrap().1,
+        terax_frame_meta::FrameEvent::Bell
+    );
 }
 
 #[test]
@@ -105,12 +108,12 @@ fn identical_updates_send_no_native_frame_but_rows_cursor_modes_and_events_still
     assert_eq!(cursor.len(), 42, "cursor-only change has no row damage");
     let mode = take(&mut model, b"\x1b[?2004h");
     assert_eq!(u16::from_le_bytes(mode[36..38].try_into().unwrap()), 0);
-    let metadata: Value = serde_json::from_slice(&mode[46..]).unwrap();
-    assert!(metadata["modes"].as_array().unwrap().contains(&json!(2004)));
+    let metadata = terax_frame_meta::decode_metadata(&mode[46..]).unwrap();
+    assert!(metadata.metadata.modes.contains(&2004));
 
     let bell = take(&mut model, b"\x07");
-    let metadata: Value = serde_json::from_slice(&bell[46..]).unwrap();
-    assert_eq!(metadata["events"][0]["type"], "bell");
+    let metadata = terax_frame_meta::decode_metadata(&bell[46..]).unwrap();
+    assert_eq!(metadata.events, vec![terax_frame_meta::FrameEvent::Bell]);
     assert!(
         take(&mut model, b"\x00").is_empty(),
         "ACK alone has no damage"
@@ -198,4 +201,63 @@ fn block_search_matches_marker_range_and_respects_bounds() {
         })
         .unwrap();
     assert_eq!(empty.as_deref(), Some("[]"));
+}
+
+#[test]
+fn binary_metadata_encodes_modes_markers_selection_search_and_events() {
+    let mut model = NativeModel::new(16, 4, None, true).unwrap();
+    let queue = OutputQueue::new(None);
+    queue.enable_native();
+    queue.set_native_visible(true, Instant::now());
+    model.feed(b"\x1b]7;file:///tmp/app\x07\x1b]133;C;run\x07hello needle\r\n\x1b]133;D;0\x07", &queue);
+    model
+        .intent(NativeIntent::Selection {
+            selection: Some(crate::modules::pty::native::BufferSelection {
+                anchor: crate::modules::pty::native::BufferPoint { line: 0, column: 0 },
+                focus: crate::modules::pty::native::BufferPoint { line: 0, column: 4 },
+                rectangular: false,
+            }),
+            seq: 3,
+        })
+        .unwrap();
+    model
+        .intent(NativeIntent::Search {
+            query: "needle".into(),
+        })
+        .unwrap();
+
+    let now = Instant::now() + Duration::from_millis(16);
+    queue.native_control(now, Focused, |_| true);
+    model.capture_at(&queue, false, now).unwrap();
+    let mut bytes = Vec::new();
+    let (offset, count) = queue.take_into(&mut bytes, usize::MAX, now).unwrap();
+    queue.acknowledge(offset + count as u64).unwrap();
+
+    // Locate the metadata trailer right after the TVT frame sections.
+    let meta_start = bytes
+        .windows(4)
+        .rposition(|window| window == terax_frame_meta::BINARY_META_MAGIC)
+        .expect("binary metadata trailer");
+    let decoded_len = u32::from_le_bytes(bytes[meta_start - 4..meta_start].try_into().unwrap());
+    assert_eq!(meta_start + decoded_len as usize, bytes.len());
+    let decoded = terax_frame_meta::decode_metadata(&bytes[meta_start..]).unwrap();
+    assert_eq!(decoded.metadata.markers.len(), 2);
+    assert!(decoded.metadata.selection.is_some());
+    assert_eq!(decoded.metadata.selection_seq, 3);
+    assert!(decoded.metadata.search.active);
+    assert_eq!(decoded.metadata.search_matches.len(), 1);
+    assert_eq!(decoded.events.len(), 3);
+
+    let mut json_bytes = Vec::new();
+    terax_frame_meta::encode_metadata_json(
+        &decoded.metadata,
+        decoded.event_start,
+        decoded.events.iter(),
+        &mut json_bytes,
+    )
+    .unwrap();
+    let json_value: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+    assert_eq!(json_value["markers"].as_array().unwrap().len(), 2);
+    assert_eq!(json_value["searchMatches"].as_array().unwrap().len(), 1);
+    assert_eq!(json_value["selectionSeq"], 3);
 }

@@ -3,8 +3,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
-use serde_json::{json, Value};
+use terax_frame_meta::{
+    encode_metadata, encode_metadata_json, FrameEvent, FrameMarker, FrameMetadata,
+    FrameSearchMatch, FrameSearchStatus, FrameSelection,
+};
 use terax_vt::{render::Cursor, Cell, RenderBridge, Search, Terminal, TerminalEvent};
 
 use super::{NativeFailure, NativeIntent, SearchDirection};
@@ -23,22 +25,13 @@ const DEC_MODES: &[u16] = &[
 ];
 const ANSI_MODES: &[u16] = &[2, 4, 12, 20];
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct MetadataTrailer<'a> {
-    #[serde(flatten)]
-    state: &'a Value,
-    event_start: u64,
-    events: Vec<&'a Value>,
-}
-
 pub(in crate::modules::pty) struct NativeModel {
     search: Option<Search>,
     pub terminal: Terminal,
     render: RenderBridge,
     size: (u16, u16),
     held_until: Option<Instant>,
-    events: VecDeque<(usize, Value)>,
+    events: VecDeque<(usize, FrameEvent)>,
     event_start: u64,
     event_delivery: Option<(u64, usize)>,
     event_bytes: usize,
@@ -46,7 +39,7 @@ pub(in crate::modules::pty) struct NativeModel {
     selection_seq: u32,
     search_generation: u32,
     search_changed: bool,
-    presented: Option<(Cursor, Value)>,
+    presented: Option<(Cursor, FrameMetadata)>,
 }
 
 // All Ghostty objects, including the terminal's search and tracked refs, are
@@ -173,23 +166,23 @@ impl NativeModel {
             TerminalEvent::Reset => {
                 self.held_until = None;
                 bytes = 0;
-                json!({"type":"screen-cleared"})
+                FrameEvent::ScreenCleared
             }
             TerminalEvent::ScreenCleared => {
                 bytes = 0;
-                json!({"type":"screen-cleared"})
+                FrameEvent::ScreenCleared
             }
             TerminalEvent::Bell => {
                 bytes = 0;
-                json!({"type":"bell"})
+                FrameEvent::Bell
             }
             TerminalEvent::Title(title) => {
                 bytes = title.len();
-                json!({"type":"title","title":String::from_utf8_lossy(&title)})
+                FrameEvent::Title(String::from_utf8_lossy(&title).into_owned())
             }
             TerminalEvent::Pwd(pwd) => {
                 bytes = pwd.len();
-                json!({"type":"pwd","uri":String::from_utf8_lossy(&pwd)})
+                FrameEvent::Pwd(String::from_utf8_lossy(&pwd).into_owned())
             }
             TerminalEvent::SemanticPrompt {
                 kind,
@@ -201,18 +194,20 @@ impl NativeModel {
                 ..
             } => {
                 bytes = command.len();
-                let mut value = match kind {
-                    1 if prompt_kind == 2 => json!({"type":"prompt-continuation"}),
-                    1 if prompt_kind == 0 => json!({"type":"prompt-start"}),
-                    2 => json!({"type":"prompt-end","blockInput":block_input}),
-                    3 => json!({"type":"end-of-input","command":String::from_utf8_lossy(&command)}),
-                    4 => json!({"type":"end-of-command","exitCode":exit_code}),
+                match kind {
+                    1 if prompt_kind == 2 => FrameEvent::PromptContinuation { marker },
+                    1 if prompt_kind == 0 => FrameEvent::PromptStart { marker },
+                    2 => FrameEvent::PromptEnd {
+                        block_input,
+                        marker,
+                    },
+                    3 => FrameEvent::EndOfInput {
+                        command: String::from_utf8_lossy(&command).into_owned(),
+                        marker,
+                    },
+                    4 => FrameEvent::EndOfCommand { exit_code, marker },
                     _ => return,
-                };
-                if let Some(marker) = marker {
-                    value["marker"] = json!(marker);
                 }
-                value
             }
         };
         if self.events.len() < MAX_EVENTS && bytes <= MAX_EVENT_BYTES - self.event_bytes {
@@ -535,7 +530,7 @@ impl NativeModel {
         if self.overflow != 0 && self.events.len() < MAX_EVENTS {
             let dropped = std::mem::take(&mut self.overflow);
             self.events
-                .push_back((0, json!({"type":"overflow","dropped":dropped})));
+                .push_back((0, FrameEvent::Overflow { dropped: dropped as u64 }));
         }
         let (metadata, search_pending) = self.metadata()?;
         let render = &mut self.render;
@@ -567,12 +562,14 @@ impl NativeModel {
             if metadata_changed {
                 let length_offset = bytes.len();
                 bytes.extend_from_slice(&[0; 4]);
-                let trailer = MetadataTrailer {
-                    state: &metadata,
-                    event_start: self.event_start,
-                    events: self.events.iter().map(|(_, value)| value).collect(),
-                };
-                serde_json::to_writer(&mut bytes, &trailer).map_err(error)?;
+                let events = self.events.iter().map(|(_, event)| event);
+                if super::use_json_metadata() {
+                    encode_metadata_json(&metadata, self.event_start, events, &mut bytes)
+                        .map_err(error)?;
+                } else {
+                    encode_metadata(&metadata, self.event_start, events, &mut bytes)
+                        .map_err(error)?;
+                }
                 let metadata_len = u32::try_from(bytes.len() - length_offset - 4)
                     .map_err(|_| "Native terminal frame exceeds the wire limit")?;
                 bytes[length_offset..length_offset + 4]
@@ -598,7 +595,7 @@ impl NativeModel {
         Ok(())
     }
 
-    fn metadata(&mut self) -> Result<(Value, bool), String> {
+    fn metadata(&mut self) -> Result<(FrameMetadata, bool), String> {
         let mut search_matches = Vec::new();
         let mut search_pending = false;
         if let Some(search) = &mut self.search {
@@ -627,7 +624,11 @@ impl NativeModel {
             .terminal
             .marker_positions()
             .into_iter()
-            .map(|(id, cell)| json!({"id":id,"line":cell.row,"column":cell.col}))
+            .map(|(id, cell)| FrameMarker {
+                id,
+                line: cell.row,
+                column: cell.col,
+            })
             .collect();
         let search = if let Some(search) = &self.search {
             'matches: for hit in search.viewport_matches(&self.terminal).map_err(error)? {
@@ -647,35 +648,60 @@ impl NativeModel {
                     } else {
                         self.size.0 - 1
                     };
-                    search_matches.push(json!({
-                        "row":line-origin,"startColumn":first,"endColumn":u32::from(last)+1,"selected":hit.selected
-                    }));
+                    search_matches.push(FrameSearchMatch {
+                        row: (line - origin) as u16,
+                        start_column: first,
+                        end_column: last + 1,
+                        selected: hit.selected,
+                    });
                 }
             }
             let (total, selected) = search.counts().map_err(error)?;
-            json!({"active":true,"pending":search_pending,"complete":!search_pending,
-                "generation":self.search_generation,"totalMatches":total,
-                "selectedIndex":selected.map_or(-1, |index| index as i64)})
+            FrameSearchStatus {
+                active: true,
+                pending: search_pending,
+                complete: !search_pending,
+                generation: self.search_generation,
+                total_matches: total as u32,
+                selected_index: selected.map_or(-1, |index| index as i32),
+            }
         } else {
-            json!({"active":false,"pending":false,"complete":true,"generation":self.search_generation,
-                "totalMatches":0,"selectedIndex":-1})
+            FrameSearchStatus {
+                active: false,
+                pending: false,
+                complete: true,
+                generation: self.search_generation,
+                total_matches: 0,
+                selected_index: -1,
+            }
         };
         let selection =
             self.terminal
                 .current_selection()
                 .map_err(error)?
-                .map(|(start, end, rectangle)| {
-                    json!({"anchor":{"line":start.row,"column":start.col},
-                "focus":{"line":end.row,"column":end.col},"rectangular":rectangle})
+                .map(|(start, end, rectangular)| FrameSelection {
+                    anchor_line: start.row,
+                    anchor_column: start.col,
+                    focus_line: end.row,
+                    focus_column: end.col,
+                    rectangular,
                 });
         Ok((
-            json!({
-                "modes":modes,"ansiModes":ansi_modes,"kittyFlags":self.terminal.kitty_flags().map_err(error)?,
-                "history":history,"offset":offset,"origin":origin,"cursorLine":history+usize::from(cursor_row),
-                "cursorColumn":cursor_column,"markers":markers,
-                "search":search,"searchMatches":search_matches,
-                "selection":selection,"selectionSeq":self.selection_seq,
-            }),
+            FrameMetadata {
+                modes,
+                ansi_modes,
+                kitty_flags: self.terminal.kitty_flags().map_err(error)?,
+                offset: offset as u32,
+                history: history as u32,
+                origin,
+                cursor_line: (history + usize::from(cursor_row)) as u32,
+                cursor_column,
+                markers,
+                search,
+                search_matches,
+                selection,
+                selection_seq: self.selection_seq,
+            },
             search_pending,
         ))
     }

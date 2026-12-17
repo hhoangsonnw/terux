@@ -694,4 +694,182 @@ describe("native terminal model", () => {
     expect(applied).toHaveBeenCalledTimes(1);
     expect(applied.mock.calls[0][0].glyphs[0].text).toBe("B");
   });
+
+  it("decodes TMD v1 binary metadata, clears stale selection, and preserves JSON fallback", () => {
+    function buildBinaryMeta(withSelection: boolean, withEvents: boolean) {
+      const encoder = new TextEncoder();
+      const parts: number[] = [];
+      const u16 = (v: number) => parts.push(v & 0xff, (v >>> 8) & 0xff);
+      const u32 = (v: number) =>
+        parts.push(
+          v & 0xff,
+          (v >>> 8) & 0xff,
+          (v >>> 16) & 0xff,
+          (v >>> 24) & 0xff,
+        );
+      const i32 = (v: number) => u32(v | 0);
+      const u64 = (v: number) => {
+        u32(v >>> 0);
+        u32(Math.floor(v / 4294967296) >>> 0);
+      };
+      const str = (text: string) => {
+        const raw = encoder.encode(text);
+        u32(raw.length);
+        for (const b of raw) parts.push(b);
+      };
+
+      // "TMD\x01"
+      parts.push(0x54, 0x4d, 0x44, 0x01);
+      const flags =
+        (withSelection ? 0b11 : 0) | 0b10100; // active + complete (+ rectangular selection)
+      parts.push(flags, 9);
+      u16(14); // cursorColumn
+      u32(12); // offset
+      u32(240); // history
+      u32(228); // origin
+      u32(245); // cursorLine
+      u32(17); // selectionSeq
+      u32(4); // search generation
+      u32(3); // totalMatches
+      i32(1); // selectedIndex
+      u64(7); // eventStart
+
+      if (withSelection) {
+        u32(228);
+        u16(2);
+        u32(230);
+        u16(11);
+      }
+
+      u16(2);
+      u16(7);
+      u16(2004);
+      u16(1);
+      u16(4);
+      u16(1);
+      u32(1);
+      u32(200);
+      u16(0);
+      u16(1);
+      u16(2);
+      u16(4);
+      u16(10);
+      parts.push(1);
+
+      if (withEvents) {
+        u16(10);
+        parts.push(0); // screen-cleared
+        parts.push(1); // bell
+        parts.push(2);
+        str("terax");
+        parts.push(3);
+        str("file:///tmp/work");
+        parts.push(4, 0); // prompt-continuation without marker
+        parts.push(5, 1);
+        u32(10); // prompt-start
+        parts.push(6, 3);
+        u32(11); // prompt-end blockInput=true, marker=11
+        parts.push(7, 1);
+        u32(12);
+        str("cargo test"); // end-of-input
+        parts.push(8, 1);
+        i32(-1); // end-of-command exitCode=-1, no marker
+        parts.push(9);
+        u64(42); // overflow
+      } else {
+        u16(0);
+      }
+      return new Uint8Array(parts);
+    }
+
+    function attachMeta(frame: Uint8Array, meta: Uint8Array) {
+      const packet = new Uint8Array(frame.length + 4 + meta.length);
+      packet.set(frame);
+      const view = new DataView(packet.buffer);
+      view.setUint32(0, packet.length, true);
+      view.setUint32(frame.length, meta.length, true);
+      packet.set(meta, frame.length + 4);
+      return packet;
+    }
+
+    const onEvent = vi.fn();
+    const model = new NativeTerminalModel(
+      { backend: "ghostty-webgpu", cols: 20, rows: 6, onEvent },
+      () => true,
+      async () => null,
+      () => true,
+      () => {},
+    );
+    try {
+      const frame1 = decodeNativeFrame(
+        attachMeta(wireFrame(0, true, "A", 6, 20), buildBinaryMeta(true, true)),
+      );
+      model.apply(frame1);
+      expect(frame1.metadata?.modes).toEqual([7, 2004]);
+      expect(frame1.metadata?.ansiModes).toEqual([4]);
+      expect(frame1.metadata?.kittyFlags).toBe(9);
+      expect(frame1.metadata?.markers).toEqual([{ id: 1, line: 200, column: 0 }]);
+      expect(frame1.metadata?.search).toEqual({
+        active: true,
+        pending: false,
+        complete: true,
+        generation: 4,
+        totalMatches: 3,
+        selectedIndex: 1,
+      });
+      expect(frame1.metadata?.searchMatches).toEqual([
+        { row: 2, startColumn: 4, endColumn: 10, selected: true },
+      ]);
+      expect(model.trackedSelection()).toEqual({
+        anchor: { line: 228, column: 2 },
+        focus: { line: 230, column: 11 },
+        rectangular: true,
+      });
+      expect(onEvent.mock.calls.map((c) => c[0])).toEqual([
+        { type: "screen-cleared" },
+        { type: "bell" },
+        { type: "title", title: "terax" },
+        { type: "pwd", uri: "file:///tmp/work" },
+        { type: "prompt-continuation" },
+        { type: "prompt-start", marker: 10 },
+        { type: "prompt-end", blockInput: true },
+        { type: "end-of-input", marker: 12, command: "cargo test" },
+        { type: "end-of-command", exitCode: -1 },
+        { type: "overflow", dropped: 42 },
+      ]);
+
+      // A subsequent frame with has_selection=0 clears the active selection.
+      model.apply(
+        decodeNativeFrame(
+          attachMeta(wireFrame(0, false, "A", 6, 20), buildBinaryMeta(false, false)),
+        ),
+      );
+      expect(model.trackedSelection()).toBeNull();
+
+      // Malformed TMD v1 trailers fail cleanly.
+      const valid = buildBinaryMeta(false, false);
+      expect(() =>
+        decodeNativeFrame(
+          attachMeta(wireFrame(0, false, "A", 6, 20), valid.subarray(0, 12)),
+        ),
+      ).toThrow(/Truncated native terminal metadata/);
+      const trailing = new Uint8Array(valid.length + 1);
+      trailing.set(valid);
+      expect(() =>
+        decodeNativeFrame(attachMeta(wireFrame(0, false, "A", 6, 20), trailing)),
+      ).toThrow(/Trailing native terminal metadata bytes/);
+
+      const badTag = buildBinaryMeta(false, false);
+      const mutated = new Uint8Array(badTag.length + 1);
+      mutated.set(badTag);
+      mutated[badTag.length - 2] = 1;
+      mutated[badTag.length - 1] = 0;
+      mutated[badTag.length] = 99;
+      expect(() =>
+        decodeNativeFrame(attachMeta(wireFrame(0, false, "A", 6, 20), mutated)),
+      ).toThrow(/Invalid native terminal metadata event 99/);
+    } finally {
+      model.dispose();
+    }
+  });
 });

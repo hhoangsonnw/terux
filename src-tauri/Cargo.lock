@@ -5001,6 +5001,7 @@ dependencies = [
  "terax-block-search",
  "terax-cli",
  "terax-control-protocol",
+ "terax-frame-meta",
  "terax-state",
  "terax-vt",
  "tokio",
@@ -5058,6 +5059,14 @@ dependencies = [
  "serde",
  "serde_json",
  "specta",
+]
+
+[[package]]
+name = "terax-frame-meta"
+version = "0.9.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

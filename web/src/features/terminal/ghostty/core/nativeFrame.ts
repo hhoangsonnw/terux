@@ -10,6 +10,8 @@ import type {
 import type { GhosttyTerminalEvent } from "@terax/ghostty-core/protocol";
 
 const HEADER_BYTES = 42;
+const META_HEADER_BYTES = 48;
+const BINARY_META_MAGIC = 0x0144_4d54;
 export const ROW_SPACE_BOUNDS = 1 << 3;
 const MAX_FRAME_BYTES = 12 * 1024 * 1024;
 const MAX_RETAINED_PACKET_BYTES = 512 * 1024;
@@ -248,7 +250,10 @@ export function decodeNativeFrame(bytes: Uint8Array): NativeFrame {
   if (at < bytes.length) {
     const length = u32();
     const start = skip(length);
-    metadata = JSON.parse(metadataDecoder.decode(bytes.subarray(start, at)));
+    metadata =
+      length >= 4 && view.getUint32(start, true) === BINARY_META_MAGIC
+        ? decodeBinaryMetadata(bytes, view, start, at)
+        : JSON.parse(metadataDecoder.decode(bytes.subarray(start, at)));
   }
   if (at !== bytes.length) throw new Error("Trailing native terminal bytes");
   return {
@@ -272,5 +277,187 @@ export function decodeNativeFrame(bytes: Uint8Array): NativeFrame {
     rowOffset,
     rowCount,
     metadata,
+  };
+}
+
+function decodeBinaryMetadata(
+  bytes: Uint8Array,
+  view: DataView,
+  start: number,
+  end: number,
+): NativeFrameMetadata {
+  if (end - start < META_HEADER_BYTES) {
+    throw new Error("Truncated native terminal metadata");
+  }
+  let at = start + 4;
+  function need(size: number): number {
+    if (size > end - at) throw new Error("Truncated native terminal metadata");
+    const pos = at;
+    at += size;
+    return pos;
+  }
+  const u8 = () => bytes[need(1)];
+  const u16 = () => view.getUint16(need(2), true);
+  const u32 = () => view.getUint32(need(4), true);
+  const i32 = () => view.getInt32(need(4), true);
+  const u64 = () => {
+    const pos = need(8);
+    return view.getUint32(pos, true) + view.getUint32(pos + 4, true) * 4294967296;
+  };
+  const str = () => {
+    const len = u32();
+    const pos = need(len);
+    return metadataDecoder.decode(bytes.subarray(pos, pos + len));
+  };
+
+  const flags = u8();
+  const kittyFlags = u8();
+  const cursorColumn = u16();
+  const offset = u32();
+  const history = u32();
+  const origin = u32();
+  const cursorLine = u32();
+  const selectionSeq = u32();
+  const generation = u32();
+  const totalMatches = u32();
+  const selectedIndex = i32();
+  const eventStart = u64();
+
+  const selection: TerminalBufferSelection | null =
+    (flags & 1) !== 0
+      ? {
+          anchor: { line: u32(), column: u16() },
+          focus: { line: u32(), column: u16() },
+          rectangular: (flags & 2) !== 0,
+        }
+      : null;
+
+  const modeCount = u16();
+  need(modeCount * 2);
+  at -= modeCount * 2;
+  const modes = new Array<number>(modeCount);
+  for (let i = 0; i < modeCount; i++) modes[i] = u16();
+
+  const ansiCount = u16();
+  need(ansiCount * 2);
+  at -= ansiCount * 2;
+  const ansiModes = new Array<number>(ansiCount);
+  for (let i = 0; i < ansiCount; i++) ansiModes[i] = u16();
+
+  const markerCount = u16();
+  need(markerCount * 10);
+  at -= markerCount * 10;
+  const markers = new Array<{ id: number; line: number; column: number }>(
+    markerCount,
+  );
+  for (let i = 0; i < markerCount; i++) {
+    markers[i] = { id: u32(), line: u32(), column: u16() };
+  }
+
+  const matchCount = u16();
+  need(matchCount * 7);
+  at -= matchCount * 7;
+  const searchMatches = new Array<GhosttySearchViewportSpan>(matchCount);
+  for (let i = 0; i < matchCount; i++) {
+    searchMatches[i] = {
+      row: u16(),
+      startColumn: u16(),
+      endColumn: u16(),
+      selected: u8() !== 0,
+    };
+  }
+
+  const eventCount = u16();
+  const events = new Array<GhosttyTerminalEvent>(eventCount);
+  for (let i = 0; i < eventCount; i++) {
+    const tag = u8();
+    switch (tag) {
+      case 0:
+        events[i] = { type: "screen-cleared" };
+        break;
+      case 1:
+        events[i] = { type: "bell" };
+        break;
+      case 2:
+        events[i] = { type: "title", title: str() };
+        break;
+      case 3:
+        events[i] = { type: "pwd", uri: str() };
+        break;
+      case 4: {
+        const opt = u8();
+        if (opt & 1) u32();
+        events[i] = { type: "prompt-continuation" };
+        break;
+      }
+      case 5: {
+        const opt = u8();
+        events[i] =
+          opt & 1
+            ? { type: "prompt-start", marker: u32() }
+            : { type: "prompt-start" };
+        break;
+      }
+      case 6: {
+        const opt = u8();
+        const blockInput = (opt & 1) !== 0;
+        if (opt & 2) u32();
+        events[i] = { type: "prompt-end", blockInput };
+        break;
+      }
+      case 7: {
+        const opt = u8();
+        const marker = opt & 1 ? u32() : undefined;
+        const command = str();
+        events[i] =
+          marker === undefined
+            ? { type: "end-of-input", command }
+            : { type: "end-of-input", marker, command };
+        break;
+      }
+      case 8: {
+        const opt = u8();
+        const exitCode = opt & 1 ? i32() : null;
+        events[i] =
+          opt & 2
+            ? { type: "end-of-command", exitCode, marker: u32() }
+            : { type: "end-of-command", exitCode };
+        break;
+      }
+      case 9:
+        events[i] = { type: "overflow", dropped: u64() };
+        break;
+      default:
+        throw new Error(`Invalid native terminal metadata event ${tag}`);
+    }
+  }
+
+  if (at !== end) {
+    throw new Error("Trailing native terminal metadata bytes");
+  }
+
+  return {
+    modes,
+    ansiModes,
+    kittyFlags,
+    offset,
+    history,
+    origin,
+    eventStart,
+    events,
+    markers,
+    cursorLine,
+    cursorColumn,
+    selection,
+    selectionSeq,
+    search: {
+      active: (flags & 4) !== 0,
+      pending: (flags & 8) !== 0,
+      complete: (flags & 16) !== 0,
+      generation,
+      totalMatches,
+      selectedIndex,
+    },
+    searchMatches,
   };
 }
