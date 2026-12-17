@@ -46,19 +46,18 @@ export function MarkdownPreviewPane(props: MarkdownPreviewProps) {
     () => props.visible,
     workspace,
   );
-  const content = createMemo(() => {
-    const current = status();
-    return current.kind === "ready" ? current.content : null;
-  });
+  const ready = createMemo(() => status().kind === "ready");
   const tree = createMemo(() => {
-    const text = content();
-    return text === null ? null : parseMarkdown(text);
+    const current = status();
+    if (current.kind !== "ready") return null;
+    if (current.tree) return current.tree;
+    return current.content === undefined ? null : parseMarkdown(current.content);
   });
   const boundary = createMemo(() =>
     previewBoundary(props.path, props.workspaceRoot ?? null),
   );
   const grant = createAssetGrant(
-    () => (content() === null ? null : boundary()),
+    () => (ready() ? boundary() : null),
     workspace,
   );
   let scroll!: HTMLDivElement;

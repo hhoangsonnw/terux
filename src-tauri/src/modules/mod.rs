@@ -17,6 +17,7 @@ pub mod history;
 pub mod ipc_body;
 pub mod legacy_store;
 pub mod lsp;
+pub mod markdown;
 pub mod net;
 pub mod palette;
 pub mod proc;

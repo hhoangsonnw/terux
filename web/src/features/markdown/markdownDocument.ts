@@ -1,6 +1,12 @@
-import { commands, type ReadResult, type WorkspaceEnv } from "@/core/commands";
-import { watchPreviewFile } from "@/core/watchPreviewFile";
+import {
+  commands,
+  type MarkdownReadResult,
+  type ReadResult,
+  type WorkspaceEnv,
+} from "@/core/commands";
 import { createCoalescer } from "@/core/fileReload";
+import { watchPreviewFile } from "@/core/watchPreviewFile";
+import type { HastNode } from "@/features/markdown/lib/assetPath";
 import {
   type Accessor,
   createEffect,
@@ -9,19 +15,57 @@ import {
   untrack,
 } from "solid-js";
 
+export const NATIVE_MARKDOWN_STORAGE_KEY = "terax.experimental.native-markdown";
+
 export type MarkdownStatus =
   | { kind: "loading" }
-  | { kind: "ready"; content: string }
+  | { kind: "ready"; content?: string; tree?: HastNode; digest?: string }
   | { kind: "binary" }
   | { kind: "toolarge"; size: number; limit: number }
   | { kind: "error"; message: string };
 
 const LOADING: MarkdownStatus = { kind: "loading" };
 
+function useNativeMarkdown() {
+  if (typeof commands.fsReadMarkdown !== "function") return false;
+  try {
+    if (
+      typeof localStorage !== "undefined" &&
+      localStorage.getItem(NATIVE_MARKDOWN_STORAGE_KEY) === "off"
+    ) {
+      return false;
+    }
+  } catch {
+    return true;
+  }
+  return true;
+}
+
 function toStatus(result: ReadResult): MarkdownStatus {
   if (result.kind === "text") return { kind: "ready", content: result.content };
   if (result.kind === "binary") return { kind: "binary" };
   return { kind: "toolarge", size: result.size, limit: result.limit };
+}
+
+function toNativeStatus(result: MarkdownReadResult): MarkdownStatus {
+  if (result.kind === "ready") {
+    return { kind: "ready", digest: result.digest, tree: result.tree };
+  }
+  if (result.kind === "binary") return { kind: "binary" };
+  return { kind: "toolarge", size: result.size, limit: result.limit };
+}
+
+function isSameReady(
+  prev: Extract<MarkdownStatus, { kind: "ready" }>,
+  next: Extract<MarkdownStatus, { kind: "ready" }>,
+) {
+  if (prev.digest !== undefined && next.digest !== undefined) {
+    return prev.digest === next.digest;
+  }
+  if (prev.content !== undefined && next.content !== undefined) {
+    return prev.content === next.content;
+  }
+  return false;
 }
 
 export function createMarkdownDocument(
@@ -47,17 +91,21 @@ export function createMarkdownDocument(
       if (
         status.kind === "ready" &&
         next.kind === "ready" &&
-        status.content === next.content
-      )
+        isSameReady(status, next)
+      ) {
         return;
+      }
       status = next;
       setSnapshot({ source: current, status });
     };
     const read = () => {
       const id = ++reads;
-      void commands.fsReadFile(path, workspace, null).then(
-        (result) => {
-          if (!disposed && id === reads) publish(toStatus(result));
+      const pending = useNativeMarkdown()
+        ? commands.fsReadMarkdown(path, workspace, null).then(toNativeStatus)
+        : commands.fsReadFile(path, workspace, null).then(toStatus);
+      void pending.then(
+        (next) => {
+          if (!disposed && id === reads) publish(next);
         },
         (error: unknown) => {
           if (!disposed && id === reads && status.kind === "loading") {

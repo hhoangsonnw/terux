@@ -76,7 +76,7 @@ pub async fn fs_read_file(
     .await
 }
 
-fn read_file_sync(p: &Path, force: bool) -> Result<ReadResult, String> {
+pub(crate) fn read_file_sync(p: &Path, force: bool) -> Result<ReadResult, String> {
     let before = std::fs::metadata(p).map_err(|e| {
         log::debug!("fs_read_file stat({}) failed: {e}", p.display());
         e.to_string()

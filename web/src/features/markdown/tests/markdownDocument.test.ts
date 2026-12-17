@@ -1,12 +1,21 @@
 import { createRoot, createSignal, flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ReadResult } from "@/core/commands";
-import { createMarkdownDocument } from "../markdownDocument";
+import type {
+  HastNode as NativeHastNode,
+  MarkdownReadResult,
+  ReadResult,
+} from "@/core/commands";
+import { commands } from "@/core/commands";
+import {
+  NATIVE_MARKDOWN_STORAGE_KEY,
+  createMarkdownDocument,
+} from "../markdownDocument";
 
 type Payload = { paths: string[] } | { path: string };
 const native = vi.hoisted(() => ({
   listen: vi.fn(),
   read: vi.fn(),
+  readMarkdown: vi.fn(),
   add: vi.fn(),
   remove: vi.fn(),
   canonicalize: vi.fn(),
@@ -199,5 +208,109 @@ describe("watched Markdown documents", () => {
     await tick();
     expect(stopListening).toHaveBeenCalledTimes(2);
     expect(native.add).not.toHaveBeenCalled();
+  });
+});
+
+describe("native Rust markdown reading", () => {
+  const sampleTree: NativeHastNode = {
+    type: "root",
+    children: [
+      {
+        type: "element",
+        tagName: "h1",
+        properties: { dataMarkdownHeading: "overview" },
+        children: [{ type: "text", value: "Overview" }],
+      },
+    ],
+  };
+
+  beforeEach(() => {
+    localStorage.removeItem(NATIVE_MARKDOWN_STORAGE_KEY);
+    (commands as Record<string, unknown>).fsReadMarkdown = native.readMarkdown;
+    native.readMarkdown.mockResolvedValue({
+      kind: "ready",
+      digest: "hash-1",
+      tree: sampleTree,
+      size: 10,
+      mtime: 1,
+    } satisfies MarkdownReadResult);
+  });
+
+  afterEach(() => {
+    delete (commands as Record<string, unknown>).fsReadMarkdown;
+    localStorage.removeItem(NATIVE_MARKDOWN_STORAGE_KEY);
+  });
+
+  it("uses fsReadMarkdown when available and deduplicates reloads by digest", async () => {
+    const { status } = mount();
+    await tick();
+
+    expect(native.readMarkdown).toHaveBeenCalledWith(path, workspace, null);
+    expect(native.read).not.toHaveBeenCalled();
+    expect(status()).toEqual({
+      kind: "ready",
+      digest: "hash-1",
+      tree: sampleTree,
+    });
+    const firstStatus = status();
+
+    listeners.get("fs:file-written")?.({ payload: { path } });
+    await vi.advanceTimersByTimeAsync(150);
+    flush();
+    expect(native.readMarkdown).toHaveBeenCalledTimes(2);
+    expect(status()).toBe(firstStatus);
+
+    native.readMarkdown.mockResolvedValueOnce({
+      kind: "ready",
+      digest: "hash-2",
+      tree: sampleTree,
+      size: 12,
+      mtime: 2,
+    } satisfies MarkdownReadResult);
+    listeners.get("fs:file-written")?.({ payload: { path } });
+    await vi.advanceTimersByTimeAsync(150);
+    flush();
+    expect(status()).toEqual({
+      kind: "ready",
+      digest: "hash-2",
+      tree: sampleTree,
+    });
+  });
+
+  it("maps binary, toolarge, and initial error results cleanly", async () => {
+    native.readMarkdown.mockResolvedValueOnce({ kind: "binary", size: 64 });
+    const bin = mount();
+    await tick();
+    expect(bin.status()).toEqual({ kind: "binary" });
+    close();
+
+    native.readMarkdown.mockResolvedValueOnce({
+      kind: "toolarge",
+      size: 12_000_000,
+      limit: 10_000_000,
+    });
+    const large = mount();
+    await tick();
+    expect(large.status()).toEqual({
+      kind: "toolarge",
+      size: 12_000_000,
+      limit: 10_000_000,
+    });
+    close();
+
+    native.readMarkdown.mockRejectedValueOnce("io failure");
+    const err = mount();
+    await tick();
+    expect(err.status()).toEqual({ kind: "error", message: "io failure" });
+  });
+
+  it("falls back to fsReadFile when disabled via localStorage toggle", async () => {
+    localStorage.setItem(NATIVE_MARKDOWN_STORAGE_KEY, "off");
+    const { status } = mount();
+    await tick();
+
+    expect(native.readMarkdown).not.toHaveBeenCalled();
+    expect(native.read).toHaveBeenCalledWith(path, workspace, null);
+    expect(status()).toEqual({ kind: "ready", content: "first" });
   });
 });

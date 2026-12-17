@@ -108,6 +108,7 @@ export const commands = {
 	 */
 	fsReadDir: (path: string, showHidden: boolean, gitDecorations: boolean | null, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<DirEntry[]>("fs_read_dir", { path, showHidden, gitDecorations, workspace }, options),
 	fsReadFile: (path: string, workspace: WorkspaceEnv | null, force: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<ReadResult>("fs_read_file", { path, workspace, force }, options),
+	fsReadMarkdown: (path: string, workspace: WorkspaceEnv | null, force: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<MarkdownReadResult_Serialize>("fs_read_markdown", { path, workspace, force }, options),
 	aiReadFile: (path: string, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<ReadResult>("ai_read_file", { path, workspace }, options),
 	aiReadDir: (path: string, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<DirEntry[]>("ai_read_dir", { path, workspace }, options),
 	aiGrep: (pattern: string, root: string, glob: string[] | null, caseInsensitive: boolean | null, maxResults: number | null, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<GrepResponse>("ai_grep", { pattern, root, glob, caseInsensitive, maxResults, workspace }, options),
@@ -1416,6 +1417,14 @@ export type GrepResponse = {
 	cancelled: boolean,
 };
 
+export type HastNode = HastNode_Serialize | HastNode_Deserialize;
+
+export type HastNode_Deserialize = { type: "root"; children: HastNode_Deserialize[] } | { type: "element"; tagName: string; properties: { [key in string]: HastProperty }; children: HastNode_Deserialize[] } | { type: "text"; value: string };
+
+export type HastNode_Serialize = { type: "root"; children: HastNode_Serialize[] } | { type: "element"; tagName: string; properties?: { [key in string]: HastProperty }; children?: HastNode_Serialize[] } | { type: "text"; value: string };
+
+export type HastProperty = boolean | number | string | string[];
+
 export type HookDecision = HookDecision_Serialize | HookDecision_Deserialize;
 
 export type HookDecision_Deserialize = { behavior: "allow";
@@ -1611,6 +1620,12 @@ export type ManualUpdateInfo = {
 	body: string,
 	releaseUrl: string,
 };
+
+export type MarkdownReadResult = MarkdownReadResult_Serialize | MarkdownReadResult_Deserialize;
+
+export type MarkdownReadResult_Deserialize = { kind: "ready"; digest: string; tree: HastNode_Deserialize; size: number; mtime: number } | { kind: "binary"; size: number } | { kind: "toolarge"; size: number; limit: number };
+
+export type MarkdownReadResult_Serialize = { kind: "ready"; digest: string; tree: HastNode_Serialize; size: number; mtime: number } | { kind: "binary"; size: number } | { kind: "toolarge"; size: number; limit: number };
 
 export type Meta = {
 	root: string,

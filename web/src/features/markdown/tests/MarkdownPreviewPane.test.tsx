@@ -254,3 +254,46 @@ it("copies table content without image URLs and closes fullscreen when hidden", 
   expect(dialog.open).toBe(false);
   expect(view.getByRole("table")).toBeTruthy();
 });
+
+it("renders directly from a pre-parsed Rust HastNode tree without markdown content", () => {
+  const nativeTree = {
+    type: "root",
+    children: [
+      {
+        type: "element",
+        tagName: "h1",
+        properties: { dataMarkdownHeading: "native-heading" },
+        children: [{ type: "text", value: "Native Heading" }],
+      },
+      {
+        type: "element",
+        tagName: "p",
+        children: [
+          {
+            type: "element",
+            tagName: "img",
+            properties: { alt: "LocalImg", src: "./diagram.png" },
+            children: [],
+          },
+        ],
+      },
+    ],
+  };
+  const [status] = createSignal<MarkdownStatus>({
+    kind: "ready",
+    digest: "sha256-native",
+    tree: nativeTree,
+  });
+  mock.status.mockReturnValue(status satisfies Accessor<MarkdownStatus>);
+
+  const view = render(() => (
+    <MarkdownPreviewPane path="/w/readme.md" visible onSetView={vi.fn()} />
+  ));
+  expect(view.getByRole("heading", { name: "Native Heading" })).toBeTruthy();
+  expect(
+    view.container.querySelector('[data-markdown-heading="native-heading"]'),
+  ).toBeTruthy();
+  expect(view.getByAltText("LocalImg").getAttribute("src")).toContain(
+    "%2Fw%2Fdiagram.png?token=grant",
+  );
+});

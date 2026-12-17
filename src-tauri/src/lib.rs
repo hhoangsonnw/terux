@@ -278,6 +278,7 @@ command_group!(
         fs::tree::list_subdirs,
         fs::tree::fs_read_dir,
         fs::file::fs_read_file,
+        modules::markdown::fs_read_markdown,
         fs::ai::ai_read_file,
         fs::ai::ai_read_dir,
         fs::ai::ai_grep,
