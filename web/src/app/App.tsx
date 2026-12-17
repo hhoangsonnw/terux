@@ -328,9 +328,14 @@ export function App(props: {
   );
 
   createEffect(
-    () => activeGroup()?.id,
-    () => {
-      setMaximizedGroupTabId(null);
+    () => ({
+      id: activeGroup()?.id,
+      rows: activeGroup()?.rowRatios,
+      cols: activeGroup()?.colRatios,
+      count: activeGroup()?.tabIds.length,
+    }),
+    (next, prev) => {
+      if (next.id !== prev?.id) setMaximizedGroupTabId(null);
       setLiveGroupLayout(null);
     },
   );
@@ -1338,15 +1343,26 @@ export function App(props: {
                         }}
                         onCommit={(rowRatios, colRatios) => {
                           const g = activeGroup();
-                          setLiveGroupLayout(null);
-                          if (g) {
-                            act({
+                          if (!g) {
+                            setLiveGroupLayout(null);
+                            return;
+                          }
+                          setLiveGroupLayout({
+                            groupId: g.id,
+                            rowRatios,
+                            colRatios,
+                          });
+                          void commands
+                            .workspaceCommand({
                               kind: "resizeTabGroup",
                               groupId: g.id,
                               rowRatios,
                               colRatios,
+                            })
+                            .catch((error) => {
+                              setLiveGroupLayout(null);
+                              reportError(error);
                             });
-                          }
                         }}
                         onReset={() => {
                           const g = activeGroup();
