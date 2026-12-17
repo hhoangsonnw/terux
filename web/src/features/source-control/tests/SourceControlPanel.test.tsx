@@ -685,3 +685,21 @@ it("invalidates working diffs after stage completes in the captured workspace", 
     unsubscribe();
   }
 });
+
+it("opens the lazy Worktrees & Checkpoints dialog from source control", async () => {
+  vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([]);
+  vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([]);
+  vi.spyOn(commands, "gitCheckpointList").mockResolvedValue([]);
+  const ui = panel();
+  fireEvent.click(ui.getByRole("button", { name: /Worktrees & Checkpoints/i }));
+  const dialog = await screen.findByRole(
+    "dialog",
+    {
+      name: "Worktrees & Checkpoints",
+    },
+    { timeout: 5000 },
+  );
+  expect(dialog).toBeTruthy();
+  await settle();
+  expect(commands.gitWorktreeList).toHaveBeenCalledWith("/repo", null);
+});

@@ -37,6 +37,8 @@ import {
   createSignal,
   createUniqueId,
   For,
+  Loading,
+  lazy,
   Match,
   onCleanup,
   Show,
@@ -45,6 +47,10 @@ import {
 } from "solid-js";
 import { ChangedFiles, fileName } from "./ChangedFiles";
 import { HunkDialog, type HunkTarget } from "./HunkDialog";
+
+const WorktreesDialog = lazy(() => import("./WorktreesDialog"), {
+  export: "WorktreesDialog",
+});
 
 type Props = {
   visible?: boolean;
@@ -261,6 +267,7 @@ function RepositoryPanel(props: {
   const [discard, setDiscard] =
     createSignal<readonly GitChangedFile_Serialize[]>();
   const [hunkTarget, setHunkTarget] = createSignal<HunkTarget>();
+  const [worktreesOpen, setWorktreesOpen] = createSignal(false);
   const [branches, setBranches] = createSignal<GitBranchEntry_Serialize[]>();
   const [branchError, setBranchError] = createSignal<string>();
   const amendId = createUniqueId();
@@ -731,6 +738,15 @@ function RepositoryPanel(props: {
           </button>
         )}
       </Show>
+      <button
+        type="button"
+        class="flex shrink-0 items-center gap-2 border-b border-border/40 px-3 py-2 text-left text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground"
+        onClick={() => setWorktreesOpen(true)}
+      >
+        <Icon icon={FolderGitTwoIcon} size={13} />
+        <span class="flex-1 text-xs font-medium">Worktrees & Checkpoints</span>
+        <Icon icon={ArrowRight01Icon} size={12} class="opacity-50" />
+      </button>
 
       <Switch fallback={<PanelCenter title="Loading repository" />}>
         <Match when={summary()?.localError}>
@@ -989,6 +1005,16 @@ function RepositoryPanel(props: {
             onDismiss={() => setHunkTarget(undefined)}
           />
         )}
+      </Show>
+      <Show when={worktreesOpen()}>
+        <Loading>
+          <WorktreesDialog
+            repoRoot={repo()}
+            workspace={workspace()}
+            onOpenTerminal={panel().onNavigateToPath}
+            onDismiss={() => setWorktreesOpen(false)}
+          />
+        </Loading>
       </Show>
     </>
   );
