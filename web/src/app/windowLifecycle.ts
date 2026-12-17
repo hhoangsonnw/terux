@@ -48,7 +48,7 @@ function windowTitle(
   const label = cwd ? basename(cwd) : tab?.title;
   return project && label && project !== label
     ? `${project} — ${label}`
-    : project || label || "Terax";
+    : project || label || "Terux";
 }
 
 function sameIds(a: readonly number[], b: readonly number[]) {

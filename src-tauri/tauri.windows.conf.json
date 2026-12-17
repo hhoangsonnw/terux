@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Terax",
+        "title": "Terux",
         "decorations": false,
         "transparent": true,
         "visible": false,

@@ -52,6 +52,8 @@
     "/.cache/terax",
     "/appdata/local/terax",
     "/appdata/local/app.crynta.terax",
-    "/.local/share/app.crynta.terax"
+    "/.local/share/app.crynta.terax",
+    "/appdata/local/app.terux.desktop",
+    "/.local/share/app.terux.desktop"
   ]
 }

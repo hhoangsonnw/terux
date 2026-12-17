@@ -118,7 +118,7 @@ it.each([
   },
   {
     target: { kind: "window" },
-    title: "Quit Terax?",
+    title: "Quit Terux?",
     dirty: [9],
     busy: [12],
     message: "Quitting will terminate it and discard the changes",

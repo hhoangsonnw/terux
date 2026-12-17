@@ -54,7 +54,7 @@ const notificationTestInfo: Record<NotificationTestState, [string, string]> = {
   sending: ["Sending...", "Send a native test notification after two seconds"],
   requested: ["Requested", "The native notification was requested"],
   denied: ["Blocked", "Notifications are disabled by the system"],
-  failed: ["Failed", "Terax could not request a native notification"],
+  failed: ["Failed", "Terux could not request a native notification"],
 };
 
 export function GeneralSection() {
@@ -397,7 +397,7 @@ export function GeneralSection() {
       <SettingGroup title="Agents">
         <SettingRow
           label="Coding agent notifications"
-          description="Alert when a coding agent needs your input or finishes. Native notification when Terax is unfocused, in-app otherwise."
+          description="Alert when a coding agent needs your input or finishes. Native notification when Terux is unfocused, in-app otherwise."
         >
           <div class="flex items-center gap-2">
             <Button
@@ -432,7 +432,7 @@ export function GeneralSection() {
       <SettingGroup title="Startup">
         <SettingRow
           label="Launch at login"
-          description="Open Terax automatically when you sign in."
+          description="Open Terux automatically when you sign in."
         >
           <Switch
             aria-label="Launch at login"

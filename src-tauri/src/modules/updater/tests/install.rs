@@ -76,3 +76,15 @@ async fn the_native_check_expires_and_the_returned_download_has_its_own_deadline
     response.join().unwrap();
     assert_eq!(update.timeout, Some(Duration::from_secs(600)));
 }
+
+#[test]
+fn configured_endpoints_guard_matches_non_empty_array() {
+    assert!(!super::has_endpoints_in_config(None));
+    assert!(!super::has_endpoints_in_config(Some(&serde_json::json!({}))));
+    assert!(!super::has_endpoints_in_config(Some(
+        &serde_json::json!({"endpoints": []})
+    )));
+    assert!(super::has_endpoints_in_config(Some(
+        &serde_json::json!({"endpoints": ["https://example.com/latest.json"]})
+    )));
+}

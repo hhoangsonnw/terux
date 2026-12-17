@@ -1,16 +1,23 @@
 import { cpSync, chmodSync, mkdirSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const tauriDir = join(root, "src-tauri");
 const release = process.argv.includes("--release");
 
+const cargoBin = join(process.env.CARGO_HOME || join(homedir(), ".cargo"), "bin");
+
 function run(command, args, { capture = false } = {}) {
   const result = spawnSync(command, args, {
     cwd: root,
     encoding: "utf8",
+    env: {
+      ...process.env,
+      PATH: `${cargoBin}${delimiter}${process.env.PATH ?? ""}`,
+    },
     stdio: capture ? ["inherit", "pipe", "pipe"] : "inherit",
   });
   if (result.error) {

@@ -97,7 +97,7 @@ export function ChatMessages(props: {
               when={props.onSuggest}
               fallback={
                 <div class="flex flex-1 flex-col items-center justify-center gap-1 p-8 text-center">
-                  <h3 class="text-sm font-medium">Ask Terax anything</h3>
+                  <h3 class="text-sm font-medium">Ask Terux anything</h3>
                   <p class="text-sm text-muted-foreground">
                     Explain command output, fix errors, generate snippets, or
                     run a task.
@@ -231,13 +231,13 @@ const SUGGESTIONS = [
 function EmptyMiniChat(props: { onSuggest: (text: string) => void }) {
   return (
     <div class="flex flex-1 flex-col items-center justify-center gap-6 px-8 py-10 text-center">
-      <img src="/logo.png" alt="Terax" class="size-14 opacity-90" />
+      <img src="/logo.png" alt="Terux" class="size-14 opacity-90" />
       <div class="space-y-1.5">
         <p class="text-[14px] font-semibold tracking-tight">
-          Ask Terax anything
+          Ask Terux anything
         </p>
         <p class="max-w-72 text-[11.5px] leading-relaxed text-muted-foreground">
-          Terax sees the active terminal — cwd, recent commands, and output.
+          Terux sees the active terminal - cwd, recent commands, and output.
         </p>
       </div>
       <div class="flex w-full flex-col gap-2.5">

@@ -361,7 +361,7 @@ function InstallDialog(props: {
       onDismiss={props.onClose}
       description={
         <>
-          Terax could not find{" "}
+          Terux could not find{" "}
           <code class="font-mono text-foreground">{props.server.command}</code>{" "}
           on your PATH. Install it, then check again to enable this language
           server.

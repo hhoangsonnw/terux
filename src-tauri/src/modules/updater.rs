@@ -52,9 +52,23 @@ pub fn initialize(app: &AppHandle) {
 
 /// Check once after the main window supplies the migrated last-check time.
 pub fn start_after_migration(app: &AppHandle, last_check: Option<u64>) {
+    if !has_configured_endpoints(app) {
+        return;
+    }
     if begin_check(app, false, last_check) {
         tauri::async_runtime::spawn(run_check(app.clone()));
     }
+}
+
+fn has_endpoints_in_config(value: Option<&serde_json::Value>) -> bool {
+    value
+        .and_then(|v| v.get("endpoints"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+fn has_configured_endpoints(app: &AppHandle) -> bool {
+    has_endpoints_in_config(app.config().plugins.0.get("updater"))
 }
 
 fn begin_check(app: &AppHandle, manual: bool, last_check: Option<u64>) -> bool {
@@ -88,6 +102,9 @@ enum Release {
 }
 
 async fn available_release(app: &AppHandle) -> Result<Option<Release>, String> {
+    if !has_configured_endpoints(app) {
+        return Ok(None);
+    }
     if cfg!(target_os = "linux") {
         return linux_release(&app.package_info().version.to_string())
             .await

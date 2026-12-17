@@ -22,7 +22,7 @@ const PLATFORM_LABEL: Record<string, string> = {
 
 export function AboutSection() {
   const [version, setVersion] = createSignal("");
-  const [name, setName] = createSignal("Terax");
+  const [name, setName] = createSignal("Terux");
   const [build, setBuild] = createSignal("");
   const topic = useTopic("updater") as { value?: UpdaterSnapshot_Serialize };
   const form = useSettings();
@@ -88,7 +88,7 @@ export function AboutSection() {
         <div class="flex min-w-0 flex-col">
           <span class="text-[15px] font-semibold tracking-tight">{name()}</span>
           <span class="text-[11px] text-muted-foreground">
-            Open-source AI-native terminal emulator
+            Rust-accelerated AI-native terminal emulator (based on Terax)
           </span>
           <span class="mt-1 font-mono text-[11px] text-muted-foreground">
             v{version() || "—"}
@@ -103,12 +103,12 @@ export function AboutSection() {
         </dd>
 
         <dt class="text-muted-foreground">Bundle ID</dt>
-        <dd class="font-mono text-[11.5px]">app.crynta.terax</dd>
+        <dd class="font-mono text-[11.5px]">app.terux.desktop</dd>
 
         <dt class="text-muted-foreground">License</dt>
         <dd>Apache 2.0</dd>
 
-        <dt class="text-muted-foreground">Source code</dt>
+        <dt class="text-muted-foreground">Upstream</dt>
         <dd>
           <button
             type="button"

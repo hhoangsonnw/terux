@@ -407,7 +407,7 @@ describe("built startup graph", () => {
 
   it.each([
     ["missing", "", "TERAX_BENCH_IDENTIFIER"],
-    ["product", "app.crynta.terax", "TERAX_BENCH_IDENTIFIER"],
+    ["product", "app.terux.desktop", "TERAX_BENCH_IDENTIFIER"],
   ])(
     "refuses an app-lab build with the %s identifier",
     (label, identifier, expected) => {

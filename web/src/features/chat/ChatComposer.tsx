@@ -338,7 +338,7 @@ export function ChatComposer(props: {
         }}
         onBlur={() => picker.setTrigger(undefined)}
         aria-label="Message"
-        placeholder="Ask Terax anything   -   # for snippets and commands, @ for files"
+        placeholder="Ask Terux anything   -   # for snippets and commands, @ for files"
         rows={1}
         value={props.draft.text}
         onInput={(event) => {

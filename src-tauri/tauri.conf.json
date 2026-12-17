@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Terax",
+  "productName": "Terux",
   "version": "0.9.0",
-  "identifier": "app.crynta.terax",
+  "identifier": "app.terux.desktop",
   "build": {
     "beforeDevCommand": "pnpm build:cli:dev && pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -15,7 +15,7 @@
     "macOSPrivateApi": true,
     "windows": [
       {
-        "title": "Terax",
+        "title": "Terux",
         "width": 800,
         "height": 600,
         "minWidth": 420,
@@ -46,10 +46,10 @@
       "../web/src/features/terminal/ghostty/webgl/LICENSE.xterm-js": "licenses/terminal/xterm-js.txt"
     },
     "targets": "all",
-    "createUpdaterArtifacts": true,
-    "copyright": "Copyright 2026 Crynta",
+    "createUpdaterArtifacts": false,
+    "copyright": "Copyright 2026 Terux (based on Terax by Crynta)",
     "license": "Apache-2.0",
-    "publisher": "Crynta",
+    "publisher": "Terux",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -94,11 +94,11 @@
       }
     },
     "category": "DeveloperTool",
-    "shortDescription": "AI-native terminal emulator",
-    "longDescription": "Terax — an open-source AI-native terminal emulator with multi-tab, file explorer, code editor, web preview, voice input, and AI agents.",
+    "shortDescription": "Rust-accelerated AI-native terminal emulator",
+    "longDescription": "Terux is a Rust-accelerated fork of Terax, an open-source AI-native terminal emulator with multi-tab, file explorer, code editor, web preview, voice input, and AI agents.",
     "fileAssociations": [
       {
-        "name": "Terax Document",
+        "name": "Terux Document",
         "role": "Editor",
         "mimeType": "text/plain",
         "ext": [
@@ -118,9 +118,7 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNCQUJGRDhBQjYwRTM0NjkKUldScE5BNjJpdjJyT3dIN0dqbUpHaDA4QW1GaDVmTTllRXdZVk96dFNTRUZ3Y2hiVGszYjFqRloK",
-      "endpoints": [
-        "https://github.com/crynta/terax-ai/releases/latest/download/latest.json"
-      ]
+      "endpoints": []
     }
   }
 }
