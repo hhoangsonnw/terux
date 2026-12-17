@@ -209,7 +209,10 @@ fn binary_metadata_encodes_modes_markers_selection_search_and_events() {
     let queue = OutputQueue::new(None);
     queue.enable_native();
     queue.set_native_visible(true, Instant::now());
-    model.feed(b"\x1b]7;file:///tmp/app\x07\x1b]133;C;run\x07hello needle\r\n\x1b]133;D;0\x07", &queue);
+    model.feed(
+        b"\x1b]7;file:///tmp/app\x07\x1b]133;C;run\x07hello needle\r\n\x1b]133;D;0\x07",
+        &queue,
+    );
     model
         .intent(NativeIntent::Selection {
             selection: Some(crate::modules::pty::native::BufferSelection {

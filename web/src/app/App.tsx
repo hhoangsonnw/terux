@@ -35,7 +35,7 @@ import { installControlBridge } from "@/features/control";
 import type { InlineCompletionProvider } from "@/features/editor";
 import { editorRegistry } from "@/features/editor";
 import type { FileExplorerHandle } from "@/features/explorer";
-import { Header } from "@/features/header";
+import { Header, type HeaderDropTarget } from "@/features/header";
 import {
   activeTerminalCwd,
   type InputMode,
@@ -640,6 +640,45 @@ export function App(props: {
   function openTerminal(path: string) {
     open({ kind: "terminal", cwd: path, blocks: false, private: false });
   }
+  async function openDroppedPaths(paths: string[], localOnly: boolean) {
+    const entries = await commands.fsClassifyPaths(
+      paths,
+      localOnly ? null : (environment() ?? null),
+    );
+    for (const entry of entries) {
+      if (entry.kind === "dir") openTerminal(entry.path);
+      else await previews.openFile(entry.path, true);
+    }
+  }
+  async function pickAndOpenFolder() {
+    const paths = await commands.fsPickPaths("folder", root() ?? cwd() ?? null);
+    for (const path of paths) openTerminal(path);
+  }
+  async function pickAndOpenFile() {
+    const paths = await commands.fsPickPaths("file", root() ?? cwd() ?? null);
+    for (const path of paths) await previews.openFile(path, true);
+  }
+  let headerDrop: HeaderDropTarget | undefined;
+  const explorerPathDrop = {
+    updateTarget(x: number, y: number) {
+      if (headerDrop?.updateTarget(x, y)) {
+        terminalFeature?.pathDrop.clearTarget();
+        return true;
+      }
+      return terminalFeature?.pathDrop.updateTarget(x, y) ?? false;
+    },
+    dropPath(paths: string[], x: number, y: number) {
+      if (headerDrop?.dropPath(paths, x, y)) {
+        terminalFeature?.pathDrop.clearTarget();
+        return true;
+      }
+      return terminalFeature?.pathDrop.dropPath(paths, x, y) ?? false;
+    },
+    clearTarget() {
+      headerDrop?.clearTarget();
+      terminalFeature?.pathDrop.clearTarget();
+    },
+  };
   async function pinRepository(path: string | null) {
     if (await repository.setTarget(path)) sidebar.openView("source-control");
   }
@@ -831,6 +870,14 @@ export function App(props: {
         <Header
           onToggleSidebar={sidebar.toggle}
           onOpenCommandPalette={() => setPalette("commands")}
+          onOpenFolder={() => void pickAndOpenFolder().catch(reportError)}
+          onOpenFile={() => void pickAndOpenFile().catch(reportError)}
+          onDropPaths={(paths, localOnly) =>
+            void openDroppedPaths(paths, localOnly).catch(reportError)
+          }
+          registerDropTarget={(target) => {
+            headerDrop = target;
+          }}
           onOpenSettings={() => settings()}
           onActivateAgent={activateAgent}
           onActivateLocalAgent={openConversation}
@@ -887,7 +934,7 @@ export function App(props: {
                     ? {
                         kind: view,
                         visible: !sidebar.collapsed(),
-                        pathDrop: terminalFeature?.pathDrop,
+                        pathDrop: explorerPathDrop,
                         registerSearch: registerExplorerSearch,
                       }
                     : { kind: view, visible: !sidebar.collapsed() }

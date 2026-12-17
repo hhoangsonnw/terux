@@ -297,6 +297,8 @@ command_group!(
         fs::mutate::fs_delete_batch,
         fs::copy::fs_copy,
         fs::clipboard::fs_clipboard_paths,
+        fs::dialog::fs_classify_paths,
+        fs::dialog::fs_pick_paths,
         fs::watch::fs_watch_add,
         fs::watch::fs_watch_remove,
         lsp::lsp_detect,

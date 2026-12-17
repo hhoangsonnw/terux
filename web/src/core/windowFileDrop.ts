@@ -24,22 +24,26 @@ function stop() {
 function start() {
   if (listening || !subscribers.size) return;
   listening = true;
-  void getCurrentWebview()
-    .onDragDropEvent(({ payload }) => {
+  let registration: Promise<() => void>;
+  try {
+    registration = getCurrentWebview().onDragDropEvent(({ payload }) => {
       for (const listener of subscribers) listener.receive(payload);
-    })
-    .then(
-      (remove) => {
-        detach = remove;
-        stop();
-      },
-      (reason: unknown) => {
-        listening = false;
-        const failed = [...subscribers];
-        subscribers.clear();
-        for (const listener of failed) listener.failed(reason);
-      },
-    );
+    });
+  } catch (reason) {
+    registration = Promise.reject(reason);
+  }
+  void registration.then(
+    (remove) => {
+      detach = remove;
+      stop();
+    },
+    (reason: unknown) => {
+      listening = false;
+      const failed = [...subscribers];
+      subscribers.clear();
+      for (const listener of failed) listener.failed(reason);
+    },
+  );
 }
 
 export function listenWindowFileDrop(

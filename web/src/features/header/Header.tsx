@@ -1,14 +1,18 @@
 import type { SearchTarget } from "@/core/searchTarget";
 import { WindowControls } from "@/app/WindowControls";
 import type { AgentEntity, AgentsSummary } from "@/core/commands";
-import { NotificationBell } from "@/features/header/NotificationBell";
 import {
-  SearchInline,
-} from "@/features/header/SearchInline";
+  createHeaderFileDrop,
+  type HeaderDropTarget,
+} from "@/features/header/headerFileDrop";
+import { NotificationBell } from "@/features/header/NotificationBell";
+import { SearchInline } from "@/features/header/SearchInline";
 import { Button } from "@/ui/button";
 import { Icon } from "@/ui/Icon";
 import {
   CommandIcon,
+  File01Icon,
+  FolderOpenIcon,
   Settings01Icon,
   SidebarLeftIcon,
 } from "@hugeicons/core-free-icons";
@@ -18,6 +22,10 @@ import { type Accessor, createSignal, type Element, onSettled } from "solid-js";
 type Props = {
   onToggleSidebar: () => void;
   onOpenCommandPalette: () => void;
+  onOpenFolder?: () => void;
+  onOpenFile?: () => void;
+  onDropPaths?: (paths: string[], localOnly: boolean) => void | Promise<void>;
+  registerDropTarget?: (target: HeaderDropTarget | undefined) => void;
   onOpenSettings: () => void;
   onActivateAgent: (tabId: number, leafId: number) => void;
   onActivateLocalAgent: () => void;
@@ -36,13 +44,30 @@ export function Header(props: Props) {
   const [compact, setCompact] = createSignal(false);
   let root!: HTMLDivElement;
 
+  const drop = createHeaderFileDrop({
+    element: () => root,
+    onDropPaths: (paths, localOnly) => props.onDropPaths?.(paths, localOnly),
+  });
+
   onSettled(() => {
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry) setCompact(entry.contentRect.width < COMPACT_WIDTH);
-    });
-    observer.observe(root);
-    return () => observer.disconnect();
+    if (props.onDropPaths) {
+      props.registerDropTarget?.({
+        updateTarget: drop.updateTarget,
+        dropPath: drop.dropPath,
+        clearTarget: drop.clearTarget,
+      });
+    }
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? undefined
+        : new ResizeObserver(([entry]) => {
+            if (entry) setCompact(entry.contentRect.width < COMPACT_WIDTH);
+          });
+    observer?.observe(root);
+    return () => {
+      props.registerDropTarget?.(undefined);
+      observer?.disconnect();
+    };
   });
 
   const notifications = () => (
@@ -81,6 +106,26 @@ export function Header(props: Props) {
         >
           <Icon icon={CommandIcon} size={14} strokeWidth={1.75} />
         </Button>
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          onClick={() => props.onOpenFolder?.()}
+          title="Open folder in new terminal tab"
+          aria-label="Open folder"
+          class="shrink-0 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          <Icon icon={FolderOpenIcon} size={15} strokeWidth={1.75} />
+        </Button>
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          onClick={() => props.onOpenFile?.()}
+          title="Open file in new tab"
+          aria-label="Open file"
+          class="shrink-0 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          <Icon icon={File01Icon} size={15} strokeWidth={1.75} />
+        </Button>
         {!IS_MAC && notifications()}
       </div>
 
@@ -90,7 +135,12 @@ export function Header(props: Props) {
 
       {/* biome-ignore lint/a11y/noStaticElementInteractions: Prevent the native Reload menu on the tab strip. */}
       <div
-        class="flex min-w-0 flex-1 items-center gap-2"
+        data-header-drop-active={drop.active() ? "true" : undefined}
+        class={[
+          "flex min-w-0 flex-1 items-center gap-2 rounded-md transition-colors",
+          drop.active() &&
+            "bg-primary/[0.08] ring-1 ring-inset ring-primary/50",
+        ]}
         onContextMenu={(event) => event.preventDefault()}
         data-tauri-drag-region=""
       >

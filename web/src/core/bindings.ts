@@ -140,6 +140,8 @@ export const commands = {
 	fsDeleteBatch: (paths: string[], root: string, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<FsDeleteBatchResult>("fs_delete_batch", { paths, root, workspace }, options),
 	fsCopy: (sources: string[], destDir: string, root: string, workspace: WorkspaceEnv | null, renameOnConflict: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<CopyResult>("fs_copy", { sources, destDir, root, workspace, renameOnConflict }, options),
 	fsClipboardPaths: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("fs_clipboard_paths", undefined, options),
+	fsClassifyPaths: (paths: string[], workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<ClassifiedPath[]>("fs_classify_paths", { paths, workspace }, options),
+	fsPickPaths: (mode: PickMode, initialDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("fs_pick_paths", { mode, initialDir }, options),
 	fsWatchAdd: (paths: string[], files: string[] | null, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("fs_watch_add", { paths, files, workspace }, options),
 	fsWatchRemove: (paths: string[], files: string[] | null, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("fs_watch_remove", { paths, files, workspace }, options),
 	lspDetect: (command: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("lsp_detect", { command }, options),
@@ -677,6 +679,11 @@ export type CheckpointLimits = {
 	capturesSubmoduleContents: boolean,
 	/**  Restoring puts files back; what was staged is not recorded. */
 	capturesIndexState: boolean,
+};
+
+export type ClassifiedPath = {
+	path: string,
+	kind: PathEntryKind,
 };
 
 export type CloseOutcome = {
@@ -1879,6 +1886,8 @@ export type PaneNode_Deserialize = { kind: "leaf"; id: number; slotId?: number |
 
 export type PaneNode_Serialize = { kind: "leaf"; id: number; slotId: number | null; cwd: string | null } | { kind: "split"; id: number; dir: SplitDir; children: PaneNode_Serialize[]; ratios: (number | null)[] };
 
+export type PathEntryKind = "file" | "dir";
+
 export type PendingPermission = PendingPermission_Serialize | PendingPermission_Deserialize;
 
 export type PendingPermission_Deserialize = {
@@ -1900,6 +1909,8 @@ export type PendingPermission_Serialize = {
 export type PermissionSuggestion = {
 	label: string,
 };
+
+export type PickMode = "file" | "folder";
 
 export type Ports = Ports_Serialize | Ports_Deserialize;
 

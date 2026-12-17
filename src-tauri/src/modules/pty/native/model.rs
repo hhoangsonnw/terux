@@ -529,8 +529,12 @@ impl NativeModel {
         self.retire_events(output);
         if self.overflow != 0 && self.events.len() < MAX_EVENTS {
             let dropped = std::mem::take(&mut self.overflow);
-            self.events
-                .push_back((0, FrameEvent::Overflow { dropped: dropped as u64 }));
+            self.events.push_back((
+                0,
+                FrameEvent::Overflow {
+                    dropped: dropped as u64,
+                },
+            ));
         }
         let (metadata, search_pending) = self.metadata()?;
         let render = &mut self.render;

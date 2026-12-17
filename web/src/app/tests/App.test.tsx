@@ -28,6 +28,19 @@ vi.mock("@/core/state", () => ({
 vi.mock("@/features/settings/appearance/themeEditBridge", () => ({
   installThemeEditing: vi.fn(),
 }));
+const webviewDropListeners = vi.hoisted(
+  () => new Set<(event: { payload: unknown }) => void>(),
+);
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: vi.fn(
+      async (cb: (event: { payload: unknown }) => void) => {
+        webviewDropListeners.add(cb);
+        return () => webviewDropListeners.delete(cb);
+      },
+    ),
+  }),
+}));
 const pendingClose = vi.hoisted(() =>
   vi.fn<() => ClosePlan | null>(() => null),
 );
@@ -49,6 +62,8 @@ vi.mock("@/core/commands", () => ({
       graphPath: "/work",
     })),
     fsWarmIndex: vi.fn(async () => null),
+    fsClassifyPaths: vi.fn(async () => []),
+    fsPickPaths: vi.fn(async () => []),
     paletteQuery: vi.fn(),
     paletteRecordUse: vi.fn(async () => null),
     scmOpen: vi.fn(async () => ({ summaryTopic: "git:1", repoRoot: "/work" })),
@@ -73,6 +88,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  webviewDropListeners.clear();
   vi.clearAllMocks();
   pendingClose.mockReturnValue(null);
   vi.unstubAllGlobals();
@@ -652,4 +668,152 @@ it("names an unsaved editor in an inactive space and blocks global shortcuts dur
   expect(commands.workspaceCommand).toHaveBeenCalledWith(
     expect.objectContaining({ kind: "openTab", spaceId: "a" }),
   );
+});
+
+it("opens folders as terminal tabs and files as tabs from header picker buttons and header drops", async () => {
+  vi.mocked(useTopic).mockImplementation((topic) => {
+    if (topic === "workspace")
+      return {
+        get value() {
+          return {
+            activeId: "a",
+            spaces: [
+              {
+                id: "a",
+                name: "Project",
+                root: "/work",
+                env: { kind: "local" },
+              },
+            ],
+          };
+        },
+      };
+    if (topic === "space:a")
+      return {
+        get value() {
+          return {
+            activeTabId: 1,
+            tabMru: [1],
+            tabs: [
+              {
+                id: 1,
+                kind: "terminal",
+                title: "Shell",
+                cold: false,
+                blocks: false,
+                private: false,
+                activeLeafId: 1,
+                tree: { kind: "leaf", id: 1, slotId: 1, cwd: "/work" },
+                cwd: "/work",
+                customTitle: null,
+              },
+            ],
+          };
+        },
+      };
+    return {};
+  });
+
+  vi.mocked(commands.fsPickPaths)
+    .mockResolvedValueOnce(["/projects/demo"])
+    .mockResolvedValueOnce([
+      "/projects/demo/main.rs",
+      "/projects/demo/README.md",
+    ]);
+  vi.mocked(commands.fsClassifyPaths).mockResolvedValueOnce([
+    { path: "/dropped/folder", kind: "dir" },
+    { path: "/dropped/notes.md", kind: "file" },
+    { path: "/dropped/app.ts", kind: "file" },
+  ]);
+
+  render(() => <App registry={{ editor: () => null, explorer: () => null }} />);
+  await vi.dynamicImportSettled();
+  flush();
+
+  const headerRoot = screen
+    .getByRole("button", { name: "Open folder" })
+    .closest("[data-tauri-drag-region]") as HTMLElement;
+  headerRoot.getBoundingClientRect = () =>
+    ({
+      left: 0,
+      top: 0,
+      right: 1200,
+      bottom: 40,
+      width: 1200,
+      height: 40,
+    }) as DOMRect;
+
+  screen.getByRole("button", { name: "Open folder" }).click();
+  await vi.waitFor(() =>
+    expect(commands.workspaceCommand).toHaveBeenCalledWith({
+      kind: "openTab",
+      spaceId: "a",
+      activate: true,
+      tab: {
+        kind: "terminal",
+        cwd: "/projects/demo",
+        blocks: false,
+        private: false,
+      },
+    }),
+  );
+  expect(commands.fsPickPaths).toHaveBeenCalledWith("folder", "/work");
+
+  screen.getByRole("button", { name: "Open file" }).click();
+  await vi.waitFor(() => {
+    expect(commands.workspaceCommand).toHaveBeenCalledWith({
+      kind: "openTab",
+      spaceId: "a",
+      activate: true,
+      tab: { kind: "editor", path: "/projects/demo/main.rs", pin: true },
+    });
+    expect(commands.workspaceCommand).toHaveBeenCalledWith({
+      kind: "openTab",
+      spaceId: "a",
+      activate: true,
+      tab: { kind: "markdown", path: "/projects/demo/README.md" },
+    });
+  });
+  expect(commands.fsPickPaths).toHaveBeenCalledWith("file", "/work");
+
+  vi.mocked(commands.workspaceCommand).mockClear();
+  for (const listener of webviewDropListeners) {
+    listener({
+      payload: {
+        type: "drop",
+        paths: ["/dropped/folder", "/dropped/notes.md", "/dropped/app.ts"],
+        position: { x: 400, y: 20 },
+      },
+    });
+  }
+
+  await vi.waitFor(() => {
+    expect(commands.fsClassifyPaths).toHaveBeenCalledWith(
+      ["/dropped/folder", "/dropped/notes.md", "/dropped/app.ts"],
+      null,
+    );
+    expect(commands.workspaceCommand).toHaveBeenCalledWith({
+      kind: "openTab",
+      spaceId: "a",
+      activate: true,
+      tab: {
+        kind: "terminal",
+        cwd: "/dropped/folder",
+        blocks: false,
+        private: false,
+      },
+    });
+    expect(commands.workspaceCommand).toHaveBeenCalledWith({
+      kind: "openTab",
+      spaceId: "a",
+      activate: true,
+      tab: { kind: "markdown", path: "/dropped/notes.md" },
+    });
+    expect(commands.workspaceCommand).toHaveBeenCalledWith({
+      kind: "openTab",
+      spaceId: "a",
+      activate: true,
+      tab: { kind: "editor", path: "/dropped/app.ts", pin: true },
+    });
+  });
 });

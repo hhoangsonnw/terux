@@ -69,3 +69,23 @@ it("reports registration failure only to live subscribers and can register again
   offRecovered();
   await vi.waitFor(() => expect(detach).toHaveBeenCalledOnce());
 });
+
+it("routes synchronous registration errors to failed without wedging future listeners", async () => {
+  const syncError = new Error("Tauri internals unavailable");
+  const detach = vi.fn();
+  listen
+    .mockImplementationOnce(() => {
+      throw syncError;
+    })
+    .mockResolvedValueOnce(detach);
+  const failed = vi.fn();
+  const offFirst = listenWindowFileDrop(vi.fn(), failed);
+  await vi.waitFor(() =>
+    expect(failed).toHaveBeenCalledExactlyOnceWith(syncError),
+  );
+  offFirst();
+  const offSecond = listenWindowFileDrop(vi.fn(), vi.fn());
+  expect(listen).toHaveBeenCalledTimes(2);
+  offSecond();
+  await vi.waitFor(() => expect(detach).toHaveBeenCalledOnce());
+});
