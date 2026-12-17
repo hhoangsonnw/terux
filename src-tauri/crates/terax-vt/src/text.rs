@@ -123,6 +123,13 @@ impl Terminal {
     }
 
     pub fn cell_text(&self, cell: Cell) -> Result<String, Error> {
+        let mut out = String::new();
+        self.cell_text_into(cell, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn cell_text_into(&self, cell: Cell, out: &mut String) -> Result<(), Error> {
+        out.clear();
         let grid = self.grid_ref(cell)?;
         let mut points = [0; 32];
         let mut len = 0usize;
@@ -135,20 +142,17 @@ impl Terminal {
                 sys::ghostty_grid_ref_graphemes(&grid, points.as_mut_ptr(), points.len(), &mut len)
             };
             if result == sys::GHOSTTY_OUT_OF_SPACE {
-                return Ok(String::from(char::REPLACEMENT_CHARACTER));
+                out.push(char::REPLACEMENT_CHARACTER);
+                return Ok(());
             }
             check(result)?;
-            return Ok(points[..len]
-                .iter()
-                .filter_map(|&cp| char::from_u32(cp))
-                .collect());
+            out.extend(points[..len].iter().filter_map(|&cp| char::from_u32(cp)));
+            return Ok(());
         }
         check(result)?;
         if len > 0 {
-            return Ok(points[..len]
-                .iter()
-                .filter_map(|&cp| char::from_u32(cp))
-                .collect());
+            out.extend(points[..len].iter().filter_map(|&cp| char::from_u32(cp)));
+            return Ok(());
         }
         let mut cell = MaybeUninit::uninit();
         let mut wide = sys::GHOSTTY_CELL_WIDE_NARROW;
@@ -160,11 +164,10 @@ impl Terminal {
                 ptr::from_mut(&mut wide).cast(),
             ))?;
         }
-        Ok(if wide == sys::GHOSTTY_CELL_WIDE_SPACER_TAIL {
-            String::new()
-        } else {
-            " ".into()
-        })
+        if wide != sys::GHOSTTY_CELL_WIDE_SPACER_TAIL {
+            out.push(' ');
+        }
+        Ok(())
     }
 
     pub fn select(&mut self, range: Option<(Cell, Cell)>) -> Result<(), Error> {

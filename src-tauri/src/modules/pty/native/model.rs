@@ -321,6 +321,14 @@ impl NativeModel {
             } => {
                 return self.read_marker_text(start_marker, end_marker);
             }
+            NativeIntent::BlockSearch {
+                start_marker,
+                end_marker,
+                query,
+                max_matches,
+            } => {
+                return self.search_marker_block(start_marker, end_marker, &query, max_matches);
+            }
             NativeIntent::Lines { first, last } => {
                 let (cols, rows) = self.size;
                 let (_, history) = self
@@ -394,11 +402,11 @@ impl NativeModel {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn read_marker_text(
+    fn resolve_marker_range(
         &self,
         start_id: u32,
         end_id: Option<u32>,
-    ) -> Result<Option<String>, NativeFailure> {
+    ) -> Result<Option<Option<terax_block_search::BlockRange>>, NativeFailure> {
         if self
             .terminal
             .alternate_screen()
@@ -416,13 +424,10 @@ impl NativeModel {
         let Some(start) = find(start_id) else {
             return Ok(None);
         };
-        let mut end = if let Some(id) = end_id {
+        let end = if let Some(id) = end_id {
             let Some(end) = find(id) else {
                 return Ok(None);
             };
-            if (start.row, start.col) >= (end.row, end.col) {
-                return Ok(Some(String::new()));
-            }
             end
         } else {
             let (_, history) = self
@@ -438,18 +443,75 @@ impl NativeModel {
                 col: self.size.0,
             }
         };
-        if end.col == 0 {
-            let Some(previous_row) = end.row.checked_sub(1) else {
-                return Ok(Some(String::new()));
-            };
-            end.row = previous_row;
-            end.col = self.size.0;
-        }
-        end.col -= 1;
-        if end.row < start.row {
+        Ok(Some(terax_block_search::resolve_range(
+            start.row,
+            start.col,
+            end.row,
+            end.col,
+            self.size.0,
+        )))
+    }
+
+    fn read_marker_text(
+        &self,
+        start_id: u32,
+        end_id: Option<u32>,
+    ) -> Result<Option<String>, NativeFailure> {
+        let Some(range) = self.resolve_marker_range(start_id, end_id)? else {
+            return Ok(None);
+        };
+        let Some(range) = range else {
             return Ok(Some(String::new()));
+        };
+        self.read_text(
+            Cell {
+                row: range.start_line,
+                col: range.start_col,
+            },
+            Cell {
+                row: range.end_line,
+                col: range.end_col,
+            },
+            false,
+        )
+        .map(Some)
+    }
+
+    fn search_marker_block(
+        &self,
+        start_id: u32,
+        end_id: Option<u32>,
+        query: &str,
+        max_matches: Option<u32>,
+    ) -> Result<Option<String>, NativeFailure> {
+        if query.len() > terax_block_search::MAX_BLOCK_SEARCH_QUERY_BYTES {
+            return Err(NativeFailure::request("Block search query is too long"));
         }
-        self.read_text(start, end, false).map(Some)
+        if query.is_empty() {
+            return Ok(Some("[]".into()));
+        }
+        // Missing markers or alternate screen still return an authoritative empty result
+        // so read-only searches never mark the terminal dirty via collect_effects.
+        let Some(Some(range)) = self.resolve_marker_range(start_id, end_id)? else {
+            return Ok(Some("[]".into()));
+        };
+        let limit = super::block_search_limit(max_matches);
+        let matches = terax_block_search::search_block_lines(
+            range,
+            self.size.0,
+            query,
+            limit,
+            |row, col, buf| self.terminal.cell_text_into(Cell { row, col }, buf),
+        )
+        .map_err(|err| match err {
+            terax_block_search::SearchError::QueryTooLong => {
+                NativeFailure::request("Block search query is too long")
+            }
+            terax_block_search::SearchError::Cell(error) => NativeFailure::view(error),
+        })?;
+        serde_json::to_string(&matches)
+            .map(Some)
+            .map_err(NativeFailure::fault)
     }
 
     pub fn capture(&mut self, output: &OutputQueue, refresh: bool) -> Result<(), String> {

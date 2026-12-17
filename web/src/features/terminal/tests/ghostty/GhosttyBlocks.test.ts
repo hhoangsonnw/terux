@@ -475,6 +475,126 @@ describe.each(["ghostty-vt", "ghostty-vt-scalar"])(
         dispose();
       }
     });
+
+    it("uses searchBlockAsync in a single call and skips cell-line IPC", async () => {
+      const { model, blocks, write, dispose } = create();
+      try {
+        write("\x1b]133;C;build\x07line one\r\nneedle\r\n\x1b]133;D;0\x07");
+        const searchBlock = vi.fn(async () => [{ line: 1, col: 0, len: 6 }]);
+        const readCells = vi.fn(async () => []);
+        Object.assign(model, {
+          searchBlockAsync: searchBlock,
+          readCellLinesAsync: readCells,
+        });
+        const readLine = vi.spyOn(model, "readCellLine");
+        expect(await blocks.searchBlock("1", "needle")).toEqual([
+          { line: 1, col: 0, len: 6 },
+        ]);
+        expect(searchBlock).toHaveBeenCalledExactlyOnceWith(
+          expect.any(Number),
+          expect.any(Number),
+          "needle",
+          500,
+        );
+        expect(readCells).not.toHaveBeenCalled();
+        expect(readLine).not.toHaveBeenCalled();
+      } finally {
+        dispose();
+      }
+    });
+
+    it("falls back to readCellLinesAsync when searchBlockAsync fails or returns null", async () => {
+      const { model, blocks, write, dispose } = create();
+      try {
+        write("\x1b]133;C;build\x07needle\r\n\x1b]133;D;0\x07");
+        const readCells = vi.fn(async () => [[..."needle"]]);
+        const failingSearch = vi.fn(async () => {
+          throw new Error("ipc failed");
+        });
+        Object.assign(model, {
+          searchBlockAsync: failingSearch,
+          readCellLinesAsync: readCells,
+        });
+        expect(await blocks.searchBlock("1", "needle")).toEqual([
+          { line: 0, col: 0, len: 6 },
+        ]);
+        expect(failingSearch).toHaveBeenCalledOnce();
+        expect(readCells).toHaveBeenCalledOnce();
+
+        const nullSearch = vi.fn(async () => null);
+        Object.assign(model, { searchBlockAsync: nullSearch });
+        expect(await blocks.searchBlock("1", "needle")).toEqual([
+          { line: 0, col: 0, len: 6 },
+        ]);
+        expect(nullSearch).toHaveBeenCalledOnce();
+        expect(readCells).toHaveBeenCalledTimes(2);
+      } finally {
+        dispose();
+      }
+    });
+
+    it("falls back to readCellLinesAsync when native block search is disabled in storage", async () => {
+      const { model, blocks, write, dispose } = create();
+      const key = "terax.experimental.native-block-search";
+      const storage = new Map<string, string>([[key, "off"]]);
+      vi.stubGlobal("localStorage", {
+        getItem: (name: string) => storage.get(name) ?? null,
+      });
+      try {
+        write("\x1b]133;C;build\x07needle\r\n\x1b]133;D;0\x07");
+        const searchBlock = vi.fn(async () => [{ line: 0, col: 0, len: 6 }]);
+        const readCells = vi.fn(async () => [[..."needle"]]);
+        Object.assign(model, {
+          searchBlockAsync: searchBlock,
+          readCellLinesAsync: readCells,
+        });
+        expect(await blocks.searchBlock("1", "needle")).toEqual([
+          { line: 0, col: 0, len: 6 },
+        ]);
+        expect(searchBlock).not.toHaveBeenCalled();
+        expect(readCells).toHaveBeenCalledOnce();
+      } finally {
+        vi.unstubAllGlobals();
+        dispose();
+      }
+    });
+
+    it("honors abort and clear invalidation while searchBlockAsync is pending", async () => {
+      const { model, blocks, write, dispose } = create();
+      try {
+        write("\x1b]133;C;build\x07needle\r\n\x1b]133;D;0\x07");
+        let resolveSearch!: (
+          matches: { line: number; col: number; len: number }[],
+        ) => void;
+        const searchBlock = vi.fn(
+          () =>
+            new Promise<{ line: number; col: number; len: number }[]>(
+              (resolve) => {
+                resolveSearch = resolve;
+              },
+            ),
+        );
+        const readCells = vi.fn(async () => [[..."needle"]]);
+        Object.assign(model, {
+          searchBlockAsync: searchBlock,
+          readCellLinesAsync: readCells,
+        });
+
+        const abort = new AbortController();
+        const aborted = blocks.searchBlock("1", "needle", abort.signal);
+        abort.abort();
+        resolveSearch([{ line: 0, col: 0, len: 6 }]);
+        expect(await aborted).toEqual([]);
+
+        const cleared = blocks.searchBlock("1", "needle");
+        blocks.clear();
+        resolveSearch([{ line: 0, col: 0, len: 6 }]);
+        expect(await cleared).toEqual([]);
+        expect(readCells).not.toHaveBeenCalled();
+      } finally {
+        dispose();
+      }
+    });
   },
 );
 

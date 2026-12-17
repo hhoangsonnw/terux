@@ -67,6 +67,12 @@ pub enum NativeIntent {
         start_marker: u32,
         end_marker: Option<u32>,
     },
+    BlockSearch {
+        start_marker: u32,
+        end_marker: Option<u32>,
+        query: String,
+        max_matches: Option<u32>,
+    },
     Lines {
         first: u32,
         last: u32,
@@ -143,6 +149,11 @@ pub(super) fn write_clipboard(app: &tauri::AppHandle, owner: &str, text: &str) -
             .is_some_and(|clipboard| clipboard.write_text(text).is_ok())
 }
 
+#[cfg_attr(not(feature = "native-vt"), allow(dead_code))]
+pub(crate) fn block_search_limit(max_matches: Option<u32>) -> usize {
+    terax_block_search::clamp_match_limit(max_matches)
+}
+
 #[cfg(feature = "native-vt")]
 impl From<BufferPoint> for terax_vt::Cell {
     fn from(value: BufferPoint) -> Self {
@@ -150,5 +161,18 @@ impl From<BufferPoint> for terax_vt::Cell {
             row: value.line,
             col: value.column,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::block_search_limit;
+
+    #[test]
+    fn block_search_limit_clamps_to_bounds() {
+        assert_eq!(block_search_limit(None), 500);
+        assert_eq!(block_search_limit(Some(0)), 1);
+        assert_eq!(block_search_limit(Some(25)), 25);
+        assert_eq!(block_search_limit(Some(2000)), 500);
     }
 }

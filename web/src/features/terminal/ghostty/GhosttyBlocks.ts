@@ -10,6 +10,8 @@ import type { GhosttyTerminalEvent } from "@terax/ghostty-core/protocol";
 
 const MAX_BLOCKS = 1000;
 const MAX_METADATA_UNITS = 256 * 1024;
+const MAX_BLOCK_SEARCH_MATCHES = 500;
+const NATIVE_BLOCK_SEARCH_PREF = "terax.experimental.native-block-search";
 type BlockModel = GhosttyTerminalModelApi &
   Required<
     Pick<
@@ -361,6 +363,20 @@ export class GhosttyBlocks {
       this.mode !== "alt" &&
       cols === this.model.cols &&
       this.model.semanticMarkerLine(entry.start) === range.start;
+    if (this.model.searchBlockAsync && nativeBlockSearchEnabled()) {
+      try {
+        const nativeMatches = await this.model.searchBlockAsync(
+          entry.start,
+          entry.end,
+          query,
+          MAX_BLOCK_SEARCH_MATCHES,
+        );
+        if (!stillValid()) return [];
+        if (nativeMatches !== null) return [...nativeMatches];
+      } catch {
+        if (!stillValid()) return [];
+      }
+    }
     const matches: BlockMatch[] = [];
     const batchSize = Math.max(1, Math.min(128, Math.floor(8192 / cols)));
     let batch: readonly (readonly string[])[] = [];
@@ -431,6 +447,14 @@ export class GhosttyBlocks {
   dispose(): void {
     if (this.model.isDisposed?.()) return;
     this.model.enableSemanticMarkers(false);
+  }
+}
+
+function nativeBlockSearchEnabled(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(NATIVE_BLOCK_SEARCH_PREF) !== "off";
+  } catch {
+    return true;
   }
 }
 

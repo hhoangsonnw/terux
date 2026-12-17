@@ -4998,6 +4998,7 @@ dependencies = [
  "tauri-specta",
  "tempfile",
  "terax-ai",
+ "terax-block-search",
  "terax-cli",
  "terax-control-protocol",
  "terax-state",
@@ -5027,6 +5028,15 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "terax-block-search"
+version = "0.9.0"
+dependencies = [
+ "memchr",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

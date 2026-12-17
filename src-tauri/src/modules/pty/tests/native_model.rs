@@ -116,3 +116,86 @@ fn identical_updates_send_no_native_frame_but_rows_cursor_modes_and_events_still
         "ACK alone has no damage"
     );
 }
+
+#[test]
+fn block_search_matches_marker_range_and_respects_bounds() {
+    let mut model = NativeModel::new(16, 6, None, true).unwrap();
+    let queue = OutputQueue::new(None);
+    queue.enable_native();
+    queue.set_native_visible(true, Instant::now());
+    model.feed(
+        b"\x1b]133;C;cmd\x07skip err\r\nNEEDLE\r\n\xe6\x97\xa5\xe6\x9c\xac\r\ntail err\x1b]133;D;0\x07after err",
+        &queue,
+    );
+    let markers = model.terminal.marker_positions();
+    let start_marker = markers[0].0;
+    let end_marker = markers[1].0;
+
+    let raw = model
+        .intent(NativeIntent::BlockSearch {
+            start_marker,
+            end_marker: Some(end_marker),
+            query: "needle".into(),
+            max_matches: None,
+        })
+        .unwrap()
+        .unwrap();
+    let hits: Vec<terax_block_search::BlockMatch> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        hits,
+        vec![terax_block_search::BlockMatch {
+            line: 1,
+            col: 0,
+            len: 6,
+        }]
+    );
+
+    let wide_raw = model
+        .intent(NativeIntent::BlockSearch {
+            start_marker,
+            end_marker: Some(end_marker),
+            query: "\u{65e5}\u{672c}".into(),
+            max_matches: None,
+        })
+        .unwrap()
+        .unwrap();
+    let wide_hits: Vec<terax_block_search::BlockMatch> = serde_json::from_str(&wide_raw).unwrap();
+    assert_eq!(
+        wide_hits,
+        vec![terax_block_search::BlockMatch {
+            line: 2,
+            col: 0,
+            len: 4,
+        }]
+    );
+
+    let clipped_raw = model
+        .intent(NativeIntent::BlockSearch {
+            start_marker,
+            end_marker: Some(end_marker),
+            query: "err".into(),
+            max_matches: Some(1),
+        })
+        .unwrap()
+        .unwrap();
+    let clipped_hits: Vec<terax_block_search::BlockMatch> =
+        serde_json::from_str(&clipped_raw).unwrap();
+    assert_eq!(
+        clipped_hits,
+        vec![terax_block_search::BlockMatch {
+            line: 0,
+            col: 5,
+            len: 3,
+        }]
+    );
+
+    let empty = model
+        .intent(NativeIntent::BlockSearch {
+            start_marker,
+            end_marker: Some(end_marker),
+            query: String::new(),
+            max_matches: None,
+        })
+        .unwrap();
+    assert_eq!(empty.as_deref(), Some("[]"));
+}

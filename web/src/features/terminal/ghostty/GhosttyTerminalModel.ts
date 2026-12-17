@@ -201,6 +201,12 @@ export interface GhosttyTerminalModelApi extends TerminalModel {
     startMarker: number,
     endMarker: number | null,
   ): Promise<string | null>;
+  searchBlockAsync?(
+    startMarker: number,
+    endMarker: number | null,
+    query: string,
+    maxMatches?: number,
+  ): Promise<readonly { line: number; col: number; len: number }[] | null>;
   blockSearchActive?(): boolean;
   setBlockSearchMatch?(
     match: { line: number; col: number; len: number } | null,

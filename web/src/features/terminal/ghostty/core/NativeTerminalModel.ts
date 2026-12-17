@@ -785,6 +785,25 @@ export class NativeTerminalModel implements GhosttyTerminalModelApi {
   ): Promise<string | null> {
     return this.read({ kind: "markerText", startMarker, endMarker });
   }
+  async searchBlockAsync(
+    startMarker: number,
+    endMarker: number | null,
+    query: string,
+    maxMatches?: number,
+  ): Promise<readonly { line: number; col: number; len: number }[] | null> {
+    const result = await this.read({
+      kind: "blockSearch",
+      startMarker,
+      endMarker,
+      query,
+      maxMatches: maxMatches ?? null,
+    });
+    if (result === null) return null;
+    const parsed: unknown = JSON.parse(result);
+    return Array.isArray(parsed)
+      ? (parsed as { line: number; col: number; len: number }[])
+      : null;
+  }
   enableSemanticMarkers(enabled: boolean): void {
     this.send({ kind: "markers", enabled });
   }
