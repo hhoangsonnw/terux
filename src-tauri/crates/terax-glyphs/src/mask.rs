@@ -202,8 +202,15 @@ impl SpriteMask {
             return;
         }
         self.accum.reset_bounds(self.height);
-        let mut touched =
-            Self::add_ring_with_scratch(&mut self.accum, &mut self.clip_a, &mut self.clip_b, self.width, self.height, outer, 1.0);
+        let mut touched = Self::add_ring_with_scratch(
+            &mut self.accum,
+            &mut self.clip_a,
+            &mut self.clip_b,
+            self.width,
+            self.height,
+            outer,
+            1.0,
+        );
         for hole in holes {
             if hole.len() >= 6 {
                 touched = Self::add_ring_with_scratch(
@@ -402,7 +409,8 @@ impl SpriteMask {
         let mut i = 0;
         while i + 1 < points.len() {
             let len = verts.len;
-            if len >= 2 && verts.data[len - 2] == points[i] && verts.data[len - 1] == points[i + 1] {
+            if len >= 2 && verts.data[len - 2] == points[i] && verts.data[len - 1] == points[i + 1]
+            {
                 i += 2;
                 continue;
             }
@@ -447,7 +455,10 @@ impl SpriteMask {
                 let sx = n0x + n1x;
                 let sy = n0y + n1y;
                 let factor = 1.0 + dot;
-                left.push_pair(x + (sx * left_offset) / factor, y + (sy * left_offset) / factor);
+                left.push_pair(
+                    x + (sx * left_offset) / factor,
+                    y + (sy * left_offset) / factor,
+                );
                 right.push_pair(
                     x + (sx * right_offset) / factor,
                     y + (sy * right_offset) / factor,
@@ -568,7 +579,11 @@ impl SpriteMask {
     fn nonneg_ceil_usize(v: f64) -> usize {
         let clamped = v.max(0.0);
         let t = clamped as usize;
-        if clamped > t as f64 { t + 1 } else { t }
+        if clamped > t as f64 {
+            t + 1
+        } else {
+            t
+        }
     }
 
     /// Accumulates one polygon edge into `accum` using the signed-area scheme.

@@ -8,9 +8,13 @@ fn build_doc(sections: usize, include_raw_html: bool) -> String {
     let mut out = String::with_capacity(sections * 512);
     for i in 0..sections {
         out.push_str(&format!("## Section {i}\n\n"));
-        out.push_str("Paragraph with **strong**, ~~strike~~, `inline()`, and [guide](./doc.md#part).\n\n");
+        out.push_str(
+            "Paragraph with **strong**, ~~strike~~, `inline()`, and [guide](./doc.md#part).\n\n",
+        );
         out.push_str("- [x] Verified task\n- [ ] Pending task\n\n");
-        out.push_str("| Name | Alignment | Count |\n| :--- | :---: | ---: |\n| item | center | 42 |\n\n");
+        out.push_str(
+            "| Name | Alignment | Count |\n| :--- | :---: | ---: |\n| item | center | 42 |\n\n",
+        );
         out.push_str("```rust\nfn work() -> usize { 42 }\n```\n\n");
         if include_raw_html && i % 4 == 0 {
             out.push_str("<details><summary>Details</summary>Nested HTML block</details>\n\n");

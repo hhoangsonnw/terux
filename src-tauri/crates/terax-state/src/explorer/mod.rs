@@ -66,6 +66,9 @@ pub struct Meta {
     pub root: String,
     pub expanded: BTreeSet<String>,
     pub preferences: Preferences,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub root_icon: Option<&'static str>,
 }
 
 pub struct Explorer {
@@ -76,11 +79,16 @@ pub struct Explorer {
 
 impl Explorer {
     pub fn new(root: String, preferences: Preferences) -> Self {
+        let windows = root.contains('\\');
+        let stripped = root.trim_end_matches(['/', '\\']);
+        let name = basename(stripped, windows);
+        let root_icon = Some(icons::resolve_folder_icon(name).0);
         Self {
             meta: Meta {
                 root,
                 expanded: BTreeSet::new(),
                 preferences,
+                root_icon,
             },
             nodes: BTreeMap::new(),
             git: BTreeMap::new(),

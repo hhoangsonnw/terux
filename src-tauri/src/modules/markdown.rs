@@ -82,11 +82,14 @@ mod tests {
                 assert_eq!(digest, format!("{:x}", Sha256::digest(content.as_bytes())));
                 assert_eq!(tree, terax_markdown::parse_markdown(content));
             }
-            other => panic!("expected ready markdown result, got {}", match other {
-                MarkdownReadResult::Binary { .. } => "binary",
-                MarkdownReadResult::TooLarge { .. } => "toolarge",
-                MarkdownReadResult::Ready { .. } => unreachable!(),
-            }),
+            other => panic!(
+                "expected ready markdown result, got {}",
+                match other {
+                    MarkdownReadResult::Binary { .. } => "binary",
+                    MarkdownReadResult::TooLarge { .. } => "toolarge",
+                    MarkdownReadResult::Ready { .. } => unreachable!(),
+                }
+            ),
         }
     }
 

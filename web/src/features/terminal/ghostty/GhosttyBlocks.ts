@@ -37,6 +37,16 @@ type Entry = {
   finishedAt: number;
 };
 
+const MAX_BLOCK_SEARCH_QUERY_BYTES = 4096;
+
+function queryWithinLimit(query: string): boolean {
+  if (query.length > MAX_BLOCK_SEARCH_QUERY_BYTES) return false;
+  if (query.length * 3 <= MAX_BLOCK_SEARCH_QUERY_BYTES) return true;
+  return (
+    new TextEncoder().encode(query).byteLength <= MAX_BLOCK_SEARCH_QUERY_BYTES
+  );
+}
+
 export class GhosttyBlocks {
   private readonly model: BlockModel;
   private entries: Entry[] = [];
@@ -350,6 +360,7 @@ export class GhosttyBlocks {
       !range ||
       range.empty ||
       !query ||
+      !queryWithinLimit(query) ||
       this.mode === "alt" ||
       signal?.aborted
     )

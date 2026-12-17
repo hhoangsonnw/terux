@@ -1627,10 +1627,20 @@ export type MarkdownReadResult_Deserialize = { kind: "ready"; digest: string; tr
 
 export type MarkdownReadResult_Serialize = { kind: "ready"; digest: string; tree: HastNode_Serialize; size: number; mtime: number } | { kind: "binary"; size: number } | { kind: "toolarge"; size: number; limit: number };
 
-export type Meta = {
+export type Meta = Meta_Serialize | Meta_Deserialize;
+
+export type Meta_Deserialize = {
 	root: string,
 	expanded: string[],
 	preferences: Preferences,
+	rootIcon?: string | null,
+};
+
+export type Meta_Serialize = {
+	root: string,
+	expanded: string[],
+	preferences: Preferences,
+	rootIcon?: string,
 };
 
 export type MoveItem = {

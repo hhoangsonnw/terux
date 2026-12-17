@@ -8,12 +8,12 @@ const LINE_HEAVY: u8 = 2;
 const LINE_DOUBLE: u8 = 3;
 
 const BOX_LINES: [i16; 128] = [
-    68, 136, 17, 34, -1, -1, -1, -1, -1, -1, -1, -1, 20, 24, 36, 40, 80, 144, 96, 160, 5, 9, 6,
-    10, 65, 129, 66, 130, 21, 25, 22, 37, 38, 26, 41, 42, 81, 145, 82, 97, 98, 146, 161, 162, 84,
-    148, 88, 152, 100, 164, 104, 168, 69, 133, 73, 137, 70, 134, 74, 138, 85, 149, 89, 153, 86,
-    101, 102, 150, 90, 165, 105, 154, 169, 166, 106, 170, -1, -1, -1, -1, 204, 51, 28, 52, 60, 208,
-    112, 240, 13, 7, 15, 193, 67, 195, 29, 55, 63, 209, 115, 243, 220, 116, 252, 205, 71, 207, 221,
-    119, 255, -1, -1, -1, -1, -1, -1, -1, 64, 1, 4, 16, 128, 2, 8, 32, 72, 33, 132, 18,
+    68, 136, 17, 34, -1, -1, -1, -1, -1, -1, -1, -1, 20, 24, 36, 40, 80, 144, 96, 160, 5, 9, 6, 10,
+    65, 129, 66, 130, 21, 25, 22, 37, 38, 26, 41, 42, 81, 145, 82, 97, 98, 146, 161, 162, 84, 148,
+    88, 152, 100, 164, 104, 168, 69, 133, 73, 137, 70, 134, 74, 138, 85, 149, 89, 153, 86, 101,
+    102, 150, 90, 165, 105, 154, 169, 166, 106, 170, -1, -1, -1, -1, 204, 51, 28, 52, 60, 208, 112,
+    240, 13, 7, 15, 193, 67, 195, 29, 55, 63, 209, 115, 243, 220, 116, 252, 205, 71, 207, 221, 119,
+    255, -1, -1, -1, -1, -1, -1, -1, 64, 1, 4, 16, 128, 2, 8, 32, 72, 33, 132, 18,
 ];
 
 #[derive(Copy, Clone)]
@@ -154,8 +154,16 @@ fn draw_lines(mask: &mut SpriteMask, spec: SpriteSpec, up: u8, right: u8, down: 
         LINE_LIGHT => mask.box_fill(v_light_left, 0, v_light_right, up_bottom, 255),
         LINE_HEAVY => mask.box_fill(v_heavy_left, 0, v_heavy_right, up_bottom, 255),
         LINE_DOUBLE => {
-            let lb = if left == LINE_DOUBLE { h_light_top } else { up_bottom };
-            let rb = if right == LINE_DOUBLE { h_light_top } else { up_bottom };
+            let lb = if left == LINE_DOUBLE {
+                h_light_top
+            } else {
+                up_bottom
+            };
+            let rb = if right == LINE_DOUBLE {
+                h_light_top
+            } else {
+                up_bottom
+            };
             mask.box_fill(v_double_left, 0, v_light_left, lb, 255);
             mask.box_fill(v_light_right, 0, v_double_right, rb, 255);
         }
@@ -166,8 +174,16 @@ fn draw_lines(mask: &mut SpriteMask, spec: SpriteSpec, up: u8, right: u8, down: 
         LINE_LIGHT => mask.box_fill(right_left, h_light_top, w, h_light_bottom, 255),
         LINE_HEAVY => mask.box_fill(right_left, h_heavy_top, w, h_heavy_bottom, 255),
         LINE_DOUBLE => {
-            let tl = if up == LINE_DOUBLE { v_light_right } else { right_left };
-            let bl = if down == LINE_DOUBLE { v_light_right } else { right_left };
+            let tl = if up == LINE_DOUBLE {
+                v_light_right
+            } else {
+                right_left
+            };
+            let bl = if down == LINE_DOUBLE {
+                v_light_right
+            } else {
+                right_left
+            };
             mask.box_fill(tl, h_double_top, w, h_light_top, 255);
             mask.box_fill(bl, h_light_bottom, w, h_double_bottom, 255);
         }
@@ -178,8 +194,16 @@ fn draw_lines(mask: &mut SpriteMask, spec: SpriteSpec, up: u8, right: u8, down: 
         LINE_LIGHT => mask.box_fill(v_light_left, down_top, v_light_right, h, 255),
         LINE_HEAVY => mask.box_fill(v_heavy_left, down_top, v_heavy_right, h, 255),
         LINE_DOUBLE => {
-            let lt = if left == LINE_DOUBLE { h_light_bottom } else { down_top };
-            let rt = if right == LINE_DOUBLE { h_light_bottom } else { down_top };
+            let lt = if left == LINE_DOUBLE {
+                h_light_bottom
+            } else {
+                down_top
+            };
+            let rt = if right == LINE_DOUBLE {
+                h_light_bottom
+            } else {
+                down_top
+            };
             mask.box_fill(v_double_left, lt, v_light_left, h, 255);
             mask.box_fill(v_light_right, rt, v_double_right, h, 255);
         }
@@ -190,8 +214,16 @@ fn draw_lines(mask: &mut SpriteMask, spec: SpriteSpec, up: u8, right: u8, down: 
         LINE_LIGHT => mask.box_fill(0, h_light_top, left_right, h_light_bottom, 255),
         LINE_HEAVY => mask.box_fill(0, h_heavy_top, left_right, h_heavy_bottom, 255),
         LINE_DOUBLE => {
-            let tr = if up == LINE_DOUBLE { v_light_left } else { left_right };
-            let br = if down == LINE_DOUBLE { v_light_left } else { left_right };
+            let tr = if up == LINE_DOUBLE {
+                v_light_left
+            } else {
+                left_right
+            };
+            let br = if down == LINE_DOUBLE {
+                v_light_left
+            } else {
+                left_right
+            };
             mask.box_fill(0, h_double_top, tr, h_light_top, 255);
             mask.box_fill(0, h_light_bottom, br, h_double_bottom, 255);
         }
@@ -272,7 +304,13 @@ pub fn diagonal_upper_right_to_lower_left(mask: &mut SpriteMask, spec: SpriteSpe
     let h = spec.height as f64;
     let sx = (w / h).min(1.0);
     let sy = (h / w).min(1.0);
-    mask.line(w + 0.5 * sx, -0.5 * sy, -0.5 * sx, h + 0.5 * sy, spec.thickness as f64);
+    mask.line(
+        w + 0.5 * sx,
+        -0.5 * sy,
+        -0.5 * sx,
+        h + 0.5 * sy,
+        spec.thickness as f64,
+    );
 }
 
 pub fn diagonal_upper_left_to_lower_right(mask: &mut SpriteMask, spec: SpriteSpec) {
@@ -280,7 +318,13 @@ pub fn diagonal_upper_left_to_lower_right(mask: &mut SpriteMask, spec: SpriteSpe
     let h = spec.height as f64;
     let sx = (w / h).min(1.0);
     let sy = (h / w).min(1.0);
-    mask.line(-0.5 * sx, -0.5 * sy, w + 0.5 * sx, h + 0.5 * sy, spec.thickness as f64);
+    mask.line(
+        -0.5 * sx,
+        -0.5 * sy,
+        w + 0.5 * sx,
+        h + 0.5 * sy,
+        spec.thickness as f64,
+    );
 }
 
 fn draw_arc(mask: &mut SpriteMask, spec: SpriteSpec, corner: Corner) {

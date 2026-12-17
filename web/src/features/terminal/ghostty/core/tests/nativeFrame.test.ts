@@ -720,8 +720,7 @@ describe("native terminal model", () => {
 
       // "TMD\x01"
       parts.push(0x54, 0x4d, 0x44, 0x01);
-      const flags =
-        (withSelection ? 0b11 : 0) | 0b10100; // active + complete (+ rectangular selection)
+      const flags = (withSelection ? 0b11 : 0) | 0b10100; // active + complete (+ rectangular selection)
       parts.push(flags, 9);
       u16(14); // cursorColumn
       u32(12); // offset
@@ -808,7 +807,9 @@ describe("native terminal model", () => {
       expect(frame1.metadata?.modes).toEqual([7, 2004]);
       expect(frame1.metadata?.ansiModes).toEqual([4]);
       expect(frame1.metadata?.kittyFlags).toBe(9);
-      expect(frame1.metadata?.markers).toEqual([{ id: 1, line: 200, column: 0 }]);
+      expect(frame1.metadata?.markers).toEqual([
+        { id: 1, line: 200, column: 0 },
+      ]);
       expect(frame1.metadata?.search).toEqual({
         active: true,
         pending: false,
@@ -841,7 +842,10 @@ describe("native terminal model", () => {
       // A subsequent frame with has_selection=0 clears the active selection.
       model.apply(
         decodeNativeFrame(
-          attachMeta(wireFrame(0, false, "A", 6, 20), buildBinaryMeta(false, false)),
+          attachMeta(
+            wireFrame(0, false, "A", 6, 20),
+            buildBinaryMeta(false, false),
+          ),
         ),
       );
       expect(model.trackedSelection()).toBeNull();
@@ -856,7 +860,9 @@ describe("native terminal model", () => {
       const trailing = new Uint8Array(valid.length + 1);
       trailing.set(valid);
       expect(() =>
-        decodeNativeFrame(attachMeta(wireFrame(0, false, "A", 6, 20), trailing)),
+        decodeNativeFrame(
+          attachMeta(wireFrame(0, false, "A", 6, 20), trailing),
+        ),
       ).toThrow(/Trailing native terminal metadata bytes/);
 
       const badTag = buildBinaryMeta(false, false);

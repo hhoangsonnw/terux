@@ -114,9 +114,7 @@ export function FileIcon(
   const rest = omit(props, "name", "icon");
   return (
     <Show
-      when={
-        props.icon && isNativeIconsEnabled() ? props.icon : undefined
-      }
+      when={props.icon && isNativeIconsEnabled() ? props.icon : undefined}
       fallback={
         <IconSlot
           {...rest}
@@ -140,9 +138,7 @@ export function FolderIcon(
   const rest = omit(props, "name", "expanded", "icon");
   return (
     <Show
-      when={
-        props.icon && isNativeIconsEnabled() ? props.icon : undefined
-      }
+      when={props.icon && isNativeIconsEnabled() ? props.icon : undefined}
       fallback={
         <IconSlot
           {...rest}

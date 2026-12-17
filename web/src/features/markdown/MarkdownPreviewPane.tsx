@@ -51,7 +51,9 @@ export function MarkdownPreviewPane(props: MarkdownPreviewProps) {
     const current = status();
     if (current.kind !== "ready") return null;
     if (current.tree) return current.tree;
-    return current.content === undefined ? null : parseMarkdown(current.content);
+    return current.content === undefined
+      ? null
+      : parseMarkdown(current.content);
   });
   const boundary = createMemo(() =>
     previewBoundary(props.path, props.workspaceRoot ?? null),

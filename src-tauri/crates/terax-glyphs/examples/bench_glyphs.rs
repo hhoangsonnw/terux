@@ -33,7 +33,7 @@ fn tui_hot_32() -> Vec<u32> {
 }
 
 fn bench_set(name: &str, cps: &[u32], spec: SpriteSpec, iters: usize) {
-    let mut renderer = GlyphRenderer::new();
+    let mut renderer = Box::new(GlyphRenderer::new());
     let mut sum = 0u64;
     for _ in 0..10 {
         for &cp in cps {

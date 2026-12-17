@@ -67,10 +67,11 @@ export function builtinGlyphPending(codepoint: number): boolean {
 }
 
 /**
- * Draws builtin glyphs for one cell size. The returned mask is the renderer's
- * own scratch buffer (`width * height` coverage bytes, row-major, top row
- * first), valid until the next call. A rarely used glyph (`lazyGlyphs.ts`)
- * returns null until its code has loaded (`builtinGlyphPending`).
+ * Draws builtin glyphs for one cell size. The returned mask (`width * height`
+ * coverage bytes, row-major, top row first) lives in the renderer's or shared
+ * WASM scratch buffer and is valid until the next render call. A rarely used
+ * glyph (`lazyGlyphs.ts`) returns null until its code has loaded
+ * (`builtinGlyphPending`).
  */
 export class BuiltinGlyphRenderer {
   private mask: SpriteMask | null = null;
@@ -95,25 +96,30 @@ export class BuiltinGlyphRenderer {
     const { spec } = this;
     if (this.useWasm) {
       const wasm = getBuiltinGlyphWasm();
-      if (
-        wasm &&
-        wasm.renderDirect(
-          codepoint,
-          spec.width,
-          spec.height,
-          spec.thickness,
-        ) > 0
-      ) {
-        const buffer = wasm.buffer;
-        if (this.wasmBuffer !== buffer || !this.wasmView) {
-          this.wasmBuffer = buffer;
-          this.wasmView = new Uint8Array(buffer, wasm.ptr, this.pixelLen);
+      if (wasm) {
+        const renderedLen =
+          wasm.renderDirect(
+            codepoint,
+            spec.width,
+            spec.height,
+            spec.thickness,
+          ) >>> 0;
+        if (renderedLen > 0 && renderedLen === this.pixelLen) {
+          const buffer = wasm.buffer;
+          if (this.wasmBuffer !== buffer || !this.wasmView) {
+            this.wasmBuffer = buffer;
+            this.wasmView = new Uint8Array(buffer, wasm.ptr, this.pixelLen);
+          }
+          return this.wasmView;
         }
-        return this.wasmView;
       }
     }
     if (!isBuiltinGlyph(codepoint)) return null;
-    const mask = (this.mask ??= new SpriteMask(spec.width, spec.height));
+    let mask = this.mask;
+    if (!mask) {
+      mask = new SpriteMask(spec.width, spec.height);
+      this.mask = mask;
+    }
     if (isLazyBuiltin(codepoint)) {
       const draw = lazyBuiltinDraw();
       if (!draw) return null;

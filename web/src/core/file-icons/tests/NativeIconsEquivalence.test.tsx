@@ -13,22 +13,21 @@ import { iconEngine } from "../iconEngine";
 
 function resolveIconsBinary(): string {
   if (process.env.TERAX_ICONS_BIN) return process.env.TERAX_ICONS_BIN;
+  const binName =
+    process.platform === "win32" ? "resolve_icons.exe" : "resolve_icons";
   if (import.meta.url.startsWith("file:")) {
     return resolve(
       dirname(fileURLToPath(import.meta.url)),
-      "../../../../../src-tauri/target/release/examples/resolve_icons",
+      `../../../../../src-tauri/target/release/examples/${binName}`,
     );
   }
   const fromRoot = resolve(
     process.cwd(),
-    "src-tauri/target/release/examples/resolve_icons",
+    `src-tauri/target/release/examples/${binName}`,
   );
   return existsSync(fromRoot)
     ? fromRoot
-    : resolve(
-        process.cwd(),
-        "../src-tauri/target/release/examples/resolve_icons",
-      );
+    : resolve(process.cwd(), `../src-tauri/target/release/examples/${binName}`);
 }
 
 const iconsBin = resolveIconsBinary();
@@ -43,6 +42,19 @@ function slugFromUrl(url: string): string {
 describe.skipIf(!canRunNative)(
   "native terax-state Explorer icons equivalence",
   () => {
+    it("renders synchronously and keeps generated Rust icon tables in sync", () => {
+      const repoRoot = resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        "../../../../..",
+      );
+      const script = resolve(repoRoot, "scripts/generate-explorer-icons.mjs");
+      const check = spawnSync(process.execPath, [script, "--check"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+      });
+      expect(check.status, check.stderr).toBe(0);
+    });
+
     it("matches JS iconEngine across every filename, extension, folder, and edge case", () => {
       const files = [
         ...Object.keys(fileNames),

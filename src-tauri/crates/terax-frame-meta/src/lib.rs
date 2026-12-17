@@ -55,12 +55,27 @@ pub enum FrameEvent {
     Bell,
     Title(String),
     Pwd(String),
-    PromptContinuation { marker: Option<u32> },
-    PromptStart { marker: Option<u32> },
-    PromptEnd { block_input: bool, marker: Option<u32> },
-    EndOfInput { command: String, marker: Option<u32> },
-    EndOfCommand { exit_code: Option<i32>, marker: Option<u32> },
-    Overflow { dropped: u64 },
+    PromptContinuation {
+        marker: Option<u32>,
+    },
+    PromptStart {
+        marker: Option<u32>,
+    },
+    PromptEnd {
+        block_input: bool,
+        marker: Option<u32>,
+    },
+    EndOfInput {
+        command: String,
+        marker: Option<u32>,
+    },
+    EndOfCommand {
+        exit_code: Option<i32>,
+        marker: Option<u32>,
+    },
+    Overflow {
+        dropped: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -938,7 +953,10 @@ mod tests {
         bad_tag[len - 2] = 1;
         bad_tag[len - 1] = 0;
         bad_tag.push(99);
-        assert_eq!(decode_metadata(&bad_tag), Err(MetaError::UnknownEventTag(99)));
+        assert_eq!(
+            decode_metadata(&bad_tag),
+            Err(MetaError::UnknownEventTag(99))
+        );
     }
 
     #[test]
@@ -965,7 +983,10 @@ mod tests {
             json!({"type": "end-of-command", "exitCode": null, "marker": 13})
         );
         assert!(parsed["events"][9].get("marker").is_none());
-        assert_eq!(parsed["events"][10], json!({"type": "overflow", "dropped": 42}));
+        assert_eq!(
+            parsed["events"][10],
+            json!({"type": "overflow", "dropped": 42})
+        );
     }
 
     #[test]

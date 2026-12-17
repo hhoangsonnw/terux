@@ -10,7 +10,10 @@ fn disallowed_anchor_chars() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[^\p{L}\p{M}\p{N}_\s-]").expect("valid heading anchor regex"))
 }
 
-fn text_of(node: &HastNode, out: &mut String) {
+fn text_of(node: &HastNode, out: &mut String, depth: usize) {
+    if depth > crate::MAX_TREE_DEPTH {
+        return;
+    }
     match node {
         HastNode::Text { value } => out.push_str(value),
         HastNode::Element {
@@ -24,13 +27,13 @@ fn text_of(node: &HastNode, out: &mut String) {
                 }
             } else {
                 for child in children {
-                    text_of(child, out);
+                    text_of(child, out, depth + 1);
                 }
             }
         }
         HastNode::Root { children } => {
             for child in children {
-                text_of(child, out);
+                text_of(child, out, depth + 1);
             }
         }
     }
@@ -44,14 +47,22 @@ fn is_heading(tag_name: &str) -> bool {
 pub fn apply_heading_anchors(root: &mut HastNode) {
     let mut used = HashSet::new();
     let mut next_suffix = HashMap::new();
-    visit(root, &mut used, &mut next_suffix);
+    visit(root, &mut used, &mut next_suffix, 0);
 }
 
-fn visit(node: &mut HastNode, used: &mut HashSet<String>, next_suffix: &mut HashMap<String, usize>) {
+fn visit(
+    node: &mut HastNode,
+    used: &mut HashSet<String>,
+    next_suffix: &mut HashMap<String, usize>,
+    depth: usize,
+) {
+    if depth > crate::MAX_TREE_DEPTH {
+        return;
+    }
     match node {
         HastNode::Root { children } => {
             for child in children {
-                visit(child, used, next_suffix);
+                visit(child, used, next_suffix, depth + 1);
             }
         }
         HastNode::Element {
@@ -62,7 +73,7 @@ fn visit(node: &mut HastNode, used: &mut HashSet<String>, next_suffix: &mut Hash
             if is_heading(tag_name) {
                 let mut raw = String::new();
                 for child in children.iter() {
-                    text_of(child, &mut raw);
+                    text_of(child, &mut raw, depth + 1);
                 }
                 let lowered = raw.trim().to_lowercase();
                 let cleaned = disallowed_anchor_chars().replace_all(&lowered, "");
@@ -79,11 +90,14 @@ fn visit(node: &mut HastNode, used: &mut HashSet<String>, next_suffix: &mut Hash
                     }
                     next_suffix.insert(base, suffix);
                     used.insert(slug.clone());
-                    properties.insert("dataMarkdownHeading".to_string(), HastProperty::String(slug));
+                    properties.insert(
+                        "dataMarkdownHeading".to_string(),
+                        HastProperty::String(slug),
+                    );
                 }
             }
             for child in children {
-                visit(child, used, next_suffix);
+                visit(child, used, next_suffix, depth + 1);
             }
         }
         HastNode::Text { .. } => {}

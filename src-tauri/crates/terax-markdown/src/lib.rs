@@ -14,6 +14,8 @@ use serde::Serialize;
 use crate::anchors::apply_heading_anchors;
 use crate::sanitize::{coalesce_text, is_safe_protocol, sanitize_html};
 
+pub(crate) const MAX_TREE_DEPTH: usize = 128;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(untagged)]
@@ -72,6 +74,7 @@ pub fn parse_markdown(input: &str) -> HastNode {
     } else {
         events_to_hast(&events, &defined_footnotes)
     };
+    linkify_hast(&mut root, 0);
     apply_heading_anchors(&mut root);
     root
 }
@@ -124,9 +127,25 @@ enum TextSegment<'a> {
 fn autolink_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:https?://[^\s<>\[\]()]+(?:\([^\s<>]*\)|[^\s<>])?|www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+[^\s<>]*|[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+)")
+        Regex::new(r"(?i)(?:https?://[a-z0-9][^\s<>]*|www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+[^\s<>]*|[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+)")
             .expect("valid autolink regex")
     })
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn has_valid_http_host(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return true;
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    !host.is_empty() && host.chars().any(|c| c.is_ascii_alphanumeric())
 }
 
 fn trim_autolink_trailing(raw: &str) -> &str {
@@ -137,7 +156,8 @@ fn trim_autolink_trailing(raw: &str) -> &str {
             break;
         };
         let strip = matches!(last, '.' | ',' | ':' | ';' | '?' | '!' | '*' | '_' | '~')
-            || (last == ')' && slice.matches(')').count() > slice.matches('(').count());
+            || (last == ')' && slice.matches(')').count() > slice.matches('(').count())
+            || (last == ']' && slice.matches(']').count() > slice.matches('[').count());
         if !strip {
             break;
         }
@@ -148,7 +168,7 @@ fn trim_autolink_trailing(raw: &str) -> &str {
 
 fn split_autolinks(text: &str) -> Vec<TextSegment<'_>> {
     // Skip regex work when no candidate markers exist.
-    if !text.contains("://") && !text.contains("www.") && !text.contains('@') {
+    if !text.contains("://") && !contains_ascii_ci(text, b"www.") && !text.contains('@') {
         return vec![TextSegment::Plain(text)];
     }
 
@@ -166,17 +186,20 @@ fn split_autolinks(text: &str) -> Vec<TextSegment<'_>> {
         if trimmed.is_empty() {
             continue;
         }
-        if start > cursor {
-            segments.push(TextSegment::Plain(&text[cursor..start]));
-        }
         let lower = trimmed.to_ascii_lowercase();
         let href = if lower.starts_with("http://") || lower.starts_with("https://") {
+            if !has_valid_http_host(trimmed) {
+                continue;
+            }
             trimmed.to_string()
         } else if lower.starts_with("www.") {
             format!("http://{trimmed}")
         } else {
             format!("mailto:{trimmed}")
         };
+        if start > cursor {
+            segments.push(TextSegment::Plain(&text[cursor..start]));
+        }
         segments.push(TextSegment::Link {
             display: trimmed,
             href,
@@ -192,6 +215,62 @@ fn split_autolinks(text: &str) -> Vec<TextSegment<'_>> {
     segments
 }
 
+fn linkify_hast(node: &mut HastNode, depth: usize) {
+    if depth > MAX_TREE_DEPTH {
+        return;
+    }
+    let children = match node {
+        HastNode::Root { children } => children,
+        HastNode::Element {
+            tag_name, children, ..
+        } => {
+            if matches!(tag_name.as_str(), "a" | "code" | "pre") {
+                return;
+            }
+            children
+        }
+        HastNode::Text { .. } => return,
+    };
+
+    let old_children = std::mem::take(children);
+    let mut next_children = Vec::with_capacity(old_children.len());
+    for mut child in old_children {
+        match &child {
+            HastNode::Text { value } => {
+                for seg in split_autolinks(value) {
+                    match seg {
+                        TextSegment::Plain(plain) => {
+                            if !plain.is_empty() {
+                                next_children.push(HastNode::Text {
+                                    value: plain.to_string(),
+                                });
+                            }
+                        }
+                        TextSegment::Link { display, href } => {
+                            let mut props = BTreeMap::new();
+                            if is_safe_protocol("href", &href) {
+                                props.insert("href".to_string(), HastProperty::String(href));
+                            }
+                            next_children.push(elem(
+                                "a",
+                                props,
+                                vec![HastNode::Text {
+                                    value: display.to_string(),
+                                }],
+                            ));
+                        }
+                    }
+                }
+            }
+            HastNode::Element { .. } | HastNode::Root { .. } => {
+                linkify_hast(&mut child, depth + 1);
+                next_children.push(child);
+            }
+        }
+    }
+    *children = next_children;
+}
+
 fn elem(
     tag_name: &str,
     properties: BTreeMap<String, HastProperty>,
@@ -204,12 +283,18 @@ fn elem(
     }
 }
 
+struct ImageCapture {
+    src: String,
+    title: String,
+    alt: String,
+    depth: usize,
+}
+
 struct ContainerFrame {
     node: HastNode,
     is_table_head: bool,
     table_alignments: Vec<Alignment>,
     table_col: usize,
-    in_tbody: bool,
     is_task_list: bool,
     is_task_item: bool,
     code_lang: Option<String>,
@@ -223,7 +308,6 @@ impl ContainerFrame {
             is_table_head: false,
             table_alignments: Vec::new(),
             table_col: 0,
-            in_tbody: false,
             is_task_list: false,
             is_task_item: false,
             code_lang: None,
@@ -260,6 +344,12 @@ fn register_footnote(
     num
 }
 
+fn top_tag_is(stack: &[ContainerFrame], expected: &str) -> bool {
+    stack.last().is_some_and(
+        |frame| matches!(&frame.node, HastNode::Element { tag_name, .. } if tag_name == expected),
+    )
+}
+
 fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> HastNode {
     let mut stack = vec![ContainerFrame {
         node: HastNode::Root {
@@ -268,169 +358,210 @@ fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
         is_table_head: false,
         table_alignments: Vec::new(),
         table_col: 0,
-        in_tbody: false,
         is_task_list: false,
         is_task_item: false,
         code_lang: None,
         footnote_label: None,
     }];
 
-    let mut image_capture: Option<(String, String, String)> = None;
-    let mut link_depth = 0usize;
+    let mut image_capture: Option<ImageCapture> = None;
+    let mut skipped_depth = 0usize;
     let mut footnote_order = Vec::new();
     let mut footnote_numbers = HashMap::new();
     let mut footnote_defs: HashMap<String, Vec<HastNode>> = HashMap::new();
 
     for event in events {
-        if let Some((src, title, mut alt)) = image_capture.take() {
+        if let Some(mut cap) = image_capture.take() {
             match event {
+                Event::Start(Tag::Image { .. }) => {
+                    cap.depth += 1;
+                    image_capture = Some(cap);
+                }
                 Event::End(TagEnd::Image) => {
-                    let mut props = BTreeMap::new();
-                    props.insert("alt".to_string(), HastProperty::String(alt));
-                    if is_safe_protocol("src", &src) {
-                        props.insert("src".to_string(), HastProperty::String(src));
-                    }
-                    if !title.is_empty() {
-                        props.insert("title".to_string(), HastProperty::String(title));
-                    }
-                    if let Some(top) = stack.last_mut() {
-                        top.push_child(elem("img", props, Vec::new()));
+                    cap.depth -= 1;
+                    if cap.depth == 0 {
+                        let mut props = BTreeMap::new();
+                        props.insert("alt".to_string(), HastProperty::String(cap.alt));
+                        if is_safe_protocol("src", &cap.src) {
+                            props.insert("src".to_string(), HastProperty::String(cap.src));
+                        }
+                        if !cap.title.is_empty() {
+                            props.insert("title".to_string(), HastProperty::String(cap.title));
+                        }
+                        if let Some(top) = stack.last_mut() {
+                            top.push_child(elem("img", props, Vec::new()));
+                        }
+                    } else {
+                        image_capture = Some(cap);
                     }
                 }
                 Event::Text(t) | Event::Code(t) => {
-                    alt.push_str(t.as_ref());
-                    image_capture = Some((src, title, alt));
+                    cap.alt.push_str(t.as_ref());
+                    image_capture = Some(cap);
                 }
                 Event::SoftBreak | Event::HardBreak => {
-                    alt.push(' ');
-                    image_capture = Some((src, title, alt));
+                    cap.alt.push(' ');
+                    image_capture = Some(cap);
                 }
                 _ => {
-                    image_capture = Some((src, title, alt));
+                    image_capture = Some(cap);
                 }
             }
             continue;
         }
 
-        match event {
-            Event::Start(tag) => match tag {
-                Tag::Paragraph => stack.push(ContainerFrame::element("p", BTreeMap::new())),
-                Tag::Heading { level, .. } => {
-                    stack.push(ContainerFrame::element(heading_tag(*level), BTreeMap::new()));
-                }
-                Tag::BlockQuote(_) => {
-                    stack.push(ContainerFrame::element("blockquote", BTreeMap::new()));
-                }
-                Tag::CodeBlock(kind) => {
-                    let mut frame = ContainerFrame::element("pre", BTreeMap::new());
-                    frame.code_lang = code_block_language(kind);
-                    stack.push(frame);
-                }
-                Tag::List(start) => {
-                    let tag_name = if start.is_some() { "ol" } else { "ul" };
-                    let mut props = BTreeMap::new();
-                    if let Some(num) = start.filter(|&n| n != 1) {
-                        if let Ok(num_i64) = i64::try_from(num) {
-                            props.insert("start".to_string(), HastProperty::Number(num_i64));
-                        }
+        if skipped_depth > 0 {
+            match event {
+                Event::Start(_) => skipped_depth += 1,
+                Event::End(_) => skipped_depth -= 1,
+                Event::Text(t) | Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => {
+                    if let Some(top) = stack.last_mut() {
+                        top.push_child(HastNode::Text {
+                            value: t.as_ref().to_string(),
+                        });
                     }
-                    stack.push(ContainerFrame::element(tag_name, props));
                 }
-                Tag::Item => stack.push(ContainerFrame::element("li", BTreeMap::new())),
-                Tag::FootnoteDefinition(label) => {
-                    let mut frame = ContainerFrame::element("li", BTreeMap::new());
-                    frame.footnote_label = Some(label.as_ref().to_string());
-                    stack.push(frame);
+                Event::SoftBreak => {
+                    if let Some(top) = stack.last_mut() {
+                        top.push_child(HastNode::Text {
+                            value: "\n".to_string(),
+                        });
+                    }
                 }
-                Tag::Table(alignments) => {
-                    let mut frame = ContainerFrame::element("table", BTreeMap::new());
-                    frame.table_alignments = alignments.clone();
-                    stack.push(frame);
+                _ => {}
+            }
+            continue;
+        }
+
+        match event {
+            Event::Start(tag) => {
+                if !matches!(tag, Tag::Image { .. }) && stack.len() >= MAX_TREE_DEPTH {
+                    skipped_depth = 1;
+                    continue;
                 }
-                Tag::TableHead => {
-                    stack.push(ContainerFrame::element("thead", BTreeMap::new()));
-                    let mut tr = ContainerFrame::element("tr", BTreeMap::new());
-                    tr.is_table_head = true;
-                    stack.push(tr);
-                }
-                Tag::TableRow => {
-                    if let Some(table_frame) = stack.last_mut() {
-                        if !table_frame.in_tbody {
-                            table_frame.in_tbody = true;
+                match tag {
+                    Tag::Paragraph => stack.push(ContainerFrame::element("p", BTreeMap::new())),
+                    Tag::Heading { level, .. } => {
+                        stack.push(ContainerFrame::element(
+                            heading_tag(*level),
+                            BTreeMap::new(),
+                        ));
+                    }
+                    Tag::BlockQuote(_) => {
+                        stack.push(ContainerFrame::element("blockquote", BTreeMap::new()));
+                    }
+                    Tag::CodeBlock(kind) => {
+                        let mut frame = ContainerFrame::element("pre", BTreeMap::new());
+                        frame.code_lang = code_block_language(kind);
+                        stack.push(frame);
+                    }
+                    Tag::List(start) => {
+                        let tag_name = if start.is_some() { "ol" } else { "ul" };
+                        let mut props = BTreeMap::new();
+                        if let Some(num) = start.filter(|&n| n != 1) {
+                            if let Ok(num_i64) = i64::try_from(num) {
+                                props.insert("start".to_string(), HastProperty::Number(num_i64));
+                            }
+                        }
+                        stack.push(ContainerFrame::element(tag_name, props));
+                    }
+                    Tag::Item => stack.push(ContainerFrame::element("li", BTreeMap::new())),
+                    Tag::FootnoteDefinition(label) => {
+                        let mut frame = ContainerFrame::element("li", BTreeMap::new());
+                        frame.footnote_label = Some(label.as_ref().to_string());
+                        stack.push(frame);
+                    }
+                    Tag::Table(alignments) => {
+                        let mut frame = ContainerFrame::element("table", BTreeMap::new());
+                        frame.table_alignments = alignments.clone();
+                        stack.push(frame);
+                    }
+                    Tag::TableHead => {
+                        stack.push(ContainerFrame::element("thead", BTreeMap::new()));
+                        let mut tr = ContainerFrame::element("tr", BTreeMap::new());
+                        tr.is_table_head = true;
+                        stack.push(tr);
+                    }
+                    Tag::TableRow => {
+                        if !top_tag_is(&stack, "tbody") {
                             stack.push(ContainerFrame::element("tbody", BTreeMap::new()));
                         }
+                        stack.push(ContainerFrame::element("tr", BTreeMap::new()));
                     }
-                    stack.push(ContainerFrame::element("tr", BTreeMap::new()));
-                }
-                Tag::TableCell => {
-                    let mut props = BTreeMap::new();
-                    let mut is_head = false;
-                    let mut align = None;
-                    for frame in stack.iter().rev() {
-                        if frame.is_table_head {
-                            is_head = true;
-                        }
-                        if !frame.table_alignments.is_empty() {
-                            if let Some(a) = frame.table_alignments.get(frame.table_col).copied() {
-                                align = alignment_name(a);
+                    Tag::TableCell => {
+                        let mut props = BTreeMap::new();
+                        let mut is_head = false;
+                        let mut align = None;
+                        for frame in stack.iter().rev() {
+                            if frame.is_table_head {
+                                is_head = true;
                             }
-                            break;
+                            if !frame.table_alignments.is_empty() {
+                                if let Some(a) =
+                                    frame.table_alignments.get(frame.table_col).copied()
+                                {
+                                    align = alignment_name(a);
+                                }
+                                break;
+                            }
                         }
-                    }
-                    for frame in stack.iter_mut().rev() {
-                        if !frame.table_alignments.is_empty() {
-                            frame.table_col += 1;
-                            break;
+                        for frame in stack.iter_mut().rev() {
+                            if !frame.table_alignments.is_empty() {
+                                frame.table_col += 1;
+                                break;
+                            }
                         }
+                        if let Some(a) = align {
+                            props.insert("align".to_string(), HastProperty::String(a.to_string()));
+                        }
+                        let cell_tag = if is_head { "th" } else { "td" };
+                        stack.push(ContainerFrame::element(cell_tag, props));
                     }
-                    if let Some(a) = align {
-                        props.insert("align".to_string(), HastProperty::String(a.to_string()));
+                    Tag::Emphasis => stack.push(ContainerFrame::element("em", BTreeMap::new())),
+                    Tag::Strong => stack.push(ContainerFrame::element("strong", BTreeMap::new())),
+                    Tag::Strikethrough => {
+                        stack.push(ContainerFrame::element("del", BTreeMap::new()))
                     }
-                    let cell_tag = if is_head { "th" } else { "td" };
-                    stack.push(ContainerFrame::element(cell_tag, props));
-                }
-                Tag::Emphasis => stack.push(ContainerFrame::element("em", BTreeMap::new())),
-                Tag::Strong => stack.push(ContainerFrame::element("strong", BTreeMap::new())),
-                Tag::Strikethrough => stack.push(ContainerFrame::element("del", BTreeMap::new())),
-                Tag::Superscript => stack.push(ContainerFrame::element("sup", BTreeMap::new())),
-                Tag::Subscript => stack.push(ContainerFrame::element("sub", BTreeMap::new())),
-                Tag::Link {
-                    link_type,
-                    dest_url,
-                    title,
-                    ..
-                } => {
-                    link_depth += 1;
-                    let mut props = BTreeMap::new();
-                    let href = link_href(*link_type, dest_url.as_ref());
-                    if is_safe_protocol("href", &href) {
-                        props.insert("href".to_string(), HastProperty::String(href));
+                    Tag::Superscript => stack.push(ContainerFrame::element("sup", BTreeMap::new())),
+                    Tag::Subscript => stack.push(ContainerFrame::element("sub", BTreeMap::new())),
+                    Tag::Link {
+                        link_type,
+                        dest_url,
+                        title,
+                        ..
+                    } => {
+                        let mut props = BTreeMap::new();
+                        let href = link_href(*link_type, dest_url.as_ref());
+                        if is_safe_protocol("href", &href) {
+                            props.insert("href".to_string(), HastProperty::String(href));
+                        }
+                        if !title.is_empty() {
+                            props.insert(
+                                "title".to_string(),
+                                HastProperty::String(title.as_ref().to_string()),
+                            );
+                        }
+                        stack.push(ContainerFrame::element("a", props));
                     }
-                    if !title.is_empty() {
-                        props.insert(
-                            "title".to_string(),
-                            HastProperty::String(title.as_ref().to_string()),
-                        );
+                    Tag::Image {
+                        dest_url, title, ..
+                    } => {
+                        image_capture = Some(ImageCapture {
+                            src: dest_url.as_ref().to_string(),
+                            title: title.as_ref().to_string(),
+                            alt: String::new(),
+                            depth: 1,
+                        });
                     }
-                    stack.push(ContainerFrame::element("a", props));
+                    Tag::HtmlBlock
+                    | Tag::MetadataBlock(_)
+                    | Tag::DefinitionList
+                    | Tag::DefinitionListTitle
+                    | Tag::DefinitionListDefinition => {
+                        stack.push(ContainerFrame::element("div", BTreeMap::new()));
+                    }
                 }
-                Tag::Image {
-                    dest_url, title, ..
-                } => {
-                    image_capture = Some((
-                        dest_url.as_ref().to_string(),
-                        title.as_ref().to_string(),
-                        String::new(),
-                    ));
-                }
-                Tag::HtmlBlock
-                | Tag::MetadataBlock(_)
-                | Tag::DefinitionList
-                | Tag::DefinitionListTitle
-                | Tag::DefinitionListDefinition => {
-                    stack.push(ContainerFrame::element("div", BTreeMap::new()));
-                }
-            },
+            }
             Event::End(tag_end) => match tag_end {
                 TagEnd::CodeBlock => {
                     if let Some(mut pre_frame) = stack.pop() {
@@ -479,13 +610,7 @@ fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                     }
                 }
                 TagEnd::Table => {
-                    let close_tbody = stack.last().is_some_and(|frame| {
-                        matches!(
-                            &frame.node,
-                            HastNode::Element { tag_name, .. } if tag_name == "tbody"
-                        )
-                    });
-                    if close_tbody {
+                    if top_tag_is(&stack, "tbody") {
                         if let Some(tbody_frame) = stack.pop() {
                             if let Some(table_frame) = stack.last_mut() {
                                 table_frame.push_child(tbody_frame.node);
@@ -542,7 +667,6 @@ fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                     }
                 }
                 TagEnd::Link => {
-                    link_depth = link_depth.saturating_sub(1);
                     if let Some(frame) = stack.pop() {
                         if let Some(parent) = stack.last_mut() {
                             parent.push_child(frame.node);
@@ -564,39 +688,10 @@ fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                 }
             },
             Event::Text(text) => {
-                let inside_code_block = stack.last().is_some_and(|frame| {
-                    matches!(
-                        &frame.node,
-                        HastNode::Element { tag_name, .. } if tag_name == "pre"
-                    )
-                });
                 if let Some(top) = stack.last_mut() {
-                    if inside_code_block || link_depth > 0 {
-                        top.push_child(HastNode::Text {
-                            value: text.as_ref().to_string(),
-                        });
-                    } else {
-                        for seg in split_autolinks(text.as_ref()) {
-                            match seg {
-                                TextSegment::Plain(plain) => {
-                                    top.push_child(HastNode::Text {
-                                        value: plain.to_string(),
-                                    });
-                                }
-                                TextSegment::Link { display, href } => {
-                                    let mut props = BTreeMap::new();
-                                    props.insert("href".to_string(), HastProperty::String(href));
-                                    top.push_child(elem(
-                                        "a",
-                                        props,
-                                        vec![HastNode::Text {
-                                            value: display.to_string(),
-                                        }],
-                                    ));
-                                }
-                            }
-                        }
-                    }
+                    top.push_child(HastNode::Text {
+                        value: text.as_ref().to_string(),
+                    });
                 }
             }
             Event::Code(code) => {
@@ -629,7 +724,10 @@ fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
             }
             Event::TaskListMarker(checked) => {
                 let mut props = BTreeMap::new();
-                props.insert("type".to_string(), HastProperty::String("checkbox".to_string()));
+                props.insert(
+                    "type".to_string(),
+                    HastProperty::String("checkbox".to_string()),
+                );
                 props.insert("disabled".to_string(), HastProperty::Bool(true));
                 if *checked {
                     props.insert("checked".to_string(), HastProperty::Bool(true));
@@ -659,11 +757,21 @@ fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                     }
                     continue;
                 }
-                let num = register_footnote(label.as_ref(), &mut footnote_order, &mut footnote_numbers);
+                let num =
+                    register_footnote(label.as_ref(), &mut footnote_order, &mut footnote_numbers);
                 let mut a_props = BTreeMap::new();
-                a_props.insert("href".to_string(), HastProperty::String(format!("#fn-{label}")));
-                a_props.insert("id".to_string(), HastProperty::String(format!("fnref-{label}")));
-                a_props.insert("dataFootnoteRef".to_string(), HastProperty::String(String::new()));
+                a_props.insert(
+                    "href".to_string(),
+                    HastProperty::String(format!("#fn-{label}")),
+                );
+                a_props.insert(
+                    "id".to_string(),
+                    HastProperty::String(format!("fnref-{label}")),
+                );
+                a_props.insert(
+                    "dataFootnoteRef".to_string(),
+                    HastProperty::String(String::new()),
+                );
                 let anchor = elem(
                     "a",
                     a_props,
@@ -719,9 +827,7 @@ fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                 }],
             );
             if let Some(HastNode::Element {
-                tag_name,
-                children,
-                ..
+                tag_name, children, ..
             }) = body.last_mut()
             {
                 if tag_name == "p" {
@@ -736,7 +842,10 @@ fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                 body.push(backref);
             }
             let mut li_props = BTreeMap::new();
-            li_props.insert("id".to_string(), HastProperty::String(format!("fn-{label}")));
+            li_props.insert(
+                "id".to_string(),
+                HastProperty::String(format!("fn-{label}")),
+            );
             items.push(elem("li", li_props, body));
         }
 
@@ -745,7 +854,10 @@ fn events_to_hast(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
             "className".to_string(),
             HastProperty::List(vec!["sr-only".to_string()]),
         );
-        h2_props.insert("id".to_string(), HastProperty::String("footnote-label".to_string()));
+        h2_props.insert(
+            "id".to_string(),
+            HastProperty::String("footnote-label".to_string()),
+        );
         let heading = elem(
             "h2",
             h2_props,
@@ -786,14 +898,12 @@ fn push_escaped_html(out: &mut String, s: &str) {
 
 fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> String {
     let mut out = String::new();
-    let mut in_code_block = false;
-    let mut link_depth = 0usize;
     let mut table_alignments: Vec<Alignment> = Vec::new();
     let mut table_head = false;
     let mut tbody_open = false;
     let mut table_col = 0usize;
     let mut list_stack: Vec<&'static str> = Vec::new();
-    let mut image_capture: Option<(String, String, String)> = None;
+    let mut image_capture: Option<ImageCapture> = None;
     let mut in_footnote_def = false;
     let mut footnote_buf = String::new();
     let mut current_fn_label: Option<String> = None;
@@ -803,29 +913,42 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
     let mut skip_metadata = false;
 
     for event in events {
-        if let Some((src, title, mut alt)) = image_capture.take() {
+        if let Some(mut cap) = image_capture.take() {
             match event {
+                Event::Start(Tag::Image { .. }) => {
+                    cap.depth += 1;
+                    image_capture = Some(cap);
+                }
                 Event::End(TagEnd::Image) => {
-                    let dst = if in_footnote_def { &mut footnote_buf } else { &mut out };
-                    dst.push_str("<img src=\"");
-                    push_escaped_html(dst, &src);
-                    dst.push_str("\" alt=\"");
-                    push_escaped_html(dst, &alt);
-                    if !title.is_empty() {
-                        dst.push_str("\" title=\"");
-                        push_escaped_html(dst, &title);
+                    cap.depth -= 1;
+                    if cap.depth == 0 {
+                        let dst = if in_footnote_def {
+                            &mut footnote_buf
+                        } else {
+                            &mut out
+                        };
+                        dst.push_str("<img src=\"");
+                        push_escaped_html(dst, &cap.src);
+                        dst.push_str("\" alt=\"");
+                        push_escaped_html(dst, &cap.alt);
+                        if !cap.title.is_empty() {
+                            dst.push_str("\" title=\"");
+                            push_escaped_html(dst, &cap.title);
+                        }
+                        dst.push_str("\">");
+                    } else {
+                        image_capture = Some(cap);
                     }
-                    dst.push_str("\">");
                 }
                 Event::Text(t) | Event::Code(t) => {
-                    alt.push_str(t.as_ref());
-                    image_capture = Some((src, title, alt));
+                    cap.alt.push_str(t.as_ref());
+                    image_capture = Some(cap);
                 }
                 Event::SoftBreak | Event::HardBreak => {
-                    alt.push(' ');
-                    image_capture = Some((src, title, alt));
+                    cap.alt.push(' ');
+                    image_capture = Some(cap);
                 }
-                _ => image_capture = Some((src, title, alt)),
+                _ => image_capture = Some(cap),
             }
             continue;
         }
@@ -852,7 +975,6 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                 }
                 Tag::BlockQuote(_) => buf.push_str("<blockquote>"),
                 Tag::CodeBlock(kind) => {
-                    in_code_block = true;
                     buf.push_str("<pre><code");
                     if let Some(lang) = code_block_language(kind) {
                         buf.push_str(" class=\"language-");
@@ -904,7 +1026,11 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                     let cell_tag = if table_head { "th" } else { "td" };
                     buf.push('<');
                     buf.push_str(cell_tag);
-                    if let Some(align) = table_alignments.get(table_col).copied().and_then(alignment_name) {
+                    if let Some(align) = table_alignments
+                        .get(table_col)
+                        .copied()
+                        .and_then(alignment_name)
+                    {
                         let _ = write!(buf, " align=\"{align}\"");
                     }
                     buf.push('>');
@@ -921,7 +1047,6 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                     title,
                     ..
                 } => {
-                    link_depth += 1;
                     buf.push_str("<a href=\"");
                     push_escaped_html(buf, &link_href(*link_type, dest_url.as_ref()));
                     if !title.is_empty() {
@@ -933,11 +1058,12 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                 Tag::Image {
                     dest_url, title, ..
                 } => {
-                    image_capture = Some((
-                        dest_url.as_ref().to_string(),
-                        title.as_ref().to_string(),
-                        String::new(),
-                    ));
+                    image_capture = Some(ImageCapture {
+                        src: dest_url.as_ref().to_string(),
+                        title: title.as_ref().to_string(),
+                        alt: String::new(),
+                        depth: 1,
+                    });
                 }
                 Tag::MetadataBlock(_) => {
                     skip_metadata = true;
@@ -955,7 +1081,6 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                 }
                 TagEnd::BlockQuote(_) => buf.push_str("</blockquote>"),
                 TagEnd::CodeBlock => {
-                    in_code_block = false;
                     buf.push_str("</code></pre>");
                 }
                 TagEnd::List(_) => {
@@ -995,7 +1120,6 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                 TagEnd::Superscript => buf.push_str("</sup>"),
                 TagEnd::Subscript => buf.push_str("</sub>"),
                 TagEnd::Link => {
-                    link_depth = link_depth.saturating_sub(1);
                     buf.push_str("</a>");
                 }
                 TagEnd::HtmlBlock
@@ -1006,22 +1130,7 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
                 | TagEnd::DefinitionListDefinition => {}
             },
             Event::Text(text) => {
-                if in_code_block || link_depth > 0 {
-                    push_escaped_html(buf, text.as_ref());
-                } else {
-                    for seg in split_autolinks(text.as_ref()) {
-                        match seg {
-                            TextSegment::Plain(plain) => push_escaped_html(buf, plain),
-                            TextSegment::Link { display, href } => {
-                                buf.push_str("<a href=\"");
-                                push_escaped_html(buf, &href);
-                                buf.push_str("\">");
-                                push_escaped_html(buf, display);
-                                buf.push_str("</a>");
-                            }
-                        }
-                    }
-                }
+                push_escaped_html(buf, text.as_ref());
             }
             Event::Code(code) => {
                 buf.push_str("<code>");
@@ -1043,10 +1152,13 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
             }
             Event::FootnoteReference(label) => {
                 if !defined_footnotes.contains(label.as_ref()) {
-                    let _ = write!(buf, "[^{label}]");
+                    buf.push_str("[^");
+                    push_escaped_html(buf, label.as_ref());
+                    buf.push(']');
                     continue;
                 }
-                let num = register_footnote(label.as_ref(), &mut footnote_order, &mut footnote_numbers);
+                let num =
+                    register_footnote(label.as_ref(), &mut footnote_order, &mut footnote_numbers);
                 buf.push_str("<sup><a href=\"#fn-");
                 push_escaped_html(buf, label.as_ref());
                 buf.push_str("\" id=\"fnref-");
@@ -1071,7 +1183,9 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
             }
             out.push_str(" <a href=\"#fnref-");
             push_escaped_html(&mut out, &label);
-            out.push_str("\" data-footnote-backref=\"\" class=\"data-footnote-backref\">\u{21a9}</a></li>");
+            out.push_str(
+                "\" data-footnote-backref=\"\" class=\"data-footnote-backref\">\u{21a9}</a></li>",
+            );
         }
         out.push_str("</ol></section>");
     }
@@ -1083,7 +1197,11 @@ fn events_to_html(events: &[Event<'_>], defined_footnotes: &HashSet<String>) -> 
 mod tests {
     use super::*;
 
-    fn find_all<'a>(node: &'a HastNode, pred: &dyn Fn(&HastNode) -> bool, out: &mut Vec<&'a HastNode>) {
+    fn find_all<'a>(
+        node: &'a HastNode,
+        pred: &dyn Fn(&HastNode) -> bool,
+        out: &mut Vec<&'a HastNode>,
+    ) {
         if pred(node) {
             out.push(node);
         }
@@ -1236,7 +1354,10 @@ mod tests {
         assert_eq!(anchors.len(), 3);
         for a in anchors {
             if let HastNode::Element { properties, .. } = a {
-                assert!(!properties.contains_key("href"), "expected href stripped: {properties:?}");
+                assert!(
+                    !properties.contains_key("href"),
+                    "expected href stripped: {properties:?}"
+                );
             }
         }
 
@@ -1281,7 +1402,9 @@ mod tests {
         let actual: Vec<_> = slugs
             .into_iter()
             .filter_map(|n| match n {
-                HastNode::Element { properties, .. } => properties.get("dataMarkdownHeading").cloned(),
+                HastNode::Element { properties, .. } => {
+                    properties.get("dataMarkdownHeading").cloned()
+                }
                 _ => None,
             })
             .collect();
@@ -1341,5 +1464,203 @@ mod tests {
                 children: Vec::new()
             }
         );
+    }
+
+    #[test]
+    fn multi_row_pure_gfm_table_preserves_rows_and_trailing_content() {
+        let md = "| A | B |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n\n# After";
+        let tree = parse_markdown(md);
+        let mut tables = Vec::new();
+        find_all(
+            &tree,
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "table"),
+            &mut tables,
+        );
+        assert_eq!(tables.len(), 1);
+        let mut tbodies = Vec::new();
+        find_all(
+            tables[0],
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "tbody"),
+            &mut tbodies,
+        );
+        assert_eq!(tbodies.len(), 1);
+        let mut rows = Vec::new();
+        find_all(
+            tbodies[0],
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "tr"),
+            &mut rows,
+        );
+        assert_eq!(rows.len(), 3);
+
+        let mut headings = Vec::new();
+        find_all(
+            &tree,
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "h1"),
+            &mut headings,
+        );
+        assert_eq!(headings.len(), 1);
+        assert_eq!(text_content(headings[0]), "After");
+    }
+
+    #[test]
+    fn handles_spaces_in_relative_urls_and_srcset_protocol_checks() {
+        let md = concat!(
+            "[guide](<Other guide.md#part-2>)\n\n",
+            "![diagram](<my diagram.png>)\n\n",
+            "<a href=\"my docs/readme.md\">docs</a>\n\n",
+            "<a href=\"java\tscript:alert(1)\">tab-xss</a>\n\n",
+            "<picture><source srcset=\"javascript:alert(1) 1x\"><source srcset=\"/good.png 1x\"></picture>\n",
+        );
+        let tree = parse_markdown(md);
+
+        let mut hrefs = Vec::new();
+        find_all(
+            &tree,
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "a"),
+            &mut hrefs,
+        );
+        let actual_hrefs: Vec<_> = hrefs
+            .into_iter()
+            .map(|n| match n {
+                HastNode::Element { properties, .. } => properties.get("href").cloned(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actual_hrefs,
+            vec![
+                Some(HastProperty::String("Other guide.md#part-2".into())),
+                Some(HastProperty::String("my docs/readme.md".into())),
+                None,
+            ]
+        );
+
+        let mut imgs = Vec::new();
+        find_all(
+            &tree,
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "img"),
+            &mut imgs,
+        );
+        assert_eq!(imgs.len(), 1);
+        if let HastNode::Element { properties, .. } = imgs[0] {
+            assert_eq!(
+                properties.get("src"),
+                Some(&HastProperty::String("my diagram.png".into()))
+            );
+        }
+
+        let mut sources = Vec::new();
+        find_all(
+            &tree,
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "source"),
+            &mut sources,
+        );
+        assert_eq!(sources.len(), 2);
+        if let HastNode::Element { properties, .. } = sources[0] {
+            assert!(!properties.contains_key("srcSet"));
+        }
+        if let HastNode::Element { properties, .. } = sources[1] {
+            assert_eq!(
+                properties.get("srcSet"),
+                Some(&HastProperty::String("/good.png 1x".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn deeply_nested_html_and_markdown_do_not_overflow_stack() {
+        let deep_html = format!(
+            "{}hidden{}\n\ntrailing ok",
+            "<div>".repeat(10_000),
+            "</div>".repeat(10_000)
+        );
+        let tree = parse_markdown(&deep_html);
+        assert!(text_content(&tree).contains("trailing ok"));
+
+        let deep_quotes = format!("{}deep", "> ".repeat(500));
+        let quote_tree = parse_markdown(&deep_quotes);
+        assert!(text_content(&quote_tree).contains("deep"));
+    }
+
+    #[test]
+    fn escapes_undefined_footnotes_and_skips_raw_html_link_code_autolinks() {
+        let md = concat!(
+            "<!-- marker -->\n\n",
+            "Literal [^bad<img/src=./x.png]\n\n",
+            "<a href=\"https://other.com\">https://example.com</a>\n\n",
+            "<code>https://in-code.test</code> and <pre>https://in-pre.test</pre>\n",
+        );
+        let tree = parse_markdown(md);
+        let mut imgs = Vec::new();
+        find_all(
+            &tree,
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "img"),
+            &mut imgs,
+        );
+        assert!(imgs.is_empty());
+        let mut anchors = Vec::new();
+        find_all(
+            &tree,
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "a"),
+            &mut anchors,
+        );
+        assert_eq!(anchors.len(), 1);
+        if let HastNode::Element { properties, .. } = anchors[0] {
+            assert_eq!(
+                properties.get("href"),
+                Some(&HastProperty::String("https://other.com".into()))
+            );
+        }
+        assert!(text_content(&tree).contains("[^bad<img/src=./x.png]"));
+    }
+
+    #[test]
+    fn handles_nested_images_and_complex_autolinks() {
+        let md = concat!(
+            "![outer ![inner](b.png) tail](a.png)\n\n",
+            "Wiki https://en.wikipedia.org/wiki/Rust_(programming_language)/subpage and ",
+            "arr https://example.com/path[0]/foo and ",
+            "WWW.EXAMPLE.COM and nonlink http://.\n",
+        );
+        let tree = parse_markdown(md);
+        let mut imgs = Vec::new();
+        find_all(
+            &tree,
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "img"),
+            &mut imgs,
+        );
+        assert_eq!(imgs.len(), 1);
+        if let HastNode::Element { properties, .. } = imgs[0] {
+            assert_eq!(
+                properties.get("alt"),
+                Some(&HastProperty::String("outer inner tail".into()))
+            );
+        }
+
+        let mut hrefs = Vec::new();
+        find_all(
+            &tree,
+            &|n| matches!(n, HastNode::Element { tag_name, .. } if tag_name == "a"),
+            &mut hrefs,
+        );
+        let actual: Vec<_> = hrefs
+            .into_iter()
+            .filter_map(|n| match n {
+                HastNode::Element { properties, .. } => match properties.get("href") {
+                    Some(HastProperty::String(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)/subpage",
+                "https://example.com/path[0]/foo",
+                "http://WWW.EXAMPLE.COM",
+            ]
+        );
+        assert!(text_content(&tree).contains("http://."));
     }
 }

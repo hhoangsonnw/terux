@@ -9,22 +9,21 @@ import { renderMarkdown } from "../renderMarkdown";
 
 function resolveBenchBinary(): string {
   if (process.env.TERAX_MARKDOWN_BIN) return process.env.TERAX_MARKDOWN_BIN;
+  const binName =
+    process.platform === "win32" ? "bench_markdown.exe" : "bench_markdown";
   if (import.meta.url.startsWith("file:")) {
     return resolve(
       dirname(fileURLToPath(import.meta.url)),
-      "../../../../../src-tauri/target/release/examples/bench_markdown",
+      `../../../../../src-tauri/target/release/examples/${binName}`,
     );
   }
   const fromRoot = resolve(
     process.cwd(),
-    "src-tauri/target/release/examples/bench_markdown",
+    `src-tauri/target/release/examples/${binName}`,
   );
   return existsSync(fromRoot)
     ? fromRoot
-    : resolve(
-        process.cwd(),
-        "../src-tauri/target/release/examples/bench_markdown",
-      );
+    : resolve(process.cwd(), `../src-tauri/target/release/examples/${binName}`);
 }
 
 const markdownBin = resolveBenchBinary();
@@ -91,7 +90,20 @@ function headingAnchors(node: HastNode, out: string[] = []): string[] {
 describe.skipIf(!canRunNative)(
   "native terax-markdown equivalence with unified",
   () => {
-    it("matches GFM structure, task lists, aligned tables, code fences, and safe HTML", () => {
+    it("matches GFM structure, multi-row tables, task lists, code fences, and safe HTML", () => {
+      const pureTable = [
+        "| Key | Val |",
+        "| :--- | ---: |",
+        "| r1 | 10 |",
+        "| r2 | 20 |",
+        "| r3 | 30 |",
+        "",
+        "## After Table",
+      ].join("\n");
+      expect(renderToHtml(parseWithRust(pureTable))).toBe(
+        renderToHtml(parseMarkdown(pureTable)),
+      );
+
       const md = [
         "# Overview",
         "- [x] Finished",

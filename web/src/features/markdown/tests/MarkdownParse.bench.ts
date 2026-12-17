@@ -7,22 +7,21 @@ import { parseMarkdown } from "../markdownContent";
 
 function resolveBenchBinary(): string {
   if (process.env.TERAX_MARKDOWN_BIN) return process.env.TERAX_MARKDOWN_BIN;
+  const binName =
+    process.platform === "win32" ? "bench_markdown.exe" : "bench_markdown";
   if (import.meta.url.startsWith("file:")) {
     return resolve(
       dirname(fileURLToPath(import.meta.url)),
-      "../../../../../src-tauri/target/release/examples/bench_markdown",
+      `../../../../../src-tauri/target/release/examples/${binName}`,
     );
   }
   const fromRoot = resolve(
     process.cwd(),
-    "src-tauri/target/release/examples/bench_markdown",
+    `src-tauri/target/release/examples/${binName}`,
   );
   return existsSync(fromRoot)
     ? fromRoot
-    : resolve(
-        process.cwd(),
-        "../src-tauri/target/release/examples/bench_markdown",
-      );
+    : resolve(process.cwd(), `../src-tauri/target/release/examples/${binName}`);
 }
 
 const markdownBin = resolveBenchBinary();

@@ -53,7 +53,10 @@ impl GlyphRenderer {
     }
 
     pub fn render(&mut self, codepoint: u32, spec: SpriteSpec) -> Option<&[u8]> {
-        if spec.thickness == 0 || !is_eager_builtin_glyph(codepoint) {
+        if spec.thickness == 0
+            || spec.thickness > MAX_DIM as u32
+            || !is_eager_builtin_glyph(codepoint)
+        {
             return None;
         }
         if !self.mask.prepare(spec.width as usize, spec.height as usize) {
@@ -72,11 +75,14 @@ impl GlyphRenderer {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+compile_error!("terax-glyphs wasm assumes single-threaded linear memory");
+
 #[cfg(target_arch = "wasm32")]
 mod wasm_abi {
     use core::cell::UnsafeCell;
 
-    use crate::{GlyphRenderer, MAX_DIM, SpriteSpec, is_eager_builtin_glyph};
+    use crate::{GlyphRenderer, SpriteSpec};
 
     struct WasmState(UnsafeCell<GlyphRenderer>);
 
@@ -87,17 +93,8 @@ mod wasm_abi {
 
     #[no_mangle]
     pub extern "C" fn glyph_buf_ptr() -> *const u8 {
-        unsafe { (*WASM_RENDERER.0.get()).mask.data.as_ptr() }
-    }
-
-    #[no_mangle]
-    pub extern "C" fn glyph_max_dim() -> u32 {
-        MAX_DIM as u32
-    }
-
-    #[no_mangle]
-    pub extern "C" fn is_eager_builtin(codepoint: u32) -> u32 {
-        u32::from(is_eager_builtin_glyph(codepoint))
+        let renderer = WASM_RENDERER.0.get();
+        unsafe { core::ptr::addr_of!((*renderer).mask.data).cast::<u8>() }
     }
 
     #[no_mangle]
@@ -173,7 +170,18 @@ mod tests {
 
     #[test]
     fn core_math_matches_std_float_operations() {
-        for &x in &[-10.7, -1.5, -0.25, 0.0, 0.25, 0.5, 0.49999999999999994, 3.5, 127.999, 1024.0] {
+        for &x in &[
+            -10.7,
+            -1.5,
+            -0.25,
+            0.0,
+            0.25,
+            0.5,
+            0.49999999999999994,
+            3.5,
+            127.999,
+            1024.0,
+        ] {
             assert_eq!(crate::math::floor_f64(x), x.floor(), "floor({x})");
             assert_eq!(ceil_f64(x), x.ceil(), "ceil({x})");
             if x >= 0.0 {

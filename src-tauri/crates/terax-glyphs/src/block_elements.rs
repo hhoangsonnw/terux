@@ -168,7 +168,12 @@ pub fn draw_braille(mask: &mut SpriteMask, spec: SpriteSpec, codepoint: u32) {
 
     let columns = [x_margin, x_margin + dot + x_spacing];
     let step_y = dot + y_spacing;
-    let rows = [y_margin, y_margin + step_y, y_margin + 2 * step_y, y_margin + 3 * step_y];
+    let rows = [
+        y_margin,
+        y_margin + step_y,
+        y_margin + 2 * step_y,
+        y_margin + 3 * step_y,
+    ];
     const DOTS: [(usize, usize); 8] = [
         (0, 0),
         (0, 1),

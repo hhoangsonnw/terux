@@ -202,6 +202,9 @@ fn collect_sanitized(node: NodeRef<'_>, stack: &mut Vec<String>, out: &mut Vec<H
             if tag == "script" {
                 return;
             }
+            if stack.len() >= crate::MAX_TREE_DEPTH {
+                return;
+            }
             stack.push(tag.to_string());
             let mut sanitized_children = Vec::new();
             for child in node.children_it(false) {
@@ -226,7 +229,10 @@ fn collect_sanitized(node: NodeRef<'_>, stack: &mut Vec<String>, out: &mut Vec<H
             }
             if tag == "input" {
                 properties.insert("disabled".to_string(), HastProperty::Bool(true));
-                properties.insert("type".to_string(), HastProperty::String("checkbox".to_string()));
+                properties.insert(
+                    "type".to_string(),
+                    HastProperty::String("checkbox".to_string()),
+                );
             }
             out.push(HastNode::Element {
                 tag_name: tag.to_string(),
@@ -314,12 +320,17 @@ pub fn is_safe_protocol(prop: &str, url: &str) -> bool {
         _ => return true,
     };
 
-    // Strip ASCII whitespace/control bytes before checking schemes to mirror browser/sanitize parsing.
     let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    // Reject C0 control bytes (e.g. tab/CR/LF) before delimiters so obfuscated
+    // schemes like "java\tscript:" cannot slip past while allowing spaces in paths.
     if trimmed
         .bytes()
         .take_while(|&b| b != b':' && b != b'/' && b != b'?' && b != b'#')
-        .any(|b| b <= 0x20 || b == 0x7f)
+        .any(|b| b < 0x20 || b == 0x7f)
     {
         return false;
     }
@@ -339,6 +350,9 @@ pub fn is_safe_protocol(prop: &str, url: &str) -> bool {
     }
 
     let scheme = &trimmed[..colon_idx];
+    if scheme.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
     allowed
         .iter()
         .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
@@ -356,6 +370,22 @@ fn sanitize_property(tag: &str, prop: &str, value: &str) -> Option<HastProperty>
 
     if !is_attr_allowed_on_tag(tag, prop, value) {
         return None;
+    }
+
+    if prop == "srcSet" {
+        let valid = value
+            .split(',')
+            .map(str::trim)
+            .filter(|candidate| !candidate.is_empty())
+            .all(|candidate| {
+                candidate
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|url| is_safe_protocol("src", url))
+            });
+        if !valid {
+            return None;
+        }
     }
 
     if !is_safe_protocol(prop, value) {

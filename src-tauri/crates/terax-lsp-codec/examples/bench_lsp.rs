@@ -113,7 +113,8 @@ fn build_burst_stream() -> Vec<u8> {
     }
 
     // 350 closed-URI 2 KB publishDiagnostics
-    let closed_diags = build_diagnostic_payload("file:///workspace/src/generated/mod_closed.rs", 10);
+    let closed_diags =
+        build_diagnostic_payload("file:///workspace/src/generated/mod_closed.rs", 10);
     for _ in 0..350 {
         wire.extend(encode_frame(&closed_diags));
     }
@@ -230,7 +231,10 @@ fn main() {
     let total_bytes = legacy_bytes / iterations;
     let wire_mb = wire.len() as f64 / (1024.0 * 1024.0);
 
-    println!("=== Terax LSP Burst Benchmark (2,000 frames, {:.2} MiB wire) ===", wire_mb);
+    println!(
+        "=== Terax LSP Burst Benchmark (2,000 frames, {:.2} MiB wire) ===",
+        wire_mb
+    );
     println!(
         "1. Legacy framing + forward all : {:>6.3} ms/burst  ({:.1} MiB/s)",
         legacy_ms,

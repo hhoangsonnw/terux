@@ -591,6 +591,11 @@ describe.each(["ghostty-vt", "ghostty-vt-scalar"])(
         resolveSearch([{ line: 0, col: 0, len: 6 }]);
         expect(await cleared).toEqual([]);
         expect(readCells).not.toHaveBeenCalled();
+
+        const oversized = "a".repeat(4097);
+        expect(await blocks.searchBlock("1", oversized)).toEqual([]);
+        expect(searchBlock).not.toHaveBeenCalledTimes(3);
+        expect(readCells).not.toHaveBeenCalled();
       } finally {
         dispose();
       }

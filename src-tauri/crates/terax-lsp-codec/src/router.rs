@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::sync::Mutex;
 
-use memchr::memmem;
+use memchr::{memchr2, memmem};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,7 +355,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for IncomingEnvelope<'a> {
             }
 
             fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(EnvelopeFallback())
+                Ok(IncomingEnvelope::default())
             }
 
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
@@ -374,10 +374,6 @@ impl<'de: 'a, 'a> Deserialize<'de> for IncomingEnvelope<'a> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(IncomingEnvelope::default())
             }
-        }
-        #[allow(non_snake_case)]
-        fn EnvelopeFallback<'de>() -> IncomingEnvelope<'de> {
-            IncomingEnvelope::default()
         }
         deserializer.deserialize_any(EnvelopeVisitor)
     }
@@ -531,33 +527,255 @@ fn build_server_reply(id: &RpcId, method: &str, params: &EnvelopeParams<'_>) -> 
     out
 }
 
-fn extract_json_string_after_key(bytes: &[u8], mut pos: usize) -> Option<(&str, usize)> {
-    while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-        pos += 1;
+const MAX_FAST_SCAN_DEPTH: usize = 128;
+
+#[inline]
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        *pos += 1;
     }
-    if bytes.get(pos) != Some(&b':') {
+}
+
+/// Scans an unescaped JSON string starting cleanly at `pos` (`"..."`) without control chars.
+fn scan_plain_string<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    if bytes.get(*pos) != Some(&b'"') {
         return None;
     }
-    pos += 1;
-    while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-        pos += 1;
-    }
-    if bytes.get(pos) != Some(&b'"') {
+    *pos += 1;
+    let start = *pos;
+    let rel_end = memchr2(b'"', b'\\', &bytes[start..])?;
+    let end = start + rel_end;
+    if bytes[end] == b'\\' {
         return None;
     }
-    pos += 1;
-    let start = pos;
-    while let Some(&b) = bytes.get(pos) {
-        if b == b'\\' {
+    if bytes[start..end].iter().any(|&b| b < 0x20) {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[start..end]).ok()?;
+    *pos = end + 1;
+    Some(s)
+}
+
+/// Scans any valid JSON string (supporting backslash escapes and forbidding unescaped control bytes).
+fn scan_any_string(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    *pos += 1;
+    loop {
+        let slice = bytes.get(*pos..)?;
+        let rel = memchr2(b'"', b'\\', slice)?;
+        if slice[..rel].iter().any(|&b| b < 0x20) {
             return None;
         }
-        if b == b'"' {
-            let s = std::str::from_utf8(&bytes[start..pos]).ok()?;
-            return Some((s, pos + 1));
+        let hit = *pos + rel;
+        if bytes[hit] == b'"' {
+            *pos = hit + 1;
+            return Some(());
         }
-        pos += 1;
+        // Skip escaped character (reject backslash at EOF).
+        *pos = hit + 2;
+        if *pos > bytes.len() {
+            return None;
+        }
     }
-    None
+}
+
+fn skip_json_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > MAX_FAST_SCAN_DEPTH {
+        return None;
+    }
+    skip_ws(bytes, pos);
+    match bytes.get(*pos)? {
+        b'"' => scan_any_string(bytes, pos),
+        b'{' => {
+            *pos += 1;
+            skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Some(());
+            }
+            loop {
+                scan_any_string(bytes, pos)?;
+                skip_ws(bytes, pos);
+                if bytes.get(*pos) != Some(&b':') {
+                    return None;
+                }
+                *pos += 1;
+                skip_json_value(bytes, pos, depth + 1)?;
+                skip_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(b',') => {
+                        *pos += 1;
+                        skip_ws(bytes, pos);
+                    }
+                    Some(b'}') => {
+                        *pos += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Some(());
+            }
+            loop {
+                skip_json_value(bytes, pos, depth + 1)?;
+                skip_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(b',') => {
+                        *pos += 1;
+                    }
+                    Some(b']') => {
+                        *pos += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b't' => {
+            if bytes.get(*pos..*pos + 4) == Some(b"true") {
+                *pos += 4;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'f' => {
+            if bytes.get(*pos..*pos + 5) == Some(b"false") {
+                *pos += 5;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'n' => {
+            if bytes.get(*pos..*pos + 4) == Some(b"null") {
+                *pos += 4;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'-' | b'0'..=b'9' => {
+            if bytes[*pos] == b'-' {
+                *pos += 1;
+            }
+            let digit_start = *pos;
+            while matches!(
+                bytes.get(*pos),
+                Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            ) {
+                *pos += 1;
+            }
+            if *pos == digit_start {
+                return None;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+struct FastScan<'a> {
+    method: Option<&'a str>,
+    params_uri: Option<&'a str>,
+    params_ambiguous: bool,
+}
+
+fn scan_top_level_fast(bytes: &[u8]) -> Option<FastScan<'_>> {
+    let mut pos = 0;
+    skip_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    skip_ws(bytes, &mut pos);
+
+    let mut result = FastScan {
+        method: None,
+        params_uri: None,
+        params_ambiguous: false,
+    };
+
+    if bytes.get(pos) != Some(&b'}') {
+        loop {
+            let key = scan_plain_string(bytes, &mut pos)?;
+            if key == "id" {
+                return None;
+            }
+            skip_ws(bytes, &mut pos);
+            if bytes.get(pos) != Some(&b':') {
+                return None;
+            }
+            pos += 1;
+            skip_ws(bytes, &mut pos);
+            match key {
+                "method" => {
+                    result.method = Some(scan_plain_string(bytes, &mut pos)?);
+                }
+                "params" if bytes.get(pos) == Some(&b'{') => {
+                    pos += 1;
+                    skip_ws(bytes, &mut pos);
+                    if bytes.get(pos) != Some(&b'}') {
+                        loop {
+                            let pkey = scan_plain_string(bytes, &mut pos)?;
+                            skip_ws(bytes, &mut pos);
+                            if bytes.get(pos) != Some(&b':') {
+                                return None;
+                            }
+                            pos += 1;
+                            skip_ws(bytes, &mut pos);
+                            if pkey == "uri" {
+                                if let Some(uri) = scan_plain_string(bytes, &mut pos) {
+                                    result.params_uri = Some(uri);
+                                } else {
+                                    result.params_ambiguous = true;
+                                    skip_json_value(bytes, &mut pos, 2)?;
+                                }
+                            } else {
+                                skip_json_value(bytes, &mut pos, 2)?;
+                            }
+                            skip_ws(bytes, &mut pos);
+                            match bytes.get(pos) {
+                                Some(b',') => {
+                                    pos += 1;
+                                    skip_ws(bytes, &mut pos);
+                                }
+                                Some(b'}') => break,
+                                _ => return None,
+                            }
+                        }
+                    }
+                    pos += 1;
+                }
+                _ => {
+                    skip_json_value(bytes, &mut pos, 1)?;
+                }
+            }
+            skip_ws(bytes, &mut pos);
+            match bytes.get(pos) {
+                Some(b',') => {
+                    pos += 1;
+                    skip_ws(bytes, &mut pos);
+                }
+                Some(b'}') => break,
+                _ => return None,
+            }
+        }
+    }
+    pos += 1;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return None;
+    }
+    Some(result)
 }
 
 impl LspRouter {
@@ -570,6 +788,7 @@ impl LspRouter {
     pub fn observe_outbound(&self, payload: &str) {
         let bytes = payload.as_bytes();
         if memmem::find(bytes, b"textDocument/did").is_none()
+            && memmem::find(bytes, b"\\/").is_none()
             && memmem::find(bytes, b"\\u").is_none()
         {
             return;
@@ -593,48 +812,29 @@ impl LspRouter {
 
     pub fn route_incoming(&self, raw: &str) -> RouteAction {
         let bytes = raw.as_bytes();
-        let method_pos = memmem::find(bytes, b"\"method\"");
         // Responses carry no "method" field; skip JSON parsing and locks entirely
         // unless a unicode escape could disguise the key.
-        let Some(method_idx) = method_pos else {
-            return if memmem::find(bytes, b"\\u").is_none() {
-                RouteAction::Forward
-            } else {
-                self.route_incoming_serde(raw)
-            };
-        };
+        if memmem::find(bytes, b"\"method\"").is_none() && memmem::find(bytes, b"\\u").is_none() {
+            return RouteAction::Forward;
+        }
 
-        let trimmed = bytes.trim_ascii();
-        if trimmed.starts_with(b"{")
-            && trimmed.ends_with(b"}")
-            && memmem::find(bytes, b"\"id\"").is_none()
-        {
-            if let Some((method, after_method)) =
-                extract_json_string_after_key(bytes, method_idx + "\"method\"".len())
-            {
-                if method == "textDocument/publishDiagnostics" {
-                    let diag_limit = memmem::find(&bytes[after_method..], b"\"diagnostics\"")
-                        .map(|p| after_method + p)
-                        .unwrap_or(bytes.len());
-                    if let Some(uri_rel) = memmem::find(&bytes[after_method..diag_limit], b"\"uri\"")
-                    {
-                        let uri_key_end = after_method + uri_rel + "\"uri\"".len();
-                        if let Some((uri, uri_end)) =
-                            extract_json_string_after_key(&bytes[..diag_limit], uri_key_end)
-                        {
-                            if memmem::find(&bytes[..uri_end], b"\\u").is_none() {
-                                let is_open = self.open_uris.lock().unwrap().contains(uri);
-                                return if is_open {
-                                    RouteAction::Forward
-                                } else {
-                                    RouteAction::Drop
-                                };
-                            }
+        if let Some(scan) = scan_top_level_fast(bytes) {
+            match scan.method {
+                None => return RouteAction::Forward,
+                Some("textDocument/publishDiagnostics") => {
+                    if !scan.params_ambiguous {
+                        if let Some(uri) = scan.params_uri {
+                            let is_open = self.open_uris.lock().unwrap().contains(uri);
+                            return if is_open {
+                                RouteAction::Forward
+                            } else {
+                                RouteAction::Drop
+                            };
                         }
+                        return RouteAction::Forward;
                     }
-                } else if memmem::find(bytes, b"\\u").is_none() {
-                    return RouteAction::Drop;
                 }
+                Some(_) => return RouteAction::Drop,
             }
         }
 
@@ -756,7 +956,8 @@ mod tests {
     fn null_id_and_non_20_requests_are_not_treated_as_server_requests() {
         let router = LspRouter::new();
         assert_eq!(
-            router.route_incoming(r#"{"jsonrpc":"2.0","id":null,"method":"$/progress","params":{}}"#),
+            router
+                .route_incoming(r#"{"jsonrpc":"2.0","id":null,"method":"$/progress","params":{}}"#),
             RouteAction::Drop
         );
         assert_eq!(
@@ -845,6 +1046,41 @@ mod tests {
         let diag_with_id_text = r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///proj/a.rs","diagnostics":[{"message":"missing \"id\" field"}]}}"#;
         assert_eq!(
             router.route_incoming(diag_with_id_text),
+            RouteAction::Forward
+        );
+
+        // Nested `"method"` inside params before top-level `"method"`.
+        let nested_method_first = r#"{"jsonrpc":"2.0","params":{"uri":"file:///proj/a.rs","diagnostics":[{"message":"err","data":{"method":"GET"}}]},"method":"textDocument/publishDiagnostics"}"#;
+        assert_eq!(
+            router.route_incoming(nested_method_first),
+            RouteAction::Forward
+        );
+
+        // Sibling `"meta":{"uri":...}` before `"params":{"uri":...}`.
+        let meta_uri_first = r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","meta":{"uri":"file:///proj/closed.rs"},"params":{"uri":"file:///proj/a.rs","diagnostics":[]}}"#;
+        assert_eq!(router.route_incoming(meta_uri_first), RouteAction::Forward);
+
+        // Escaped `id` key (`\u0069d`) after `uri` must still reply as server request.
+        let escaped_id_after = r#"{"jsonrpc":"2.0","method":"workspace/workDone","params":{"uri":"file:///proj/a.rs"},"\u0069d":99}"#;
+        assert_eq!(
+            reply_json(&router, escaped_id_after),
+            serde_json::json!({"jsonrpc":"2.0","id":99,"error":{"code":-32601,"message":"unhandled method workspace/workDone"}})
+        );
+
+        // Malformed JSON containing `"method"` fails open to Forward.
+        assert_eq!(
+            router.route_incoming(r#"{"method":"foo" BROKEN}"#),
+            RouteAction::Forward
+        );
+
+        // Outbound RFC 8259 slash-escaped didOpen/didClose works identically.
+        router.observe_outbound(
+            r#"{"jsonrpc":"2.0","method":"textDocument\/didOpen","params":{"textDocument":{"uri":"file:///proj/escaped.rs","text":""}}}"#,
+        );
+        assert_eq!(
+            router.route_incoming(
+                r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///proj/escaped.rs","diagnostics":[]}}"#
+            ),
             RouteAction::Forward
         );
     }

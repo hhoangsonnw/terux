@@ -302,7 +302,9 @@ function decodeBinaryMetadata(
   const i32 = () => view.getInt32(need(4), true);
   const u64 = () => {
     const pos = need(8);
-    return view.getUint32(pos, true) + view.getUint32(pos + 4, true) * 4294967296;
+    return (
+      view.getUint32(pos, true) + view.getUint32(pos + 4, true) * 4294967296
+    );
   };
   const str = () => {
     const len = u32();

@@ -40,7 +40,7 @@ export function isWasmGlyphsDisabled(): boolean {
 function bindExports(exports: WebAssembly.Exports): WasmGlyphKernel {
   const { memory, glyph_buf_ptr, render_builtin_glyph } =
     exports as unknown as WasmExports;
-  const ptr = glyph_buf_ptr();
+  const ptr = glyph_buf_ptr() >>> 0;
   return {
     get buffer() {
       return memory.buffer;
@@ -74,6 +74,7 @@ export async function loadBuiltinGlyphWasm(
       let instance: WebAssembly.Instance;
       try {
         ({ instance } = await WebAssembly.instantiateStreaming(response));
+        void fallback.body?.cancel();
       } catch {
         ({ instance } = await WebAssembly.instantiate(
           await fallback.arrayBuffer(),

@@ -6,13 +6,17 @@ use memchr::memmem;
 
 // Cap so a misbehaving server can't make us buffer unbounded data.
 pub const MAX_CONTENT_LEN: usize = 64 * 1024 * 1024;
+pub const MAX_HEADER_LEN: usize = 64 * 1024;
 const HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
 const COMPACT_THRESHOLD: usize = 4096;
+const MAX_IDLE_BUF_CAP: usize = 256 * 1024;
+const RETAINED_BUF_CAP: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FramingError {
     MissingContentLength,
     InvalidContentLength(String),
+    HeaderTooLarge(usize),
     ContentTooLarge(usize),
     InvalidUtf8,
 }
@@ -22,8 +26,14 @@ impl fmt::Display for FramingError {
         match self {
             Self::MissingContentLength => write!(f, "lsp frame missing Content-Length header"),
             Self::InvalidContentLength(v) => write!(f, "lsp frame invalid Content-Length: {v}"),
+            Self::HeaderTooLarge(n) => {
+                write!(f, "lsp frame header {n} exceeds cap {MAX_HEADER_LEN}")
+            }
             Self::ContentTooLarge(n) => {
-                write!(f, "lsp frame Content-Length {n} exceeds cap {MAX_CONTENT_LEN}")
+                write!(
+                    f,
+                    "lsp frame Content-Length {n} exceeds cap {MAX_CONTENT_LEN}"
+                )
             }
             Self::InvalidUtf8 => write!(f, "lsp frame payload is not valid UTF-8"),
         }
@@ -32,8 +42,12 @@ impl fmt::Display for FramingError {
 
 enum Phase {
     /// `scan_from` is relative to `FrameDecoder::head`.
-    Headers { scan_from: usize },
-    Body { len: usize },
+    Headers {
+        scan_from: usize,
+    },
+    Body {
+        len: usize,
+    },
 }
 
 pub struct FrameDecoder {
@@ -69,6 +83,9 @@ impl FrameDecoder {
                     let unread = &self.buf[self.head..];
                     match find_terminator(unread, scan_from) {
                         Some(header_end) => {
+                            if header_end > MAX_HEADER_LEN {
+                                return Err(FramingError::HeaderTooLarge(header_end));
+                            }
                             let len = parse_content_length(&unread[..header_end])?;
                             if len > MAX_CONTENT_LEN {
                                 return Err(FramingError::ContentTooLarge(len));
@@ -77,6 +94,9 @@ impl FrameDecoder {
                             self.phase = Phase::Body { len };
                         }
                         None => {
+                            if unread.len() > MAX_HEADER_LEN {
+                                return Err(FramingError::HeaderTooLarge(unread.len()));
+                            }
                             // Terminator may straddle this chunk and the next.
                             self.phase = Phase::Headers {
                                 scan_from: unread.len().saturating_sub(HEADER_TERMINATOR.len() - 1),
@@ -125,6 +145,9 @@ impl FrameDecoder {
         if self.head >= self.buf.len() {
             self.buf.clear();
             self.head = 0;
+            if self.buf.capacity() > MAX_IDLE_BUF_CAP {
+                self.buf.shrink_to(RETAINED_BUF_CAP);
+            }
             return;
         }
         let unread_len = self.buf.len() - self.head;
@@ -212,7 +235,10 @@ mod tests {
         let mut bytes = frame(r#"{"a":1}"#);
         bytes.extend(frame(r#"{"b":2}"#));
         let msgs = d.push(&bytes).unwrap();
-        assert_eq!(msgs, vec![r#"{"a":1}"#.to_string(), r#"{"b":2}"#.to_string()]);
+        assert_eq!(
+            msgs,
+            vec![r#"{"a":1}"#.to_string(), r#"{"b":2}"#.to_string()]
+        );
     }
 
     #[test]
@@ -232,7 +258,10 @@ mod tests {
         let bytes = frame(r#"{"x":1}"#);
         let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 2;
         assert!(d.push(&bytes[..split]).unwrap().is_empty());
-        assert_eq!(d.push(&bytes[split..]).unwrap(), vec![r#"{"x":1}"#.to_string()]);
+        assert_eq!(
+            d.push(&bytes[split..]).unwrap(),
+            vec![r#"{"x":1}"#.to_string()]
+        );
     }
 
     #[test]
@@ -372,5 +401,21 @@ mod tests {
 
         let more = d.push(&[]).unwrap();
         assert_eq!(more, vec![r#"{"b":2}"#]);
+    }
+
+    #[test]
+    fn rejects_unterminated_headers_past_cap_and_shrinks_after_large_frame() {
+        let mut d = FrameDecoder::default();
+        let oversized_header = vec![b'X'; MAX_HEADER_LEN + 1];
+        assert_eq!(
+            d.push(&oversized_header),
+            Err(FramingError::HeaderTooLarge(MAX_HEADER_LEN + 1))
+        );
+
+        let mut d2 = FrameDecoder::default();
+        let big_payload = format!(r#"{{"pad":"{}"}}"#, "a".repeat(512 * 1024));
+        let msgs = d2.push(&frame(&big_payload)).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(d2.buf.capacity() <= RETAINED_BUF_CAP + 4096);
     }
 }

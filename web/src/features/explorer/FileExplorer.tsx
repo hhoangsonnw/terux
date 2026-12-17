@@ -1056,6 +1056,10 @@ function Explorer(props: Props & { scope: Scope }) {
         >
           <FolderIcon
             name={rootName(root(), windows)}
+            icon={
+              explorer.meta()?.rootIcon ??
+              (!explorer.meta() ? "folder" : undefined)
+            }
             height={15}
             width={15}
             class="mx-1.5"

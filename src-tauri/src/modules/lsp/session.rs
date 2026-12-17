@@ -77,23 +77,29 @@ impl LspSession {
     }
 
     pub fn write_message(&self, payload: &str) -> Result<(), String> {
+        let mut frame = Vec::new();
+        encode_frame_into(payload, &mut frame);
+        let mut guard = self.stdin.lock().unwrap();
+        let stdin = guard.as_mut().ok_or("lsp session stdin closed")?;
         if let Some(router) = &self.router {
             router.observe_outbound(payload);
         }
-        self.write_frame(payload)
+        stdin
+            .write_all(&frame)
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("lsp write failed: {e}"))
     }
 
-    fn dispatch_incoming_frame<F>(&self, id: u32, msg: &str, forward: &mut F) -> bool
+    fn dispatch_incoming_frame<F, R>(&self, msg: &str, forward: &mut F, on_reply: &mut R) -> bool
     where
         F: FnMut(&str) -> bool,
+        R: FnMut(String),
     {
         if let Some(router) = &self.router {
             match router.route_incoming(msg) {
                 RouteAction::Drop => true,
                 RouteAction::Reply(reply) => {
-                    if let Err(e) = self.write_frame(&reply) {
-                        log::debug!("lsp id={id}: server-request reply failed: {e}");
-                    }
+                    on_reply(reply);
                     true
                 }
                 RouteAction::Forward => forward(msg),
@@ -216,25 +222,40 @@ pub fn spawn(
     let session_reader = session.clone();
     let reader_thread = spawn_thread(format!("terax-lsp-reader-{id}"), move || {
         let mut decoder = FrameDecoder::default();
-        let mut buf = [0u8; READ_BUF];
+        let mut buf = vec![0u8; READ_BUF];
         let mut aborted = false;
         loop {
             match stdout.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     let result = decoder.decode_each(&buf[..n], |msg| {
-                        session_reader.dispatch_incoming_frame(id, msg, &mut |forward_msg| {
-                            if on_message
-                                .send(Response::new(forward_msg.as_bytes().to_vec()))
-                                .is_err()
-                            {
-                                log::info!("lsp id={id}: channel closed; killing server");
-                                session_reader.kill();
-                                aborted = true;
-                                return false;
-                            }
-                            true
-                        })
+                        session_reader.dispatch_incoming_frame(
+                            msg,
+                            &mut |forward_msg| {
+                                if on_message
+                                    .send(Response::new(forward_msg.as_bytes().to_vec()))
+                                    .is_err()
+                                {
+                                    log::info!("lsp id={id}: channel closed; killing server");
+                                    session_reader.kill();
+                                    aborted = true;
+                                    return false;
+                                }
+                                true
+                            },
+                            &mut |reply| {
+                                // Never write synchronously to stdin on the stdout reader thread:
+                                // if both pipes fill simultaneously, synchronous write_all deadlocks.
+                                let writer = session_reader.clone();
+                                std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+                                    if let Err(e) = writer.write_frame(&reply) {
+                                        log::debug!(
+                                            "lsp id={id}: server-request reply failed: {e}"
+                                        );
+                                    }
+                                }));
+                            },
+                        )
                     });
                     if aborted {
                         return;
@@ -398,10 +419,16 @@ mod tests {
             .unwrap();
 
         for msg in [req, progress, closed_diag, open_diag] {
-            session.dispatch_incoming_frame(1, msg, &mut |f| {
-                forwarded.push(f.to_owned());
-                true
-            });
+            session.dispatch_incoming_frame(
+                msg,
+                &mut |f| {
+                    forwarded.push(f.to_owned());
+                    true
+                },
+                &mut |reply| {
+                    session.write_frame(&reply).unwrap();
+                },
+            );
         }
         assert_eq!(forwarded, vec![open_diag]);
 
@@ -424,14 +451,19 @@ mod tests {
         let child = Arc::new(SharedChild::spawn(&mut cmd).expect("spawn"));
         let session = dummy_session(child.clone(), child.take_stdin());
 
-        let req = r#"{"jsonrpc":"2.0","id":0,"method":"workspace/configuration","params":{"items":[]}}"#;
+        let req =
+            r#"{"jsonrpc":"2.0","id":0,"method":"workspace/configuration","params":{"items":[]}}"#;
         let progress = r#"{"jsonrpc":"2.0","method":"$/progress","params":{}}"#;
         let mut forwarded = Vec::new();
         for msg in [req, progress] {
-            session.dispatch_incoming_frame(1, msg, &mut |f| {
-                forwarded.push(f.to_owned());
-                true
-            });
+            session.dispatch_incoming_frame(
+                msg,
+                &mut |f| {
+                    forwarded.push(f.to_owned());
+                    true
+                },
+                &mut |_| panic!("fallback mode must not emit native replies"),
+            );
         }
         assert_eq!(forwarded, vec![req, progress]);
         session.kill_and_wait().unwrap();

@@ -134,7 +134,11 @@ fn manual_refresh_reaches_expanded_folders_after_a_missed_deletion() {
 
 #[test]
 fn preserves_natural_listing_and_filters_hidden_rows() {
+    let tree = Explorer::new("/repo/src".into(), Preferences::default());
+    assert_eq!(tree.meta.root_icon, Some("folder-src"));
+
     let mut tree = Explorer::new("/repo".into(), Preferences::default());
+    assert_eq!(tree.meta.root_icon, Some("folder"));
     let mut delta = Entities::default();
     tree.reconcile(
         "/repo",
@@ -223,7 +227,11 @@ fn nested_batch_sources_are_excluded_on_each_platform() {
 
 #[test]
 fn a_listing_change_emits_only_changed_entries_and_parent_order() {
+    let tree = Explorer::new("/repo/src".into(), Preferences::default());
+    assert_eq!(tree.meta.root_icon, Some("folder-src"));
+
     let mut tree = Explorer::new("/repo".into(), Preferences::default());
+    assert_eq!(tree.meta.root_icon, Some("folder"));
     tree.reconcile(
         "/repo",
         Ok(vec![
@@ -319,7 +327,11 @@ fn resolves_file_and_folder_icons_and_attaches_to_nodes() {
     assert_eq!((closed, open), ("folder-src", "folder-src-open"));
     assert_eq!(resolve_folder_icon("qzxwv-dir"), ("folder", "folder-open"));
 
+    let tree = Explorer::new("/repo/src".into(), Preferences::default());
+    assert_eq!(tree.meta.root_icon, Some("folder-src"));
+
     let mut tree = Explorer::new("/repo".into(), Preferences::default());
+    assert_eq!(tree.meta.root_icon, Some("folder"));
     let mut delta = Entities::default();
     tree.reconcile(
         "/repo",

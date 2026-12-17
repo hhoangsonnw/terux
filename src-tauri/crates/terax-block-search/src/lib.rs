@@ -127,8 +127,7 @@ impl BlockLineScanner {
         }
         let lower = cell_text.to_lowercase();
         self.lowered_bytes.extend_from_slice(lower.as_bytes());
-        self.byte_cols
-            .extend(std::iter::repeat_n(col, lower.len()));
+        self.byte_cols.extend(std::iter::repeat_n(col, lower.len()));
     }
 
     pub fn finish_line(
@@ -151,7 +150,7 @@ impl BlockLineScanner {
             from = end_byte;
 
             let col = self.byte_cols[start_byte];
-            let mut end_col = self.byte_cols[end_byte - 1] + 1;
+            let mut end_col = self.byte_cols[end_byte - 1].saturating_add(1);
             // Trailing spacer cells of wide glyphs belong to the matched grapheme span.
             if usize::from(end_col) < self.is_empty_cell.len()
                 && self.is_empty_cell[usize::from(end_col)]
@@ -267,7 +266,9 @@ mod tests {
 
     #[test]
     fn unicode_case_folding_and_expansion_preserve_columns() {
-        let cells = ["Ä", "p", "f", "e", "l", " ", "Ω", "m", "e", "g", "a", " ", "İ"];
+        let cells = [
+            "Ä", "p", "f", "e", "l", " ", "Ω", "m", "e", "g", "a", " ", "İ",
+        ];
         assert_eq!(
             match_cell_line(&cells, "äpfel", MAX_BLOCK_SEARCH_MATCHES).unwrap(),
             vec![BlockMatch {

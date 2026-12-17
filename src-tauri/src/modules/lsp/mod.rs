@@ -1,5 +1,4 @@
 mod env;
-mod framing;
 mod session;
 
 use std::collections::HashMap;
@@ -15,10 +14,13 @@ use session::LspSession;
 const MAX_SESSIONS_PER_PRESET: usize = 4;
 
 fn native_filter_env_enabled() -> bool {
-    !matches!(
-        std::env::var("TERAX_LSP_NATIVE_FILTER").as_deref(),
-        Ok("0" | "false" | "off")
-    )
+    let Ok(raw) = std::env::var("TERAX_LSP_NATIVE_FILTER") else {
+        return true;
+    };
+    let val = raw.trim();
+    !val.eq_ignore_ascii_case("0")
+        && !val.eq_ignore_ascii_case("false")
+        && !val.eq_ignore_ascii_case("off")
 }
 
 struct Identity {

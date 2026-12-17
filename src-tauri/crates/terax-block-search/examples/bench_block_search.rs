@@ -139,9 +139,7 @@ fn main() {
             let mut start = 0usize;
             while start < s.lines as usize {
                 let end = (start + batch_size).min(s.lines as usize);
-                let batch: Vec<Vec<String>> = (start..end)
-                    .map(|r| grid[r].to_vec())
-                    .collect();
+                let batch: Vec<Vec<String>> = (start..end).map(|r| grid[r].to_vec()).collect();
                 let json = serde_json::to_string(&batch).unwrap();
                 total_bytes += json.len();
                 black_box(json);
