@@ -209,6 +209,7 @@ export const commands = {
 	projectRename: (id: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<ProjectView>("project_rename", { id, name }, options),
 	projectRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("project_remove", { id }, options),
 	projectWorktreeStats: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<WorktreeChangeStats_Serialize[]>("project_worktree_stats", { paths }, options),
+	orchestrationAgentTree: (options?: InvokeOptions) => __TAURI_INVOKE<OrchestrationAgentTree_Serialize>("orchestration_agent_tree", undefined, options),
 	gitWorktreeRemove: (repoRoot: string, path: string, force: boolean | null, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<WorktreeRemoveReport_Serialize>("git_worktree_remove", { repoRoot, path, force, workspace }, options),
 	gitWorktreePrune: (repoRoot: string, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<PruneReport>("git_worktree_prune", { repoRoot, workspace }, options),
 	gitCheckpointCreate: (worktree: string, taskId: string, turn: number, workspace: WorkspaceEnv | null, options?: InvokeOptions) => __TAURI_INVOKE<CheckpointCreated_Serialize>("git_checkpoint_create", { worktree, taskId, turn, workspace }, options),
@@ -1779,6 +1780,56 @@ export type OpenTab = OpenTab_Serialize | OpenTab_Deserialize;
 export type OpenTab_Deserialize = { kind: "terminal"; cwd?: string | null; blocks: boolean; private: boolean } | { kind: "agentGroup"; cwd?: string | null; title: string; instances: number } | { kind: "editor"; path: string; pin: boolean } | { kind: "markdown"; path: string } | { kind: "browser"; url: string } | { kind: "aiDiff"; path: string; originalContent: string; proposedContent: string; approvalId: string; isNewFile: boolean } | { kind: "gitDiff"; path: string; repoRoot: string; mode: GitDiffMode; originalPath?: string | null; title?: string | null; pin: boolean } | { kind: "gitHistory"; repoRoot: string; branch?: string | null } | { kind: "gitCommitFile"; repoRoot: string; sha: string; shortSha: string; subject: string; path: string; originalPath?: string | null };
 
 export type OpenTab_Serialize = { kind: "terminal"; cwd: string | null; blocks: boolean; private: boolean } | { kind: "agentGroup"; cwd: string | null; title: string; instances: number } | { kind: "editor"; path: string; pin: boolean } | { kind: "markdown"; path: string } | { kind: "browser"; url: string } | { kind: "aiDiff"; path: string; originalContent: string; proposedContent: string; approvalId: string; isNewFile: boolean } | { kind: "gitDiff"; path: string; repoRoot: string; mode: GitDiffMode; originalPath: string | null; title: string | null; pin: boolean } | { kind: "gitHistory"; repoRoot: string; branch: string | null } | { kind: "gitCommitFile"; repoRoot: string; sha: string; shortSha: string; subject: string; path: string; originalPath: string | null };
+
+export type OrchestrationAgentTree = OrchestrationAgentTree_Serialize | OrchestrationAgentTree_Deserialize;
+
+export type OrchestrationAgentTree_Deserialize = {
+	panes: OrchestrationPaneNode[],
+	workers: OrchestrationWorkerNode_Deserialize[],
+};
+
+export type OrchestrationAgentTree_Serialize = {
+	panes: OrchestrationPaneNode[],
+	workers: OrchestrationWorkerNode_Serialize[],
+};
+
+export type OrchestrationPaneNode = {
+	paneId: number,
+	tabId: number,
+	spaceId: string,
+};
+
+export type OrchestrationWorkerNode = OrchestrationWorkerNode_Serialize | OrchestrationWorkerNode_Deserialize;
+
+export type OrchestrationWorkerNode_Deserialize = {
+	workerId: string,
+	runId: string,
+	dispatchId: string,
+	paneId: number,
+	parentPaneId?: number | null,
+	tabId: number,
+	spaceId: string,
+	worktreePath: string,
+	agent: string,
+	taskId: string,
+	taskTitle: string,
+	status: string,
+};
+
+export type OrchestrationWorkerNode_Serialize = {
+	workerId: string,
+	runId: string,
+	dispatchId: string,
+	paneId: number,
+	parentPaneId: number | null,
+	tabId: number,
+	spaceId: string,
+	worktreePath: string,
+	agent: string,
+	taskId: string,
+	taskTitle: string,
+	status: string,
+};
 
 export type Outcome = {
 	steps: number,

@@ -1,5 +1,6 @@
 import {
   commands,
+  type OrchestrationAgentTree_Serialize,
   type ProjectView,
   type SpaceMeta_Serialize,
   type TaskRecord_Serialize,
@@ -11,6 +12,7 @@ import {
 } from "@/core/gitChanges";
 import { summarizeRemovalBlocker } from "@/features/source-control/worktreeBlockers";
 import { workspaceAction } from "@/features/tabs/workspaceAction";
+import { useTerminalAgents } from "@/features/terminal/terminalAgents";
 import { Button } from "@/ui/button";
 import { AlertDialog } from "@/ui/dialog";
 import { Icon } from "@/ui/Icon";
@@ -29,6 +31,8 @@ import {
   MoreHorizontalIcon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
+import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   createEffect,
@@ -42,6 +46,8 @@ import {
   Show,
   untrack,
 } from "solid-js";
+import { AgentTreeRows } from "./AgentTreeRows";
+import { type AgentSessionNode, buildWorktreeAgentTrees } from "./agentTree";
 import { CloneProjectDialog } from "./CloneProjectDialog";
 import {
   findWorktreeSpace,
@@ -113,8 +119,16 @@ function writeExpanded(ids: ReadonlySet<string>) {
 export function ProjectsView(props: Props) {
   let mounted = true;
   let statsInFlight = false;
+  let orchInFlight = false;
+  let orchQueued = false;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
 
+  const terminalAgents = useTerminalAgents();
+  const [orchTree, setOrchTree] =
+    createSignal<OrchestrationAgentTree_Serialize>({
+      panes: [],
+      workers: [],
+    });
   const [loading, setLoading] = createSignal(true);
   const [projects, setProjects] = createSignal<ProjectView[]>([]);
   const [defaultCloneDir, setDefaultCloneDir] = createSignal("");
@@ -146,8 +160,92 @@ export function ProjectsView(props: Props) {
     return active?.root ? normalizePath(active.root) : null;
   });
 
+  const liveAgentPaneKey = createMemo(() => {
+    const entities = terminalAgents();
+    if (!entities) return "";
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    for (const entity of Object.values(entities)) {
+      const session = entity?.session;
+      if (!session) continue;
+      const paneId = entity.leafId ?? session.paneId;
+      if (typeof paneId === "number" && !seen.has(paneId)) {
+        seen.add(paneId);
+        ids.push(paneId);
+      }
+    }
+    ids.sort((a, b) => a - b);
+    return ids.join(",");
+  });
+
+  const reactiveVisibleWorktreePaths = createMemo(() => {
+    const ids = expanded();
+    const byProject = worktreesByProject();
+    const seen = new Set<string>();
+    const paths: string[] = [];
+    for (const project of projects()) {
+      if (!project.exists || !ids.has(project.id)) continue;
+      const state = byProject.get(project.id);
+      if (!state) continue;
+      for (const row of state.rows) {
+        const key = normalizePath(row.path);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        paths.push(row.path);
+      }
+    }
+    return paths;
+  });
+
+  const agentTrees = createMemo(() =>
+    buildWorktreeAgentTrees(
+      reactiveVisibleWorktreePaths(),
+      props.spaces,
+      terminalAgents(),
+      orchTree(),
+    ),
+  );
+
   function report(cause: unknown) {
     props.onError?.(cause);
+  }
+
+  async function refreshOrchTree() {
+    if (!mounted || !props.visible) return;
+    if (orchInFlight) {
+      orchQueued = true;
+      return;
+    }
+    orchInFlight = true;
+    try {
+      const next = await commands.orchestrationAgentTree();
+      if (mounted) setOrchTree(next);
+    } catch {
+      /* orchestration tree refresh stays quiet when unavailable */
+    } finally {
+      orchInFlight = false;
+      if (orchQueued && mounted && props.visible) {
+        orchQueued = false;
+        void refreshOrchTree();
+      } else {
+        orchQueued = false;
+      }
+    }
+  }
+
+  async function focusAgentNode(node: AgentSessionNode) {
+    if (node.spaceId && node.spaceId !== props.activeSpaceId) {
+      await workspaceAction({ kind: "switchSpace", spaceId: node.spaceId });
+    }
+    if (node.tabId !== null) {
+      await workspaceAction({ kind: "focusTab", tabId: node.tabId });
+      if (node.paneId !== null) {
+        await commands.workspacePane(node.tabId, {
+          kind: "focus",
+          leafId: node.paneId,
+        });
+      }
+    }
   }
 
   function updateProjectWorktrees(
@@ -163,24 +261,7 @@ export function ProjectsView(props: Props) {
   }
 
   function visibleWorktreePaths(): string[] {
-    return untrack(() => {
-      const ids = expanded();
-      const byProject = worktreesByProject();
-      const seen = new Set<string>();
-      const paths: string[] = [];
-      for (const project of projects()) {
-        if (!project.exists || !ids.has(project.id)) continue;
-        const state = byProject.get(project.id);
-        if (!state) continue;
-        for (const row of state.rows) {
-          const key = normalizePath(row.path);
-          if (seen.has(key)) continue;
-          seen.add(key);
-          paths.push(row.path);
-        }
-      }
-      return paths;
-    });
+    return untrack(reactiveVisibleWorktreePaths);
   }
 
   async function refreshVisibleStats() {
@@ -462,6 +543,27 @@ export function ProjectsView(props: Props) {
     },
   );
 
+  createEffect(
+    () => (props.visible ? liveAgentPaneKey() : null),
+    (key) => {
+      if (key !== null) void refreshOrchTree();
+    },
+  );
+
+  let unlistenOrch: (() => void) | undefined;
+  if (isTauri()) {
+    void listen("terax:orchestration-changed", () => {
+      if (mounted && props.visible) void refreshOrchTree();
+    })
+      .then((fn) => {
+        if (mounted) unlistenOrch = fn;
+        else fn();
+      })
+      .catch(() => {
+        /* ignore orchestration listener setup failure */
+      });
+  }
+
   const onWindowFocus = () => {
     if (props.visible) void refreshVisibleStats();
   };
@@ -489,6 +591,7 @@ export function ProjectsView(props: Props) {
 
   onCleanup(() => {
     mounted = false;
+    unlistenOrch?.();
     window.removeEventListener("focus", onWindowFocus);
     stopRepoListener();
     if (pollTimer !== undefined) clearInterval(pollTimer);
@@ -804,91 +907,110 @@ export function ProjectsView(props: Props) {
                                 const dirty = () => (stat()?.files ?? 0) > 0;
                                 const added = () => stat()?.added ?? 0;
                                 const removed = () => stat()?.removed ?? 0;
+                                const agentNodes = () =>
+                                  agentTrees().byWorktreePath.get(
+                                    normalizePath(row().path),
+                                  ) ?? [];
 
                                 return (
-                                  <div
-                                    class={[
-                                      "group/wt flex h-6.5 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors",
-                                      isActive()
-                                        ? "bg-foreground/[0.08] font-medium text-foreground"
-                                        : "text-foreground/85 hover:bg-foreground/[0.045]",
-                                    ]}
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void openWorktreeSpace(
-                                          project().id,
-                                          row().label,
-                                          row().path,
-                                        ).catch(report)
-                                      }
-                                      title={row().path}
-                                      class="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                                  <div class="flex flex-col gap-0.5">
+                                    <div
+                                      class={[
+                                        "group/wt flex h-6.5 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors",
+                                        isActive()
+                                          ? "bg-foreground/[0.08] font-medium text-foreground"
+                                          : "text-foreground/85 hover:bg-foreground/[0.045]",
+                                      ]}
                                     >
-                                      <Icon
-                                        icon={GitBranchIcon}
-                                        size={12}
-                                        strokeWidth={1.75}
-                                        class="shrink-0 text-muted-foreground"
-                                      />
-                                      <span class="truncate">
-                                        {row().label}
-                                      </span>
-                                      <Show when={dirty()}>
-                                        <span
-                                          role="img"
-                                          aria-label="Uncommitted changes"
-                                          class="size-1.5 shrink-0 rounded-full bg-amber-400"
-                                        />
-                                      </Show>
-                                      <Show when={added() > 0 || removed() > 0}>
-                                        <span class="ml-auto flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums">
-                                          <Show when={added() > 0}>
-                                            <span class="text-[#73C991]/90">
-                                              +{added()}
-                                            </span>
-                                          </Show>
-                                          <Show when={removed() > 0}>
-                                            <span class="text-rose-300/85">
-                                              -{removed()}
-                                            </span>
-                                          </Show>
-                                        </span>
-                                      </Show>
-                                    </button>
-
-                                    <Show when={!row().isMain}>
                                       <button
                                         type="button"
-                                        disabled={rowBusy()}
-                                        onClick={() => {
-                                          const currentRow = row();
-                                          if (currentRow.task) {
-                                            void handleArchiveTask(
-                                              project(),
-                                              {
-                                                ...currentRow,
-                                                task: currentRow.task,
-                                              },
-                                              false,
-                                            );
-                                          } else {
-                                            void handleRemoveWorktree(
-                                              project(),
-                                              currentRow,
-                                              false,
-                                            );
-                                          }
-                                        }}
-                                        class="shrink-0 cursor-pointer rounded px-1 py-0.5 text-[10px] text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/wt:opacity-100 group-focus-within/wt:opacity-100 focus-visible:opacity-100 disabled:opacity-50"
+                                        onClick={() =>
+                                          void openWorktreeSpace(
+                                            project().id,
+                                            row().label,
+                                            row().path,
+                                          ).catch(report)
+                                        }
+                                        title={row().path}
+                                        class="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
                                       >
-                                        {rowBusy()
-                                          ? "..."
-                                          : row().task
-                                            ? "Archive"
-                                            : "Remove"}
+                                        <Icon
+                                          icon={GitBranchIcon}
+                                          size={12}
+                                          strokeWidth={1.75}
+                                          class="shrink-0 text-muted-foreground"
+                                        />
+                                        <span class="truncate">
+                                          {row().label}
+                                        </span>
+                                        <Show when={dirty()}>
+                                          <span
+                                            role="img"
+                                            aria-label="Uncommitted changes"
+                                            class="size-1.5 shrink-0 rounded-full bg-amber-400"
+                                          />
+                                        </Show>
+                                        <Show
+                                          when={added() > 0 || removed() > 0}
+                                        >
+                                          <span class="ml-auto flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums">
+                                            <Show when={added() > 0}>
+                                              <span class="text-[#73C991]/90">
+                                                +{added()}
+                                              </span>
+                                            </Show>
+                                            <Show when={removed() > 0}>
+                                              <span class="text-rose-300/85">
+                                                -{removed()}
+                                              </span>
+                                            </Show>
+                                          </span>
+                                        </Show>
                                       </button>
+
+                                      <Show when={!row().isMain}>
+                                        <button
+                                          type="button"
+                                          disabled={rowBusy()}
+                                          onClick={() => {
+                                            const currentRow = row();
+                                            if (currentRow.task) {
+                                              void handleArchiveTask(
+                                                project(),
+                                                {
+                                                  ...currentRow,
+                                                  task: currentRow.task,
+                                                },
+                                                false,
+                                              );
+                                            } else {
+                                              void handleRemoveWorktree(
+                                                project(),
+                                                currentRow,
+                                                false,
+                                              );
+                                            }
+                                          }}
+                                          class="shrink-0 cursor-pointer rounded px-1 py-0.5 text-[10px] text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/wt:opacity-100 group-focus-within/wt:opacity-100 focus-visible:opacity-100 disabled:opacity-50"
+                                        >
+                                          {rowBusy()
+                                            ? "..."
+                                            : row().task
+                                              ? "Archive"
+                                              : "Remove"}
+                                        </button>
+                                      </Show>
+                                    </div>
+
+                                    <Show when={agentNodes().length > 0}>
+                                      <AgentTreeRows
+                                        nodes={agentNodes()}
+                                        onSelect={(node) =>
+                                          void focusAgentNode(node).catch(
+                                            report,
+                                          )
+                                        }
+                                      />
                                     </Show>
                                   </div>
                                 );
@@ -941,6 +1063,11 @@ export function ProjectsView(props: Props) {
                 }}
               </For>
             </div>
+            <Show when={agentTrees().anyHooksMissing}>
+              <p class="mt-2 px-1.5 text-[10.5px] leading-snug text-muted-foreground">
+                Install agent hooks for live questions and subagents
+              </p>
+            </Show>
           </div>
         </Show>
       </Show>

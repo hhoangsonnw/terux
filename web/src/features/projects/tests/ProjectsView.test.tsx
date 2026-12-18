@@ -1,5 +1,7 @@
 import {
+  type AgentEntity_Serialize,
   commands,
+  type OrchestrationAgentTree_Serialize,
   type ProjectView,
   type SpaceMeta_Serialize,
   type TaskArchive_Serialize,
@@ -17,12 +19,22 @@ import {
 } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const { mockAgentsSignal } = vi.hoisted(() => ({
+  mockAgentsSignal: {
+    value: undefined as Record<string, AgentEntity_Serialize> | undefined,
+  },
+}));
+
 vi.mock("@tauri-apps/plugin-opener", () => ({
   revealItemInDir: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock("@/features/tabs/workspaceAction", () => ({
   workspaceAction: vi.fn().mockResolvedValue(null),
+}));
+
+vi.mock("@/features/terminal/terminalAgents", () => ({
+  useTerminalAgents: () => () => mockAgentsSignal.value,
 }));
 
 const sampleProject: ProjectView = {
@@ -90,10 +102,12 @@ function makeSpace(id: string, root: string): SpaceMeta_Serialize {
 
 beforeEach(() => {
   localStorage.clear();
+  mockAgentsSignal.value = undefined;
 });
 
 afterEach(() => {
   cleanup();
+  mockAgentsSignal.value = undefined;
   vi.restoreAllMocks();
   vi.mocked(workspaceAction).mockClear();
 });
@@ -281,6 +295,158 @@ describe("ProjectsView", () => {
         null,
       );
       expect(onCloseSpace).toHaveBeenCalledWith("sp-feat");
+    });
+  });
+
+  it("renders nested AI sessions, subagents, child workers, hook hint, and focuses clicked panes", async () => {
+    localStorage.setItem(
+      "terax.projects.expanded",
+      JSON.stringify([sampleProject.id]),
+    );
+    vi.spyOn(commands, "projectList").mockResolvedValue({
+      projects: [sampleProject],
+      cloneDir: "/Users/dev/Terux/Projects",
+    });
+    vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([
+      mainWorktree,
+      featWorktree,
+    ]);
+    vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([activeTask]);
+    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([]);
+
+    const treePayload: OrchestrationAgentTree_Serialize = {
+      panes: [
+        { paneId: 12, tabId: 11, spaceId: "sp-main" },
+        { paneId: 33, tabId: 22, spaceId: "sp-child" },
+      ],
+      workers: [
+        {
+          workerId: "wkr_child",
+          runId: "run_1",
+          dispatchId: "dsp_child",
+          paneId: 33,
+          parentPaneId: 12,
+          tabId: 22,
+          spaceId: "sp-child",
+          worktreePath: "/worktrees/feat-x",
+          agent: "codex",
+          taskId: "task_1",
+          taskTitle: "Implement API endpoint",
+          status: "active",
+        },
+      ],
+    };
+    const treeSpy = vi
+      .spyOn(commands, "orchestrationAgentTree")
+      .mockResolvedValue(treePayload);
+    const paneSpy = vi
+      .spyOn(commands, "workspacePane")
+      .mockResolvedValue(null as never);
+
+    mockAgentsSignal.value = {
+      "1": {
+        ptyId: 1,
+        leafId: 12,
+        tabId: 11,
+        activity: null,
+        managed: null,
+        session: {
+          ptyId: 1,
+          paneId: 12,
+          agent: "claude",
+          state: "needs-input",
+          waitingReason: null,
+          sessionId: "sess-1",
+          transcriptPath: null,
+          cwd: "/repos/terux",
+          lastMessage: null,
+          lastPrompt: null,
+          currentTool: null,
+          runningTools: {},
+          subagents: {
+            sub1: {
+              id: "sub1",
+              type: "Explore",
+              state: "running",
+              startedAt: 100,
+              endedAt: null,
+              message: "Reading routes",
+            },
+          },
+          pendingPermissions: [],
+          turn: 2,
+          provenance: "hook",
+          startedAt: 100,
+          updatedAt: 200,
+          stateSince: 200,
+          attentionSince: 200,
+        },
+      },
+      "2": {
+        ptyId: 2,
+        leafId: 33,
+        tabId: 22,
+        activity: null,
+        managed: null,
+        session: {
+          ptyId: 2,
+          paneId: 33,
+          agent: "codex",
+          state: "working",
+          waitingReason: null,
+          sessionId: null,
+          transcriptPath: null,
+          cwd: "/worktrees/feat-x",
+          lastMessage: null,
+          lastPrompt: null,
+          currentTool: null,
+          runningTools: {},
+          subagents: {},
+          pendingPermissions: [],
+          turn: 1,
+          provenance: "process",
+          startedAt: 150,
+          updatedAt: 250,
+          stateSince: 150,
+          attentionSince: null,
+        },
+      },
+    };
+
+    const spaces = [
+      makeSpace("sp-main", "/repos/terux"),
+      makeSpace("sp-child", "/worktrees/feat-x"),
+    ];
+
+    const ui = render(() => (
+      <ProjectsView
+        visible={true}
+        spaces={spaces}
+        activeSpaceId="sp-main"
+        onCloseSpace={vi.fn()}
+      />
+    ));
+
+    expect(await ui.findByText("Implement API endpoint")).toBeTruthy();
+    expect(ui.getByText("Claude")).toBeTruthy();
+    expect(ui.getByText("Asking")).toBeTruthy();
+    expect(ui.getByText("Explore")).toBeTruthy();
+    expect(
+      ui.getByText("Install agent hooks for live questions and subagents"),
+    ).toBeTruthy();
+    expect(treeSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(ui.getByRole("button", { name: /Implement API endpoint/ }));
+    await vi.waitFor(() => {
+      expect(workspaceAction).toHaveBeenNthCalledWith(1, {
+        kind: "switchSpace",
+        spaceId: "sp-child",
+      });
+      expect(workspaceAction).toHaveBeenNthCalledWith(2, {
+        kind: "focusTab",
+        tabId: 22,
+      });
+      expect(paneSpy).toHaveBeenCalledWith(22, { kind: "focus", leafId: 33 });
     });
   });
 });

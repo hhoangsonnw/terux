@@ -361,6 +361,7 @@ command_group!(
         modules::projects::project_rename,
         modules::projects::project_remove,
         modules::projects::project_worktree_stats,
+        modules::orchestration::tree::orchestration_agent_tree,
         git::commands_review::git_worktree_remove,
         git::commands_review::git_worktree_prune,
         git::commands_review::git_checkpoint_create,

@@ -902,3 +902,133 @@ fn worker_nesting_enforces_depth_limit_3() {
     assert_eq!(err.code(), "depth_exceeded");
 }
 
+#[test]
+fn collect_worker_nodes_filters_released_and_closed_orphans() {
+    use std::collections::HashSet;
+    use super::tree::collect_worker_nodes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("tree.sqlite3")).unwrap();
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    // Run 1 (remains open): active parent worker + settled child worker + released worker.
+    let (r1, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Open run" }),
+        Some(10),
+    )
+    .unwrap();
+    let r1_id = r1["run"]["id"].as_str().unwrap().to_owned();
+
+    let (w_parent, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": r1_id, "spec": "Parent spec", "title": "Parent task", "command": "echo p" }),
+        Some(10),
+    )
+    .unwrap();
+    let p_pane = w_parent["paneId"].as_u64().unwrap() as u32;
+
+    let (w_child, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": r1_id, "spec": "Child spec", "title": "Child task", "command": "echo c" }),
+        Some(p_pane),
+    )
+    .unwrap();
+    let c_pane = w_child["paneId"].as_u64().unwrap() as u32;
+    let c_dsp = w_child["dispatch"]["id"].as_str().unwrap().to_owned();
+    let c_task = w_child["task"]["id"].as_str().unwrap().to_owned();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({
+            "taskId": c_task,
+            "dispatchId": c_dsp,
+            "outcome": "succeeded",
+            "summary": "Child finished"
+        }),
+        Some(c_pane),
+    )
+    .unwrap();
+
+    let (w_released, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": r1_id, "spec": "Temp spec", "title": "Released task", "command": "echo r" }),
+        Some(10),
+    )
+    .unwrap();
+    let rel_dsp = w_released["dispatch"]["id"].as_str().unwrap().to_owned();
+    dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_STOP,
+        json!({ "dispatchId": rel_dsp }),
+        Some(10),
+    )
+    .unwrap();
+    dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": rel_dsp }),
+        Some(10),
+    )
+    .unwrap();
+
+    // Run 2 (closed): one worker has its pane still open, another pane was closed without release.
+    let (r2, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Closed run" }),
+        Some(20),
+    )
+    .unwrap();
+    let r2_id = r2["run"]["id"].as_str().unwrap().to_owned();
+
+    let (w_kept, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": r2_id, "spec": "Kept open", "title": "Closed run open pane", "command": "echo k" }),
+        Some(20),
+    )
+    .unwrap();
+    let kept_pane = w_kept["paneId"].as_u64().unwrap() as u32;
+
+    let (w_orphan, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": r2_id, "spec": "Orphaned", "title": "Closed run closed pane", "command": "echo o" }),
+        Some(20),
+    )
+    .unwrap();
+    let orphan_pane = w_orphan["paneId"].as_u64().unwrap() as u32;
+
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CLOSE,
+        json!({ "runId": r2_id }),
+        Some(20),
+    )
+    .unwrap();
+
+    let open_panes: HashSet<u32> = [p_pane, kept_pane].into_iter().collect();
+    let nodes = collect_worker_nodes(&hub, &open_panes).unwrap();
+    let titles: Vec<&str> = nodes.iter().map(|n| n.task_title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec!["Parent task", "Child task", "Closed run open pane"],
+        "released worker and closed-run orphan pane ({orphan_pane}) should be filtered out"
+    );
+    assert_eq!(nodes[0].status, "active");
+    assert_eq!(nodes[1].parent_pane_id, Some(p_pane));
+    assert_eq!(nodes[1].status, "succeeded");
+}
+

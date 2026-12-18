@@ -9,6 +9,7 @@ pub mod handlers;
 pub mod launcher;
 #[cfg(test)]
 mod tests;
+pub mod tree;
 pub mod worker_ops;
 
 pub const ORCHESTRATION_CHANGED_EVENT: &str = "terax:orchestration-changed";
@@ -37,7 +38,6 @@ impl OrchestrationService {
         Ok(opened)
     }
 
-    #[allow(dead_code)]
     pub fn hub_if_initialized(&self) -> Option<Arc<OrchHub>> {
         self.hub
             .lock()
