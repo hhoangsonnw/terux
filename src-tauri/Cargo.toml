@@ -17,11 +17,12 @@ members = [
     "crates/terax-glyphs",
     "crates/terax-lsp-codec",
     "crates/terax-markdown",
+    "crates/terax-orchestration",
     "crates/terax-state",
     "crates/terax-vt",
     "crates/terax-vt-sys",
 ]
-default-members = [".", "crates/terax-ai", "crates/terax-block-search", "crates/terax-cli", "crates/terax-control-protocol", "crates/terax-frame-meta", "crates/terax-glyphs", "crates/terax-lsp-codec", "crates/terax-markdown", "crates/terax-state"]
+default-members = [".", "crates/terax-ai", "crates/terax-block-search", "crates/terax-cli", "crates/terax-control-protocol", "crates/terax-frame-meta", "crates/terax-glyphs", "crates/terax-lsp-codec", "crates/terax-markdown", "crates/terax-orchestration", "crates/terax-state"]
 resolver = "2"
 
 [workspace.package]

@@ -1,0 +1,13 @@
+[package]
+name = "terax-orchestration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+getrandom = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"
