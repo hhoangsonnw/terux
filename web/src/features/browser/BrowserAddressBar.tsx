@@ -109,6 +109,7 @@ export function BrowserAddressBar(props: {
   onSwitchTab(tabId: number): void;
   onToggleAdblock(): void;
   onToggleAdblockSite(): void;
+  onClearSiteData?(clearAll: boolean): void;
 }) {
   let input!: HTMLInputElement;
   const listboxId = createUniqueId();
@@ -629,6 +630,20 @@ export function BrowserAddressBar(props: {
                   {props.adblockRuleCount} WebKit rules + YouTube skip
                 </span>
               </MenuItem>
+              <Show
+                when={Boolean(props.adblockSiteHost && props.onClearSiteData)}
+              >
+                <MenuItem onSelect={() => props.onClearSiteData?.(false)}>
+                  <span class="truncate">
+                    Clear cookies &amp; cache for {props.adblockSiteHost}
+                  </span>
+                </MenuItem>
+              </Show>
+              <Show when={Boolean(props.onClearSiteData)}>
+                <MenuItem onSelect={() => props.onClearSiteData?.(true)}>
+                  <span>Clear all browser cookies &amp; cache</span>
+                </MenuItem>
+              </Show>
             </>
           )}
         </DropdownMenu>

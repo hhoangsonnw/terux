@@ -464,6 +464,7 @@ command_group!(
         modules::browser::credentials::browser_delete_login,
         modules::browser::credentials::browser_confirm_save_login,
         modules::browser::credentials::browser_dismiss_save_login,
+        modules::browser::credentials::browser_clear_site_data,
         modules::browser::omnibox::browser_omnibox_local,
         modules::browser::omnibox::browser_omnibox_remote,
         modules::browser::omnibox::browser_history_remove,

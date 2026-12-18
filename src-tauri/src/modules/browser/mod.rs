@@ -567,6 +567,8 @@ async fn open_validated_target(
 ) -> Result<BrowserStateSnapshot, String> {
     require_main(&webview)?;
     let app = webview.app_handle().clone();
+    // Auto-heal any legacy leading-dot host cookie collisions once before loading pages.
+    credentials::wk_cookies::sanitize_cookie_store_once(&app).await;
     let label = webview_label(tab_id);
     let target_url_str = match &target {
         ValidatedTarget::Web(url) => url.as_str(),

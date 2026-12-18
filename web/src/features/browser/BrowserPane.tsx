@@ -75,6 +75,28 @@ function formatOriginHost(origin: string): string {
   }
 }
 
+function resolveGoogleContinueUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const cont = parsed.searchParams.get("continue");
+    if (!cont) return null;
+    const target = new URL(cont);
+    if (target.protocol !== "http:" && target.protocol !== "https:")
+      return null;
+    const host = target.hostname.toLowerCase();
+    if (
+      host === "accounts.google.com" ||
+      host === "accounts.youtube.com" ||
+      host === "support.google.com"
+    ) {
+      return null;
+    }
+    return target.toString();
+  } catch {
+    return null;
+  }
+}
+
 function parseUrlOriginHost(rawUrl: string): {
   origin: string | null;
   host: string | null;
@@ -139,6 +161,7 @@ export function BrowserPane(props: {
   const [dialogDetectKind, setDialogDetectKind] = createSignal<
     "logins" | "cookies"
   >("logins");
+  const [dialogDetectFilter, setDialogDetectFilter] = createSignal("");
   const [savedLogins, setSavedLogins] = createSignal<SavedBrowserLogin[]>([]);
   const [dismissedGoogleAuth, setDismissedGoogleAuth] = createSignal(false);
   const [dismissedAutofillOrigin, setDismissedAutofillOrigin] = createSignal<
@@ -189,8 +212,17 @@ export function BrowserPane(props: {
     const host = currentHost();
     return host === "accounts.google.com" || host === "accounts.youtube.com";
   });
+  const isCookieMismatchPage = createMemo(() => {
+    const u = liveUrl();
+    const host = currentHost();
+    return (
+      u.includes("CookieMismatch") ||
+      (host === "support.google.com" && u.includes("/accounts/answer/32050"))
+    );
+  });
   const showGoogleAuthBanner = createMemo(
-    () => isGoogleAuthPage() && !dismissedGoogleAuth(),
+    () =>
+      (isGoogleAuthPage() || isCookieMismatchPage()) && !dismissedGoogleAuth(),
   );
   const showAutofillBanner = createMemo(() => {
     const origin = currentOrigin();
@@ -249,9 +281,11 @@ export function BrowserPane(props: {
   function openCredentials(options?: {
     preferSaved?: boolean;
     detectKind?: "logins" | "cookies";
+    detectFilter?: string;
   }) {
     setDialogPreferSaved(options?.preferSaved ?? savedLoginCount() > 0);
     setDialogDetectKind(options?.detectKind ?? "logins");
+    setDialogDetectFilter(options?.detectFilter ?? "");
     setCredentialsOpen(true);
   }
 
@@ -557,7 +591,7 @@ export function BrowserPane(props: {
   );
 
   createEffect(
-    () => isGoogleAuthPage(),
+    () => isGoogleAuthPage() || isCookieMismatchPage(),
     (isAuth) => {
       if (!isAuth) setDismissedGoogleAuth(false);
     },
@@ -696,6 +730,24 @@ export function BrowserPane(props: {
             })
             .catch(() => {});
         }}
+        onClearSiteData={(clearAll) => {
+          const current = liveUrl();
+          void browserCommands
+            .browserClearSiteData(clearAll ? null : current || null, clearAll)
+            .then(() => {
+              if (!hasWebview()) return;
+              if (isCookieMismatchPage()) {
+                setDismissedGoogleAuth(false);
+                void openTarget(
+                  resolveGoogleContinueUrl(current) ??
+                    "https://accounts.google.com/",
+                );
+              } else {
+                void browserCommands.browserReload(props.tabId).catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }}
       />
       <Show when={findOpen()}>
         <div class="flex h-8 shrink-0 items-center gap-1 border-b border-border/60 bg-card/30 px-2">
@@ -773,17 +825,42 @@ export function BrowserPane(props: {
           class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/8 px-3 py-1.5 text-xs"
         >
           <span class="min-w-0 truncate text-foreground">
-            Google blocks direct sign-in in embedded browsers. Import your
-            signed-in session or continue in your default browser.
+            {isCookieMismatchPage()
+              ? "Google redirected because of mismatched or stale cookies. Clear Google cookies to sign in fresh, or import your signed-in browser session."
+              : "Google blocks direct sign-in in embedded browsers. Import your signed-in session or continue in your default browser."}
           </span>
           <div class="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              class="h-6 px-2 text-[11px]"
+              onClick={() => {
+                const current = liveUrl();
+                void browserCommands
+                  .browserClearSiteData(current, false)
+                  .then(() => {
+                    setDismissedGoogleAuth(false);
+                    void openTarget(
+                      resolveGoogleContinueUrl(current) ??
+                        "https://accounts.google.com/",
+                    );
+                  })
+                  .catch(() => {});
+              }}
+            >
+              Clear Cookies &amp; Retry
+            </Button>
             <Button
               type="button"
               size="sm"
               variant="secondary"
               class="h-6 px-2 text-[11px]"
               onClick={() =>
-                openCredentials({ preferSaved: false, detectKind: "cookies" })
+                openCredentials({
+                  preferSaved: false,
+                  detectKind: "cookies",
+                  detectFilter: "google.com",
+                })
               }
             >
               Import Session
@@ -1032,18 +1109,41 @@ export function BrowserPane(props: {
             currentOrigin={currentOrigin()}
             preferSavedTab={dialogPreferSaved()}
             initialDetectKind={dialogDetectKind()}
+            initialDetectFilter={dialogDetectFilter()}
             onClose={() => setCredentialsOpen(false)}
             onSavedChanged={refreshSavedLogins}
             onImported={(notice) => {
               refreshSavedLogins();
               const host = currentHost();
-              if (
-                notice.importedCookies > 0 &&
-                hasWebview() &&
-                host &&
-                notice.domains.some((dom) => cookieMatchesHost(dom, host))
-              ) {
-                void browserCommands.browserReload(props.tabId).catch(() => {});
+              if (notice.importedCookies > 0 && hasWebview()) {
+                const hasGoogleCookies = notice.domains.some(
+                  (dom) =>
+                    cookieMatchesHost(dom, "google.com") ||
+                    cookieMatchesHost("google.com", dom) ||
+                    dom.includes("google.") ||
+                    dom.includes("youtube."),
+                );
+                if (
+                  (isGoogleAuthPage() || isCookieMismatchPage()) &&
+                  hasGoogleCookies
+                ) {
+                  setDismissedGoogleAuth(false);
+                  const dest =
+                    resolveGoogleContinueUrl(liveUrl()) ??
+                    "https://www.google.com/";
+                  void openTarget(dest);
+                } else if (
+                  host &&
+                  notice.domains.some(
+                    (dom) =>
+                      cookieMatchesHost(dom, host) ||
+                      cookieMatchesHost(host, dom),
+                  )
+                ) {
+                  void browserCommands
+                    .browserReload(props.tabId)
+                    .catch(() => {});
+                }
               }
             }}
           />

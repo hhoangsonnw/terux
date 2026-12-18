@@ -135,11 +135,18 @@ pub fn validate_target(raw: &str, registry: &WorkspaceRegistry) -> Result<Valida
 
 /// Checks whether an in-page navigation triggered inside a child webview is permitted.
 pub fn is_navigation_allowed(url: &tauri::Url, artifact_read_root: Option<&Path>) -> bool {
-    if url.as_str() == "about:blank" {
+    let raw = url.as_str();
+    if matches!(raw, "about:blank" | "about:srcdoc")
+        || raw.starts_with("about:blank#")
+        || raw.starts_with("about:blank?")
+        || raw.starts_with("about:srcdoc#")
+        || raw.starts_with("about:srcdoc?")
+    {
         return true;
     }
     match url.scheme() {
-        "http" | "https" => validate_web_url(url.as_str()).is_ok(),
+        "http" | "https" => validate_web_url(raw).is_ok(),
+        "blob" => validate_web_url(url.path()).is_ok(),
         "file" => {
             let Some(root) = artifact_read_root else {
                 return false;
@@ -341,6 +348,22 @@ mod tests {
 
         assert!(is_navigation_allowed(
             &tauri::Url::parse("about:blank").unwrap(),
+            None
+        ));
+        assert!(is_navigation_allowed(
+            &tauri::Url::parse("about:srcdoc").unwrap(),
+            None
+        ));
+        assert!(is_navigation_allowed(
+            &tauri::Url::parse("blob:https://accounts.google.com/abc-123").unwrap(),
+            None
+        ));
+        assert!(!is_navigation_allowed(
+            &tauri::Url::parse("blob:https://tauri.localhost/abc-123").unwrap(),
+            None
+        ));
+        assert!(!is_navigation_allowed(
+            &tauri::Url::parse("data:text/html,<h1>hi</h1>").unwrap(),
             None
         ));
         assert!(is_navigation_allowed(

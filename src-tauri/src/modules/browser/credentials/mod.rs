@@ -387,6 +387,17 @@ pub async fn browser_dismiss_save_login(
     Ok(())
 }
 
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_clear_site_data(
+    webview: Webview,
+    url: Option<String>,
+    clear_all: bool,
+) -> Result<u32, String> {
+    super::require_main(&webview)?;
+    wk_cookies::clear_site_data(webview.app_handle(), url.as_deref(), clear_all).await
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};

@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   browserDeleteLogin: vi.fn(),
   browserConfirmSaveLogin: vi.fn(),
   browserDismissSaveLogin: vi.fn(),
+  browserClearSiteData: vi.fn(),
   browserOmniboxLocal: vi.fn(),
   browserOmniboxRemote: vi.fn(),
   browserHistoryRemove: vi.fn(),
@@ -70,6 +71,7 @@ vi.mock("@/core/browserBindings", () => ({
     browserDeleteLogin: mocks.browserDeleteLogin,
     browserConfirmSaveLogin: mocks.browserConfirmSaveLogin,
     browserDismissSaveLogin: mocks.browserDismissSaveLogin,
+    browserClearSiteData: mocks.browserClearSiteData,
     browserOmniboxLocal: mocks.browserOmniboxLocal,
     browserOmniboxRemote: mocks.browserOmniboxRemote,
     browserHistoryRemove: mocks.browserHistoryRemove,
@@ -188,6 +190,7 @@ beforeEach(() => {
   mocks.browserDeleteLogin.mockResolvedValue(null);
   mocks.browserConfirmSaveLogin.mockResolvedValue(true);
   mocks.browserDismissSaveLogin.mockResolvedValue(null);
+  mocks.browserClearSiteData.mockResolvedValue(5);
   mocks.browserOmniboxLocal.mockResolvedValue([]);
   mocks.browserOmniboxRemote.mockResolvedValue([]);
   mocks.browserHistoryRemove.mockResolvedValue(null);
@@ -813,6 +816,10 @@ describe("BrowserPane", () => {
       "Frozen page preview",
     )) as HTMLImageElement;
     expect(frozenImg.src).toContain("data:image/jpeg;base64");
+    const importGoogleBtn = await screen.findByRole("button", {
+      name: "Import Selected (1)",
+    });
+    expect(importGoogleBtn).toBeDefined();
 
     const [closeBtn] = screen.getAllByRole("button", { name: "Close" });
     if (!closeBtn) throw new Error("Close button missing");
@@ -902,5 +909,126 @@ describe("BrowserPane", () => {
       }),
     );
     await vi.waitFor(() => expect(mocks.workspaceClose).toHaveBeenCalled());
+  });
+
+  it("handles CookieMismatch recovery banner, post-import Google redirect, and shield clear-data menu", async () => {
+    const mismatchUrl =
+      "https://support.google.com/accounts/answer/32050?hl=en&ctx=ch_CookieMismatch&ai1hc=1";
+    mocks.browserNavigate.mockResolvedValue(
+      makeSnapshot({
+        url: mismatchUrl,
+        title: "Clear cache & cookies - Google Account Help",
+      }),
+    );
+    mocks.browserDetectCredentialSources.mockResolvedValue([
+      {
+        sourceId: "chrome::Default",
+        browserName: "Google Chrome",
+        profileName: "Default",
+        family: "chromium",
+        logins: [],
+        cookieDomains: [
+          { host: "google.com", cookieCount: 15 },
+          { host: "github.com", cookieCount: 3 },
+        ],
+      },
+    ]);
+    mocks.browserAdblockStatus.mockResolvedValue({
+      enabled: true,
+      sitePaused: false,
+      siteHost: "support.google.com",
+      ruleCount: 47,
+    });
+
+    const ui = render(() => (
+      <BrowserPane
+        tabId={42}
+        url={mismatchUrl}
+        visible={true}
+        workspace={{ kind: "local" }}
+        onStateChange={vi.fn()}
+      />
+    ));
+
+    await vi.waitFor(() => expect(mocks.browserNavigate).toHaveBeenCalled());
+    const banner = await ui.findByRole("region", {
+      name: "Google sign-in assistance",
+    });
+    expect(banner.textContent).toContain("mismatched or stale cookies");
+
+    // 1. Clear Cookies & Retry clears site data and navigates to clean accounts.google.com
+    mocks.browserNavigate.mockResolvedValueOnce(
+      makeSnapshot({
+        url: "https://accounts.google.com/",
+        title: "Sign in - Google Accounts",
+      }),
+    );
+    fireEvent.click(ui.getByRole("button", { name: /Clear Cookies & Retry/ }));
+    await vi.waitFor(() =>
+      expect(mocks.browserClearSiteData).toHaveBeenCalledWith(
+        mismatchUrl,
+        false,
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.browserNavigate).toHaveBeenCalledWith(
+        42,
+        "https://accounts.google.com/",
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+
+    // 2. Import Session pre-filters google.com, pre-selects Google domains, and redirects to www.google.com
+    mocks.browserNavigate.mockResolvedValueOnce(
+      makeSnapshot({
+        url: "https://www.google.com/",
+        title: "Google",
+      }),
+    );
+    fireEvent.click(ui.getByRole("button", { name: "Import Session" }));
+    const importBtn = await screen.findByRole("button", {
+      name: "Import Selected (1)",
+    });
+    fireEvent.click(importBtn);
+    await vi.waitFor(() =>
+      expect(mocks.browserImportCookies).toHaveBeenCalledWith(
+        "chrome::Default",
+        ["google.com"],
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.browserNavigate).toHaveBeenCalledWith(
+        42,
+        "https://www.google.com/",
+        { x: 20, y: 80, width: 900, height: 600 },
+        false,
+      ),
+    );
+    const [closeImportBtn] = screen.getAllByRole("button", { name: "Close" });
+    if (!closeImportBtn) throw new Error("Close button missing");
+    fireEvent.click(closeImportBtn);
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        42,
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+
+    // 3. Shield menu Clear cookies & cache action clears current host data
+    mocks.browserClearSiteData.mockClear();
+    fireEvent.click(ui.getByRole("button", { name: "Ad blocker" }));
+    flush();
+    const clearItem = await screen.findByRole("menuitem", {
+      name: /Clear cookies & cache for support\.google\.com/,
+    });
+    fireEvent.click(clearItem);
+    await vi.waitFor(() =>
+      expect(mocks.browserClearSiteData).toHaveBeenCalledWith(
+        "https://www.google.com/",
+        false,
+      ),
+    );
   });
 });

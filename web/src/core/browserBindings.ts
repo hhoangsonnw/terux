@@ -29,6 +29,7 @@ export const commands = {
 	browserDeleteLogin: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_delete_login", { loginId }, options),
 	browserConfirmSaveLogin: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("browser_confirm_save_login", { tabId }, options),
 	browserDismissSaveLogin: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_dismiss_save_login", { tabId }, options),
+	browserClearSiteData: (url: string | null, clearAll: boolean, options?: InvokeOptions) => __TAURI_INVOKE<number>("browser_clear_site_data", { url, clearAll }, options),
 	browserOmniboxLocal: (tabId: number, query: string, options?: InvokeOptions) => __TAURI_INVOKE<BrowserOmniboxSuggestion_Serialize[]>("browser_omnibox_local", { tabId, query }, options),
 	browserOmniboxRemote: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<BrowserOmniboxSuggestion_Serialize[]>("browser_omnibox_remote", { query }, options),
 	browserHistoryRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_history_remove", { id }, options),

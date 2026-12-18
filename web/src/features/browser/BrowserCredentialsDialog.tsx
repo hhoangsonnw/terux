@@ -46,6 +46,7 @@ export function BrowserCredentialsDialog(props: {
   currentOrigin: string | null;
   preferSavedTab?: boolean;
   initialDetectKind?: DetectKind;
+  initialDetectFilter?: string;
   onClose(): void;
   onImported(notice: ImportedCredentialsNotice): void;
   onSavedChanged(): void;
@@ -64,7 +65,9 @@ export function BrowserCredentialsDialog(props: {
   );
   const [detecting, setDetecting] = createSignal(true);
   const [detectError, setDetectError] = createSignal<string | null>(null);
-  const [detectFilter, setDetectFilter] = createSignal("");
+  const [detectFilter, setDetectFilter] = createSignal(
+    untrack(() => props.initialDetectFilter ?? ""),
+  );
   const [selectedLoginIds, setSelectedLoginIds] = createSignal<number[]>([]);
   const [selectedDomains, setSelectedDomains] = createSignal<string[]>([]);
   const [importing, setImporting] = createSignal(false);
@@ -125,18 +128,40 @@ export function BrowserCredentialsDialog(props: {
     setSelectedSourceId(source.sourceId);
     setSelectedLoginIds([]);
     setSelectedDomains([]);
+    let nextKind = detectKind();
     if (
-      detectKind() === "logins" &&
+      nextKind === "logins" &&
       source.logins.length === 0 &&
       source.cookieDomains.length > 0
     ) {
+      nextKind = "cookies";
       setDetectKind("cookies");
     } else if (
       source.logins.length > 0 &&
-      detectKind() === "cookies" &&
+      nextKind === "cookies" &&
       source.cookieDomains.length === 0
     ) {
+      nextKind = "logins";
       setDetectKind("logins");
+    }
+    if (
+      nextKind === "cookies" &&
+      detectFilter().trim().toLowerCase() === "google.com"
+    ) {
+      const googleHosts = source.cookieDomains
+        .filter((d) => {
+          const h = d.host.toLowerCase();
+          return (
+            h === "google.com" ||
+            h.endsWith(".google.com") ||
+            h === "youtube.com" ||
+            h.endsWith(".youtube.com")
+          );
+        })
+        .map((d) => d.host);
+      if (googleHosts.length > 0) {
+        setSelectedDomains(googleHosts);
+      }
     }
   }
 

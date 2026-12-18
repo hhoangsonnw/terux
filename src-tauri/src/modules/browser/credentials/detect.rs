@@ -14,7 +14,7 @@ use super::crypto::{
 };
 use super::sqlite::{ReadOnlyDb, copy_db_to_temp};
 use super::store::{NewSavedLogin, origin_of_url};
-use super::wk_cookies::ImportedCookie;
+use super::wk_cookies::{ImportedCookie, cookie_host_matches_roots, is_google_sso_host};
 
 /// Seconds between Windows/Chromium FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
 const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
@@ -658,10 +658,11 @@ fn extract_chromium_cookies(
         ))
     })?;
 
+    let include_google = wanted_domains.iter().any(|d| is_google_sso_host(d));
     let matching: Vec<_> = rows
         .into_iter()
         .filter(|(host, name, ..)| {
-            !name.is_empty() && wanted_domains.contains(&normalize_cookie_domain(host))
+            !name.is_empty() && cookie_host_matches_roots(host, wanted_domains, include_google)
         })
         .collect();
     if matching.is_empty() {
@@ -749,9 +750,10 @@ pub(crate) fn extract_firefox_cookies_from_profile(
         ))
     })?;
 
+    let include_google = wanted_domains.iter().any(|d| is_google_sso_host(d));
     let mut out = Vec::new();
     for (host, name, value, path, expiry, secure, http_only, same_site) in rows {
-        if name.is_empty() || !wanted_domains.contains(&normalize_cookie_domain(&host)) {
+        if name.is_empty() || !cookie_host_matches_roots(&host, wanted_domains, include_google) {
             continue;
         }
         out.push(ImportedCookie {
@@ -870,5 +872,39 @@ mod tests {
         assert!(cookies[0].secure);
         assert!(cookies[0].http_only);
         assert_eq!(cookies[0].same_site.as_deref(), Some("lax"));
+    }
+
+    #[test]
+    fn extracts_subdomains_and_google_sso_family_cookies_together() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ff_db = tmp.path().join("cookies.sqlite");
+        exec_test_sql(
+            &ff_db,
+            "CREATE TABLE moz_cookies (
+                host TEXT,
+                name TEXT,
+                value TEXT,
+                path TEXT,
+                expiry INTEGER,
+                isSecure INTEGER,
+                isHttpOnly INTEGER,
+                sameSite INTEGER
+            );
+            INSERT INTO moz_cookies VALUES ('.google.com', 'SID', 'sid1', '/', 4000000000, 1, 1, 0);
+            INSERT INTO moz_cookies VALUES ('accounts.google.com', '__Host-1PLSID', 'plsid1', '/', 4000000000, 1, 1, 0);
+            INSERT INTO moz_cookies VALUES ('mail.google.com', 'OSID', 'osid1', '/', 4000000000, 1, 1, 0);
+            INSERT INTO moz_cookies VALUES ('.youtube.com', 'LOGIN_INFO', 'yt1', '/', 4000000000, 1, 1, 0);
+            INSERT INTO moz_cookies VALUES ('linear.app', 'sid', 'abc', '/', 4000000000, 1, 1, 2);",
+        )
+        .expect("seed google family db");
+
+        let wanted: HashSet<String> = [normalize_cookie_domain("google.com")].into_iter().collect();
+        let cookies = extract_firefox_cookies_from_profile(tmp.path(), &wanted).expect("extract");
+        assert_eq!(cookies.len(), 4);
+        assert!(cookies.iter().any(|c| c.host == ".google.com" && c.name == "SID"));
+        assert!(cookies.iter().any(|c| c.host == "accounts.google.com" && c.name == "__Host-1PLSID"));
+        assert!(cookies.iter().any(|c| c.host == "mail.google.com" && c.name == "OSID"));
+        assert!(cookies.iter().any(|c| c.host == ".youtube.com" && c.name == "LOGIN_INFO"));
+        assert!(!cookies.iter().any(|c| c.host == "linear.app"));
     }
 }
