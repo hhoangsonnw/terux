@@ -386,6 +386,18 @@ mod hook_end_to_end {
             terax_control_protocol::METHOD_BROWSER_WAIT,
             terax_control_protocol::METHOD_BROWSER_SCREENSHOT,
             terax_control_protocol::METHOD_BROWSER_CLOSE,
+            terax_control_protocol::METHOD_ORCH_RUN_CREATE,
+            terax_control_protocol::METHOD_ORCH_RUN_LIST,
+            terax_control_protocol::METHOD_ORCH_RUN_SHOW,
+            terax_control_protocol::METHOD_ORCH_RUN_CLOSE,
+            terax_control_protocol::METHOD_ORCH_TASK_CREATE,
+            terax_control_protocol::METHOD_ORCH_TASK_LIST,
+            terax_control_protocol::METHOD_ORCH_TASK_UPDATE,
+            terax_control_protocol::METHOD_ORCH_MESSAGE_SEND,
+            terax_control_protocol::METHOD_ORCH_MESSAGE_CHECK,
+            terax_control_protocol::METHOD_ORCH_MESSAGE_ASK,
+            terax_control_protocol::METHOD_ORCH_MESSAGE_REPLY,
+            terax_control_protocol::METHOD_ORCH_WORKER_DONE,
         ] {
             request.method = method.into();
             assert!(authenticate(&request, &server.state, server.host.as_ref()).is_ok());

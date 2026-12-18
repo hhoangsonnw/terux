@@ -73,6 +73,7 @@ terax-control-protocol = { path = "crates/terax-control-protocol", features = ["
 terax-frame-meta = { path = "crates/terax-frame-meta" }
 terax-lsp-codec = { path = "crates/terax-lsp-codec" }
 terax-markdown = { path = "crates/terax-markdown", features = ["specta"] }
+terax-orchestration = { path = "crates/terax-orchestration" }
 terax-state = { path = "crates/terax-state" }
 terax-vt = { path = "crates/terax-vt", optional = true }
 portable-pty = "0.9"

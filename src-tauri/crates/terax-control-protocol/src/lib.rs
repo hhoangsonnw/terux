@@ -41,6 +41,18 @@ pub const METHOD_BROWSER_EVAL: &str = "browser.eval";
 pub const METHOD_BROWSER_WAIT: &str = "browser.wait";
 pub const METHOD_BROWSER_SCREENSHOT: &str = "browser.screenshot";
 pub const METHOD_BROWSER_CLOSE: &str = "browser.close";
+pub const METHOD_ORCH_RUN_CREATE: &str = "orch.run.create";
+pub const METHOD_ORCH_RUN_LIST: &str = "orch.run.list";
+pub const METHOD_ORCH_RUN_SHOW: &str = "orch.run.show";
+pub const METHOD_ORCH_RUN_CLOSE: &str = "orch.run.close";
+pub const METHOD_ORCH_TASK_CREATE: &str = "orch.task.create";
+pub const METHOD_ORCH_TASK_LIST: &str = "orch.task.list";
+pub const METHOD_ORCH_TASK_UPDATE: &str = "orch.task.update";
+pub const METHOD_ORCH_MESSAGE_SEND: &str = "orch.message.send";
+pub const METHOD_ORCH_MESSAGE_CHECK: &str = "orch.message.check";
+pub const METHOD_ORCH_MESSAGE_ASK: &str = "orch.message.ask";
+pub const METHOD_ORCH_MESSAGE_REPLY: &str = "orch.message.reply";
+pub const METHOD_ORCH_WORKER_DONE: &str = "orch.worker.done";
 pub const SERVER_RESPONSE_ID: &str = "server";
 pub const METHODS: &[&str] = &[
     METHOD_PING,
@@ -76,6 +88,18 @@ pub const METHODS: &[&str] = &[
     METHOD_BROWSER_WAIT,
     METHOD_BROWSER_SCREENSHOT,
     METHOD_BROWSER_CLOSE,
+    METHOD_ORCH_RUN_CREATE,
+    METHOD_ORCH_RUN_LIST,
+    METHOD_ORCH_RUN_SHOW,
+    METHOD_ORCH_RUN_CLOSE,
+    METHOD_ORCH_TASK_CREATE,
+    METHOD_ORCH_TASK_LIST,
+    METHOD_ORCH_TASK_UPDATE,
+    METHOD_ORCH_MESSAGE_SEND,
+    METHOD_ORCH_MESSAGE_CHECK,
+    METHOD_ORCH_MESSAGE_ASK,
+    METHOD_ORCH_MESSAGE_REPLY,
+    METHOD_ORCH_WORKER_DONE,
 ];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -279,6 +303,18 @@ mod tests {
                 "browser.wait",
                 "browser.screenshot",
                 "browser.close",
+                "orch.run.create",
+                "orch.run.list",
+                "orch.run.show",
+                "orch.run.close",
+                "orch.task.create",
+                "orch.task.list",
+                "orch.task.update",
+                "orch.message.send",
+                "orch.message.check",
+                "orch.message.ask",
+                "orch.message.reply",
+                "orch.worker.done",
             ]
         );
         let unique: std::collections::HashSet<&str> = METHODS.iter().copied().collect();

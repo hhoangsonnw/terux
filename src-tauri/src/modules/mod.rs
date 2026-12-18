@@ -21,6 +21,7 @@ pub mod legacy_store;
 pub mod lsp;
 pub mod markdown;
 pub mod net;
+pub mod orchestration;
 pub mod palette;
 pub mod proc;
 pub mod projects;

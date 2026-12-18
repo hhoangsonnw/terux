@@ -718,6 +718,7 @@ pub fn run() {
         }))
         .manage(modules::workspace_state::WorkspaceService::default())
         .manage(modules::projects::ProjectsState::default())
+        .manage(modules::orchestration::OrchestrationService::default())
         .manage(modules::browser::BrowserState::default())
         .manage(modules::browser::BrowserZoomState::default())
         .manage(modules::browser::BrowserDownloadsState::default())

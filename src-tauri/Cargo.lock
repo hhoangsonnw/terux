@@ -5084,6 +5084,7 @@ dependencies = [
  "terax-frame-meta",
  "terax-lsp-codec",
  "terax-markdown",
+ "terax-orchestration",
  "terax-state",
  "terax-vt",
  "tokio",
