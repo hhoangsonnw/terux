@@ -325,7 +325,9 @@ impl PtyState {
                 .ok_or_else(|| "terminal is not ready".to_string())?;
             (id, Arc::clone(session))
         };
-        match tauri::async_runtime::block_on(tokio::time::timeout(timeout, session.write(bytes))) {
+        match tauri::async_runtime::block_on(async {
+            tokio::time::timeout(timeout, session.write(bytes)).await
+        }) {
             Ok(result) => result.map(|()| pty_id),
             Err(_) => Err("timed out writing to terminal".into()),
         }

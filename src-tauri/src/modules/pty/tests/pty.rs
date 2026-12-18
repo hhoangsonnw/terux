@@ -245,3 +245,29 @@ fn recent_exits_records_codes_and_caps_at_limit() {
         Some(((MAX_RECENT_EXITS as u32 + 5) % 3) as i32)
     );
 }
+
+#[test]
+fn write_pane_blocking_runs_from_non_tokio_thread() {
+    let state = Arc::new(PtyState::default());
+    let session = open_in_pane(&state, 1, "main", Some(42));
+
+    let writer_state = Arc::clone(&state);
+    let result = std::thread::spawn(move || {
+        writer_state.write_pane_blocking(
+            "main",
+            42,
+            Some(1),
+            b"hi\n".to_vec(),
+            Duration::from_secs(2),
+        )
+    })
+    .join()
+    .expect("write_pane_blocking must not panic outside a Tokio runtime");
+
+    assert_eq!(result, Ok(1));
+
+    if let Some(taken) = state.take(1) {
+        drop(session);
+        reap(1, taken, "test cleanup");
+    }
+}
