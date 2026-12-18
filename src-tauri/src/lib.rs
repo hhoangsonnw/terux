@@ -355,13 +355,6 @@ command_group!(
         git::commands_tasks::task_worktree_restore,
         git::commands_tasks::task_worktree_disk_usage,
         modules::projects::project_list,
-        modules::projects::project_add_local,
-        modules::projects::project_clone,
-        modules::projects::project_clone_cancel,
-        modules::projects::project_rename,
-        modules::projects::project_remove,
-        modules::projects::project_worktree_stats,
-        modules::orchestration::tree::orchestration_agent_tree,
         git::commands_review::git_worktree_remove,
         git::commands_review::git_worktree_prune,
         git::commands_review::git_checkpoint_create,
@@ -518,6 +511,20 @@ command_group!(
     quota_handler,
     quota_commands,
     [modules::quota::quota_snapshot]
+);
+
+command_group!(
+    projects_handler,
+    projects_commands,
+    [
+        modules::projects::project_add_local,
+        modules::projects::project_clone,
+        modules::projects::project_clone_cancel,
+        modules::projects::project_rename,
+        modules::projects::project_remove,
+        modules::projects::project_worktree_stats,
+        modules::orchestration::tree::orchestration_agent_tree,
+    ]
 );
 
 #[cfg(test)]
@@ -767,6 +774,13 @@ pub fn run() {
                 }
                 cmd if cmd.starts_with("browser_") => browser_handler(invoke),
                 cmd if cmd.starts_with("quota_") => quota_handler(invoke),
+                "project_add_local"
+                | "project_clone"
+                | "project_clone_cancel"
+                | "project_rename"
+                | "project_remove"
+                | "project_worktree_stats"
+                | "orchestration_agent_tree" => projects_handler(invoke),
                 "state_stream_open" => modules::state_stream::invoke_open(invoke),
                 "ai_start_turn" => modules::ai::invoke_start_turn(invoke),
                 _ => main_handler(invoke),

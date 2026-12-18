@@ -1,16 +1,19 @@
 import {
   commands,
-  type OrchestrationAgentTree_Serialize,
   type ProjectView,
   type SpaceMeta_Serialize,
   type TaskBase,
   type TaskRecord_Serialize,
-  type WorktreeChangeStats_Serialize,
 } from "@/core/commands";
 import {
   notifyRepositoryChanged,
   onRepositoryChanged,
 } from "@/core/gitChanges";
+import {
+  type OrchestrationAgentTree_Serialize,
+  commands as projectsCommands,
+  type WorktreeChangeStats_Serialize,
+} from "@/core/projectsBindings";
 import { summarizeRemovalBlocker } from "@/features/source-control/worktreeBlockers";
 import { workspaceAction } from "@/features/tabs/workspaceAction";
 import { useTerminalAgents } from "@/features/terminal/terminalAgents";
@@ -292,7 +295,7 @@ export function ProjectsView(props: Props) {
     }
     orchInFlight = true;
     try {
-      const next = await commands.orchestrationAgentTree();
+      const next = await projectsCommands.orchestrationAgentTree();
       if (mounted) setOrchTree(next);
     } catch {
       /* orchestration tree refresh stays quiet when unavailable */
@@ -348,7 +351,7 @@ export function ProjectsView(props: Props) {
       const results: WorktreeChangeStats_Serialize[] = [];
       for (let i = 0; i < paths.length; i += statsBatchSize) {
         const batch = paths.slice(i, i + statsBatchSize);
-        const batchStats = await commands.projectWorktreeStats(batch);
+        const batchStats = await projectsCommands.projectWorktreeStats(batch);
         results.push(...batchStats);
       }
       if (!mounted) return;
@@ -467,7 +470,7 @@ export function ProjectsView(props: Props) {
     try {
       const picked = await commands.fsPickPaths("folder", null);
       if (!picked[0]) return;
-      const added = await commands.projectAddLocal(picked[0]);
+      const added = await projectsCommands.projectAddLocal(picked[0]);
       if (!mounted) return;
       setProjectExpanded(added.id, true);
       await loadProjects();
@@ -635,7 +638,7 @@ export function ProjectsView(props: Props) {
     const trimmed = nextName.trim();
     if (!trimmed || trimmed === project.name) return;
     try {
-      await commands.projectRename(project.id, trimmed);
+      await projectsCommands.projectRename(project.id, trimmed);
       await loadProjects();
     } catch (cause) {
       report(cause);
@@ -645,7 +648,7 @@ export function ProjectsView(props: Props) {
   async function handleConfirmRemoveProject(project: ProjectView) {
     setRemoveConfirm(null);
     try {
-      await commands.projectRemove(project.id);
+      await projectsCommands.projectRemove(project.id);
       await loadProjects();
     } catch (cause) {
       report(cause);

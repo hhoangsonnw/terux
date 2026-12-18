@@ -1,12 +1,14 @@
 import type {
   AgentEntity_Serialize,
   AgentState,
-  OrchestrationAgentTree_Serialize,
-  OrchestrationPaneNode_Serialize,
-  OrchestrationWorkerNode_Serialize,
   SpaceMeta_Serialize,
   SubagentSummary_Serialize,
 } from "@/core/commands";
+import type {
+  OrchestrationAgentTree_Serialize,
+  OrchestrationPaneNode_Serialize,
+  OrchestrationWorkerNode_Serialize,
+} from "@/core/projectsBindings";
 import { normalizePath } from "./projectModel";
 
 export type AgentTreeBadge =

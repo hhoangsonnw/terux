@@ -2,12 +2,14 @@ import type {
   Agent_Serialize,
   AgentEntity_Serialize,
   AgentState,
-  OrchestrationAgentTree_Serialize,
-  OrchestrationWorkerNode_Serialize,
   Provenance,
   SpaceMeta_Serialize,
   SubagentSummary_Serialize,
 } from "@/core/commands";
+import type {
+  OrchestrationAgentTree_Serialize,
+  OrchestrationWorkerNode_Serialize,
+} from "@/core/projectsBindings";
 import {
   buildWorktreeAgentTrees,
   canonicalAgentId,

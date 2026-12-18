@@ -1,9 +1,8 @@
+import { commands, type ProjectView } from "@/core/commands";
 import {
   type CloneProgress_Deserialize,
-  commands,
-  type ProjectView,
-} from "@/core/commands";
-import { normalizePath, repoNameFromUrl } from "./projectModel";
+  commands as projectsCommands,
+} from "@/core/projectsBindings";
 import { Button } from "@/ui/button";
 import { Dialog } from "@/ui/dialog";
 import { Input } from "@/ui/input";
@@ -11,6 +10,7 @@ import { Progress } from "@/ui/progress";
 import { Spinner } from "@/ui/spinner";
 import { Channel } from "@tauri-apps/api/core";
 import { createSignal, createUniqueId, Show } from "solid-js";
+import { normalizePath, repoNameFromUrl } from "./projectModel";
 
 export type CloneProjectDialogProps = {
   defaultCloneDir: string;
@@ -96,7 +96,7 @@ export function CloneProjectDialog(props: CloneProjectDialogProps) {
       const channel = new Channel<CloneProgress_Deserialize>((update) => {
         setProgress(update);
       });
-      const project = await commands.projectClone(
+      const project = await projectsCommands.projectClone(
         {
           cloneId,
           url: cleanUrl,
@@ -120,7 +120,7 @@ export function CloneProjectDialog(props: CloneProjectDialogProps) {
     const cloneId = activeCloneId();
     if (cloning() && cloneId) {
       setCancelling(true);
-      void commands.projectCloneCancel(cloneId).catch(() => {});
+      void projectsCommands.projectCloneCancel(cloneId).catch(() => {});
       return;
     }
     props.onDismiss();

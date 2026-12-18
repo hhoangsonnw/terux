@@ -1,13 +1,16 @@
 import {
   type AgentEntity_Serialize,
   commands,
-  type OrchestrationAgentTree_Serialize,
   type ProjectView,
   type SpaceMeta_Serialize,
   type TaskArchive_Serialize,
   type TaskRecord_Serialize,
   type WorktreeEntry_Serialize,
 } from "@/core/commands";
+import {
+  type OrchestrationAgentTree_Serialize,
+  commands as projectsCommands,
+} from "@/core/projectsBindings";
 import { ProjectsView } from "@/features/projects/ProjectsView";
 import { workspaceAction } from "@/features/tabs/workspaceAction";
 import {
@@ -129,11 +132,11 @@ describe("ProjectsView", () => {
       .spyOn(commands, "fsPickPaths")
       .mockResolvedValue(["/repos/terux"]);
     const projectAddLocal = vi
-      .spyOn(commands, "projectAddLocal")
+      .spyOn(projectsCommands, "projectAddLocal")
       .mockResolvedValue(sampleProject);
     vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([mainWorktree]);
     vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([]);
-    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([]);
+    vi.spyOn(projectsCommands, "projectWorktreeStats").mockResolvedValue([]);
 
     const ui = render(() => (
       <ProjectsView
@@ -170,7 +173,7 @@ describe("ProjectsView", () => {
       featWorktree,
     ]);
     vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([activeTask]);
-    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([
+    vi.spyOn(projectsCommands, "projectWorktreeStats").mockResolvedValue([
       { path: "/repos/terux", files: 2, added: 5, removed: 1, error: null },
       {
         path: "/worktrees/feat-x",
@@ -313,7 +316,7 @@ describe("ProjectsView", () => {
       featWorktree,
     ]);
     vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([activeTask]);
-    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([]);
+    vi.spyOn(projectsCommands, "projectWorktreeStats").mockResolvedValue([]);
 
     const treePayload: OrchestrationAgentTree_Serialize = {
       panes: [
@@ -339,7 +342,7 @@ describe("ProjectsView", () => {
       ],
     };
     const treeSpy = vi
-      .spyOn(commands, "orchestrationAgentTree")
+      .spyOn(projectsCommands, "orchestrationAgentTree")
       .mockResolvedValue(treePayload);
     const paneSpy = vi
       .spyOn(commands, "workspacePane")
@@ -474,10 +477,10 @@ describe("ProjectsView", () => {
     });
     vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([mainWorktree]);
     vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([]);
-    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([]);
+    vi.spyOn(projectsCommands, "projectWorktreeStats").mockResolvedValue([]);
 
     const recentMs = Date.now() - 8 * 3_600_000;
-    vi.spyOn(commands, "orchestrationAgentTree").mockResolvedValue({
+    vi.spyOn(projectsCommands, "orchestrationAgentTree").mockResolvedValue({
       panes: [
         { paneId: 10, tabId: 1, spaceId: "sp-main", title: "zsh" },
         { paneId: 20, tabId: 2, spaceId: "sp-main", title: "Using interview" },
@@ -581,8 +584,8 @@ describe("ProjectsView", () => {
     vi.spyOn(commands, "taskWorktreeList")
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([activeTask]);
-    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([]);
-    vi.spyOn(commands, "orchestrationAgentTree").mockResolvedValue({
+    vi.spyOn(projectsCommands, "projectWorktreeStats").mockResolvedValue([]);
+    vi.spyOn(projectsCommands, "orchestrationAgentTree").mockResolvedValue({
       panes: [],
       workers: [],
     });
@@ -654,8 +657,8 @@ describe("ProjectsView", () => {
       .mockResolvedValueOnce([mainWorktree, featWorktree])
       .mockResolvedValueOnce([mainWorktree]);
     vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([activeTask]);
-    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([]);
-    vi.spyOn(commands, "orchestrationAgentTree").mockResolvedValue({
+    vi.spyOn(projectsCommands, "projectWorktreeStats").mockResolvedValue([]);
+    vi.spyOn(projectsCommands, "orchestrationAgentTree").mockResolvedValue({
       panes: [],
       workers: [],
     });

@@ -1,0 +1,207 @@
+import type { QuotaSnapshot_Serialize } from "@/core/quotaBindings";
+import { QuotaStatusPill } from "@/features/statusbar/QuotaStatusPill";
+import { QUOTA_POLL_MS } from "@/features/statusbar/quotaModel";
+import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/core/quotaBindings", () => ({
+  commands: {
+    quotaSnapshot: vi.fn(),
+  },
+}));
+
+function setFocusState(
+  focused: boolean,
+  visibility: DocumentVisibilityState = "visible",
+) {
+  vi.spyOn(document, "hasFocus").mockReturnValue(focused);
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: visibility,
+  });
+}
+
+function makeSnapshot(opts: {
+  now: number;
+  claude5h?: number;
+  codex5h?: number;
+  stale?: boolean;
+}): QuotaSnapshot_Serialize {
+  return {
+    fetchedAtMs: opts.now,
+    providers: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        detected: true,
+        liveSupported: true,
+        status: opts.stale ? "rate_limited" : "ok",
+        plan: "Pro",
+        windows: [
+          {
+            id: "five_hour",
+            label: "5h",
+            usedPercent: opts.claude5h ?? 42,
+            resetsAtMs: opts.now + 2 * 3_600_000 + 14 * 60_000,
+          },
+          {
+            id: "seven_day",
+            label: "7d",
+            usedPercent: 19,
+            resetsAtMs: opts.now + 3 * 86_400_000,
+          },
+        ],
+        credits: { used: 3.5, limit: 100, balance: null, unit: "credits" },
+        stale: opts.stale ?? false,
+        message: opts.stale ? "Rate limited - using cached usage" : null,
+        updatedAtMs: opts.now,
+      },
+      {
+        id: "codex",
+        name: "Codex",
+        detected: true,
+        liveSupported: true,
+        status: "ok",
+        plan: "Free",
+        windows: [
+          {
+            id: "primary",
+            label: "5h",
+            usedPercent: opts.codex5h ?? 25,
+            resetsAtMs: opts.now + 4 * 3_600_000,
+          },
+        ],
+        credits: { used: null, limit: null, balance: 14.25, unit: "credits" },
+        stale: false,
+        message: null,
+        updatedAtMs: opts.now,
+      },
+      {
+        id: "gemini",
+        name: "Gemini",
+        detected: true,
+        liveSupported: false,
+        status: "detected_no_api",
+        plan: null,
+        windows: [],
+        credits: null,
+        stale: false,
+        message: "Detected · Usage N/A",
+        updatedAtMs: null,
+      },
+      {
+        id: "qwen",
+        name: "Qwen",
+        detected: false,
+        liveSupported: false,
+        status: "detected_no_api",
+        plan: null,
+        windows: [],
+        credits: null,
+        stale: false,
+        message: null,
+        updatedAtMs: null,
+      },
+    ],
+  };
+}
+
+describe("QuotaStatusPill", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+  });
+
+  it("renders severity chip (amber at 80%, rose at 95%), detailed popover, and manual force refresh", async () => {
+    setFocusState(true, "visible");
+    const now = Date.now();
+    const fetchSnapshot = vi
+      .fn<(force: boolean) => Promise<QuotaSnapshot_Serialize>>()
+      .mockResolvedValueOnce(makeSnapshot({ now, claude5h: 82 }))
+      .mockResolvedValueOnce(makeSnapshot({ now, claude5h: 82 }))
+      .mockResolvedValueOnce(makeSnapshot({ now, claude5h: 96, stale: true }));
+
+    const ui = render(() => <QuotaStatusPill fetchSnapshot={fetchSnapshot} />);
+    const pill = await ui.findByRole("button", { name: /5h 82%/i });
+    expect(pill.className).toContain("amber");
+
+    fireEvent.click(pill);
+    const refreshBtn = await screen.findByRole("button", {
+      name: "Refresh AI quota",
+    });
+    expect(await screen.findByText("Claude Code")).toBeDefined();
+    expect(await screen.findByText("Codex")).toBeDefined();
+    expect(await screen.findByText("Detected CLIs")).toBeDefined();
+    expect(await screen.findByText("Gemini")).toBeDefined();
+    expect(await screen.findByText("Detected · Usage N/A")).toBeDefined();
+    expect(screen.queryByText("Qwen")).toBeNull();
+    expect(await screen.findByText("Credits: 14.25 credits")).toBeDefined();
+
+    fireEvent.click(refreshBtn);
+    await vi.waitFor(() => {
+      expect(fetchSnapshot).toHaveBeenCalledWith(true);
+    });
+    const criticalPill = await ui.findByRole("button", { name: /5h 96%/i });
+    expect(criticalPill.className).toContain("rose");
+    expect(await screen.findByText("Stale")).toBeDefined();
+  });
+
+  it("polls every 5 minutes only while focused and performs focus catch-up once stale", async () => {
+    vi.useFakeTimers();
+    let focused = false;
+    let visibility: DocumentVisibilityState = "visible";
+    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+
+    const fetchSnapshot = vi
+      .fn<(force: boolean) => Promise<QuotaSnapshot_Serialize>>()
+      .mockImplementation(async () => makeSnapshot({ now: Date.now() }));
+
+    render(() => <QuotaStatusPill fetchSnapshot={fetchSnapshot} />);
+
+    // Mounted unfocused: must NOT fetch on mount or on 5-minute interval ticks.
+    await Promise.resolve();
+    expect(fetchSnapshot).toHaveBeenCalledTimes(0);
+    await vi.advanceTimersByTimeAsync(QUOTA_POLL_MS * 2);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(0);
+
+    // Gaining focus with no prior fetch triggers an immediate non-forced poll.
+    focused = true;
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => {
+      expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+    });
+    expect(fetchSnapshot).toHaveBeenLastCalledWith(false);
+
+    // Focused + hidden tab does NOT poll on interval.
+    visibility = "hidden";
+    await vi.advanceTimersByTimeAsync(QUOTA_POLL_MS);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+
+    // Returning visible & focused after >= 5m triggers immediate catch-up poll.
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => {
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+    });
+
+    // Regular 5-minute interval fires while focused + visible.
+    await vi.advanceTimersByTimeAsync(QUOTA_POLL_MS);
+    await vi.waitFor(() => {
+      expect(fetchSnapshot).toHaveBeenCalledTimes(3);
+    });
+
+    // Focusing again right after a fresh poll (< 5m) skips duplicate fetch.
+    window.dispatchEvent(new Event("focus"));
+    await Promise.resolve();
+    expect(fetchSnapshot).toHaveBeenCalledTimes(3);
+  });
+});

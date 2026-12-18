@@ -4,9 +4,11 @@ import { WorkspaceEnvSelector } from "@/features/statusbar/WorkspaceEnvSelector"
 import { Icon } from "@/ui/Icon";
 import { Kbd } from "@/ui/kbd";
 import { Alert02Icon, CancelCircleIcon } from "@hugeicons/core-free-icons";
-import { type Element, lazy, Loading, Show } from "solid-js";
+import { isTauri } from "@tauri-apps/api/core";
+import { type Element, Loading, lazy, Show } from "solid-js";
 
 const PrivateBadge = lazy(() => import("./PrivateBadge"));
+const QuotaStatusPill = lazy(() => import("./QuotaStatusPill"));
 
 type Diagnostics = { errors: number; warnings: number };
 
@@ -58,6 +60,11 @@ export function StatusBar(props: {
         </Show>
       </div>
       <div class="flex shrink-0 items-center gap-1.5">
+        <Show when={isTauri()}>
+          <Loading>
+            <QuotaStatusPill />
+          </Loading>
+        </Show>
         {props.agentControls}
         {props.composerControls ?? (
           <button
