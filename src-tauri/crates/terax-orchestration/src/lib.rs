@@ -5,21 +5,30 @@ use rusqlite::{Connection, OpenFlags};
 
 pub mod dispatches;
 pub mod error;
+pub mod hub;
 pub mod ids;
+pub mod mailbox;
 pub mod model;
 pub mod runs;
 pub mod schema;
 pub mod tasks;
+pub mod workers;
 
 #[cfg(test)]
 mod tests_domain;
+#[cfg(test)]
+mod tests_mailbox;
 
 pub use error::{OrchError, Result};
+pub use hub::{Notifier, OrchHub};
 pub use model::{
-    CreateDispatchInput, CreateRunInput, CreateTaskInput, Dispatch, DispatchStatus,
-    MAX_NOTE_BYTES, MAX_OBJECTIVE_BYTES, MAX_REPORT_PATH_BYTES, MAX_SPEC_BYTES,
-    MAX_SUMMARY_BYTES, MAX_TITLE_BYTES, MAX_WORKER_DEPTH, Run, RunStatus, RunSummary, Task,
-    TaskStatus, UpdateTaskInput,
+    AskQuestionInput, AskResult, AskStatus, CheckMailboxInput, CheckResult, CreateDispatchInput,
+    CreateRunInput, CreateTaskInput, Dispatch, DispatchStatus, MAX_CONCURRENT_WAITERS,
+    MAX_DELIVERY_BATCH, MAX_MESSAGE_BODY_BYTES, MAX_NOTE_BYTES, MAX_OBJECTIVE_BYTES,
+    MAX_REPORT_PATH_BYTES, MAX_SERVER_WAIT_MS, MAX_SPEC_BYTES, MAX_SUMMARY_BYTES, MAX_TITLE_BYTES,
+    MAX_WORKER_DEPTH, Message, MessageType, RecipientRole, RegisterWorkerInput, ReplyMessageInput,
+    Run, RunStatus, RunSummary, SendMessageInput, SenderRole, Task, TaskStatus, TerminalState,
+    UpdateTaskInput, Worker, WorkerDoneInput, WorkerDoneResult,
 };
 pub use schema::SCHEMA_VERSION;
 

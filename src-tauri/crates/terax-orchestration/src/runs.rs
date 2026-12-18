@@ -9,6 +9,7 @@ use crate::model::{
     validate_bounded_text,
 };
 use crate::tasks::list_tasks_in_conn;
+use crate::workers::list_workers_for_run_in_conn;
 
 pub(crate) fn row_to_run(row: &Row<'_>) -> rusqlite::Result<Run> {
     let status_raw: String = row.get(3)?;
@@ -125,10 +126,12 @@ impl Store {
         let run = get_run_in_conn(&tx, run_id)?;
         let tasks = list_tasks_in_conn(&tx, &run.id, None)?;
         let dispatches = list_dispatches_for_run_in_conn(&tx, &run.id)?;
+        let workers = list_workers_for_run_in_conn(&tx, &run.id)?;
         Ok(RunSummary {
             run,
             tasks,
             dispatches,
+            workers,
         })
     }
 

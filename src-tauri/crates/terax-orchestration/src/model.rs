@@ -9,6 +9,10 @@ pub const MAX_NOTE_BYTES: usize = 4_096;
 pub const MAX_SUMMARY_BYTES: usize = 8_192;
 pub const MAX_REPORT_PATH_BYTES: usize = 4_096;
 pub const MAX_WORKER_DEPTH: u32 = 3;
+pub const MAX_MESSAGE_BODY_BYTES: usize = 32_768;
+pub const MAX_DELIVERY_BATCH: usize = 50;
+pub const MAX_SERVER_WAIT_MS: u64 = 240_000;
+pub const MAX_CONCURRENT_WAITERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,12 +149,199 @@ pub struct Dispatch {
     pub settled_at_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalState {
+    Live,
+    Stopped,
+    Released,
+}
+
+impl TerminalState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Stopped => "stopped",
+            Self::Released => "released",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "live" => Ok(Self::Live),
+            "stopped" => Ok(Self::Stopped),
+            "released" => Ok(Self::Released),
+            other => Err(OrchError::InvalidParams(format!(
+                "invalid terminal state '{other}'; expected live, stopped, or released"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderRole {
+    Coordinator,
+    Worker,
+    System,
+}
+
+impl SenderRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Worker => "worker",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "coordinator" => Ok(Self::Coordinator),
+            "worker" => Ok(Self::Worker),
+            "system" => Ok(Self::System),
+            other => Err(OrchError::InvalidParams(format!(
+                "invalid sender role '{other}'; expected coordinator, worker, or system"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipientRole {
+    Coordinator,
+    Worker,
+}
+
+impl RecipientRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Worker => "worker",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "coordinator" => Ok(Self::Coordinator),
+            "worker" => Ok(Self::Worker),
+            other => Err(OrchError::InvalidParams(format!(
+                "invalid recipient role '{other}'; expected coordinator or worker"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageType {
+    Note,
+    Question,
+    Reply,
+    Escalation,
+    WorkerDone,
+}
+
+impl MessageType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Question => "question",
+            Self::Reply => "reply",
+            Self::Escalation => "escalation",
+            Self::WorkerDone => "worker_done",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "note" => Ok(Self::Note),
+            "question" => Ok(Self::Question),
+            "reply" => Ok(Self::Reply),
+            "escalation" => Ok(Self::Escalation),
+            "worker_done" => Ok(Self::WorkerDone),
+            other => Err(OrchError::InvalidParams(format!(
+                "invalid message type '{other}'; expected note, question, reply, escalation, or worker_done"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskStatus {
+    Answered,
+    Pending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Worker {
+    pub id: String,
+    pub run_id: String,
+    pub dispatch_id: String,
+    pub parent_pane_id: Option<u32>,
+    pub pane_id: u32,
+    pub tab_id: u32,
+    pub space_id: String,
+    pub worktree_path: String,
+    pub worktree_name: Option<String>,
+    pub project_id: Option<String>,
+    pub agent: String,
+    pub terminal_state: TerminalState,
+    pub created_at_ms: i64,
+    pub released_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub seq: i64,
+    pub id: String,
+    pub run_id: String,
+    pub sender_role: SenderRole,
+    pub sender_dispatch_id: Option<String>,
+    pub recipient_role: RecipientRole,
+    pub recipient_dispatch_id: Option<String>,
+    pub msg_type: MessageType,
+    pub body: String,
+    pub reply_to_message_id: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckResult {
+    pub delivery_id: Option<String>,
+    pub messages: Vec<Message>,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskResult {
+    pub status: AskStatus,
+    pub message_id: String,
+    pub reply: Option<Message>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerDoneResult {
+    pub dispatch: Dispatch,
+    pub task: Task,
+    pub message: Message,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSummary {
     pub run: Run,
     pub tasks: Vec<Task>,
     pub dispatches: Vec<Dispatch>,
+    pub workers: Vec<Worker>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +377,89 @@ pub(crate) struct SettleDispatchInput {
     pub summary: Option<String>,
     pub files_modified: Vec<String>,
     pub report_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterWorkerInput {
+    pub run_id: String,
+    pub dispatch_id: String,
+    pub parent_pane_id: Option<u32>,
+    pub pane_id: u32,
+    pub tab_id: u32,
+    pub space_id: String,
+    pub worktree_path: String,
+    pub worktree_name: Option<String>,
+    pub project_id: Option<String>,
+    pub agent: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendMessageInput {
+    pub run_id: String,
+    pub sender_role: SenderRole,
+    pub sender_dispatch_id: Option<String>,
+    pub recipient_role: RecipientRole,
+    pub recipient_dispatch_id: Option<String>,
+    pub msg_type: MessageType,
+    pub body: String,
+    pub reply_to_message_id: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckMailboxInput {
+    pub run_id: String,
+    pub recipient_role: RecipientRole,
+    pub recipient_dispatch_id: Option<String>,
+    pub ack_delivery_id: Option<String>,
+    pub types: Vec<MessageType>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskQuestionInput {
+    pub run_id: String,
+    pub sender_dispatch_id: String,
+    pub caller_pane_id: Option<u32>,
+    pub body: Option<String>,
+    pub resume_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyMessageInput {
+    pub message_id: String,
+    pub body: String,
+    pub coordinator_pane_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerDoneInput {
+    pub task_id: String,
+    pub dispatch_id: String,
+    pub caller_pane_id: Option<u32>,
+    pub outcome: DispatchStatus,
+    pub summary: String,
+    pub files_modified: Vec<String>,
+    pub report_path: Option<String>,
+}
+
+pub(crate) fn validate_raw_non_empty_text(field: &str, raw: &str, max_bytes: usize) -> Result<String> {
+    if raw.contains('\0') {
+        return Err(OrchError::InvalidParams(format!(
+            "{field} must not contain NUL bytes"
+        )));
+    }
+    if raw.trim().is_empty() {
+        return Err(OrchError::InvalidParams(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if raw.len() > max_bytes {
+        return Err(OrchError::InvalidParams(format!(
+            "{field} exceeds {max_bytes} byte limit (got {} bytes)",
+            raw.len()
+        )));
+    }
+    Ok(raw.to_owned())
 }
 
 pub(crate) fn validate_bounded_text(field: &str, raw: &str, max_bytes: usize) -> Result<String> {

@@ -1,0 +1,272 @@
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+
+use crate::Store;
+use crate::dispatches::get_dispatch_in_conn;
+use crate::error::{OrchError, Result};
+use crate::ids::{new_worker_id, now_ms};
+use crate::model::{
+    DispatchStatus, RegisterWorkerInput, TerminalState, Worker, u32_from_i64,
+    validate_bounded_text, validate_optional_bounded_text,
+};
+use crate::runs::{get_run_in_conn, require_open_run_in_conn};
+
+fn row_to_worker(row: &Row<'_>) -> rusqlite::Result<Worker> {
+    let state_raw: String = row.get(11)?;
+    let terminal_state = TerminalState::parse(&state_raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    let parent_raw: Option<i64> = row.get(3)?;
+    let parent_pane_id = parent_raw
+        .map(|v| u32_from_i64("parent_pane_id", v))
+        .transpose()?;
+    Ok(Worker {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        dispatch_id: row.get(2)?,
+        parent_pane_id,
+        pane_id: u32_from_i64("pane_id", row.get(4)?)?,
+        tab_id: u32_from_i64("tab_id", row.get(5)?)?,
+        space_id: row.get(6)?,
+        worktree_path: row.get(7)?,
+        worktree_name: row.get(8)?,
+        project_id: row.get(9)?,
+        agent: row.get(10)?,
+        terminal_state,
+        created_at_ms: row.get(12)?,
+        released_at_ms: row.get(13)?,
+    })
+}
+
+pub(crate) fn get_worker_by_dispatch_in_conn(
+    conn: &Connection,
+    dispatch_id: &str,
+) -> Result<Worker> {
+    let trimmed = dispatch_id.trim();
+    if trimmed.is_empty() {
+        return Err(OrchError::InvalidParams(
+            "dispatchId must not be empty".into(),
+        ));
+    }
+    conn.query_row(
+        "SELECT id, run_id, dispatch_id, parent_pane_id, pane_id, tab_id, space_id,
+                worktree_path, worktree_name, project_id, agent, terminal_state,
+                created_at_ms, released_at_ms
+         FROM workers WHERE dispatch_id = ?1",
+        [trimmed],
+        row_to_worker,
+    )
+    .optional()?
+    .ok_or_else(|| OrchError::WorkerNotFound(format!("worker for dispatch '{trimmed}' was not found")))
+}
+
+pub(crate) fn list_workers_for_run_in_conn(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<Worker>> {
+    let run = get_run_in_conn(conn, run_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, run_id, dispatch_id, parent_pane_id, pane_id, tab_id, space_id,
+                worktree_path, worktree_name, project_id, agent, terminal_state,
+                created_at_ms, released_at_ms
+         FROM workers
+         WHERE run_id = ?1
+         ORDER BY created_at_ms ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map([&run.id], row_to_worker)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+/// Checks caller pane authority if a worker row is registered for `dispatch_id`.
+pub(crate) fn verify_worker_pane_in_conn(
+    conn: &Connection,
+    dispatch_id: &str,
+    caller_pane_id: Option<u32>,
+) -> Result<()> {
+    let worker = conn
+        .query_row(
+            "SELECT id, run_id, dispatch_id, parent_pane_id, pane_id, tab_id, space_id,
+                    worktree_path, worktree_name, project_id, agent, terminal_state,
+                    created_at_ms, released_at_ms
+             FROM workers WHERE dispatch_id = ?1",
+            [dispatch_id],
+            row_to_worker,
+        )
+        .optional()?;
+    if let Some(w) = worker {
+        if caller_pane_id != Some(w.pane_id) {
+            return Err(OrchError::WrongTerminal(format!(
+                "dispatch '{dispatch_id}' belongs to pane {}, got {:?}",
+                w.pane_id, caller_pane_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn worker_register(&mut self, input: RegisterWorkerInput) -> Result<Worker> {
+        let space_id = validate_bounded_text("spaceId", &input.space_id, 256)?;
+        let worktree_path = validate_bounded_text("worktreePath", &input.worktree_path, 4_096)?;
+        let worktree_name =
+            validate_optional_bounded_text("worktreeName", input.worktree_name.as_deref(), 256)?;
+        let project_id =
+            validate_optional_bounded_text("projectId", input.project_id.as_deref(), 256)?;
+        let agent = validate_bounded_text("agent", &input.agent, 256)?;
+
+        let id = new_worker_id()?;
+        let now = now_ms();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run = require_open_run_in_conn(&tx, &input.run_id)?;
+        let dispatch = get_dispatch_in_conn(&tx, &input.dispatch_id)?;
+        if dispatch.run_id != run.id {
+            return Err(OrchError::InvalidParams(format!(
+                "dispatch '{}' belongs to run '{}', expected '{}'",
+                dispatch.id, dispatch.run_id, run.id
+            )));
+        }
+        if dispatch.status != DispatchStatus::Active {
+            return Err(OrchError::AlreadySettled(format!(
+                "dispatch '{}' is not active",
+                dispatch.id
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO workers (
+                id, run_id, dispatch_id, parent_pane_id, pane_id, tab_id, space_id,
+                worktree_path, worktree_name, project_id, agent, terminal_state,
+                created_at_ms, released_at_ms
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'live', ?12, NULL)",
+            params![
+                id,
+                run.id,
+                dispatch.id,
+                input.parent_pane_id.map(i64::from),
+                i64::from(input.pane_id),
+                i64::from(input.tab_id),
+                space_id,
+                worktree_path,
+                worktree_name,
+                project_id,
+                agent,
+                now
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(Worker {
+            id,
+            run_id: run.id,
+            dispatch_id: dispatch.id,
+            parent_pane_id: input.parent_pane_id,
+            pane_id: input.pane_id,
+            tab_id: input.tab_id,
+            space_id,
+            worktree_path,
+            worktree_name,
+            project_id,
+            agent,
+            terminal_state: TerminalState::Live,
+            created_at_ms: now,
+            released_at_ms: None,
+        })
+    }
+
+    pub fn worker_get_by_dispatch(&self, dispatch_id: &str) -> Result<Worker> {
+        get_worker_by_dispatch_in_conn(self.conn(), dispatch_id)
+    }
+
+    pub fn worker_active_for_pane(&self, pane_id: u32) -> Result<Option<Worker>> {
+        self.conn()
+            .query_row(
+                "SELECT w.id, w.run_id, w.dispatch_id, w.parent_pane_id, w.pane_id, w.tab_id, w.space_id,
+                        w.worktree_path, w.worktree_name, w.project_id, w.agent, w.terminal_state,
+                        w.created_at_ms, w.released_at_ms
+                 FROM workers w
+                 JOIN dispatches d ON d.id = w.dispatch_id
+                 WHERE w.pane_id = ?1 AND d.status = 'active'
+                 ORDER BY w.created_at_ms DESC, w.rowid DESC
+                 LIMIT 1",
+                [i64::from(pane_id)],
+                row_to_worker,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn worker_list_for_run(&self, run_id: &str) -> Result<Vec<Worker>> {
+        list_workers_for_run_in_conn(self.conn(), run_id)
+    }
+
+    pub fn worker_list_non_released(&self) -> Result<Vec<Worker>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, run_id, dispatch_id, parent_pane_id, pane_id, tab_id, space_id,
+                    worktree_path, worktree_name, project_id, agent, terminal_state,
+                    created_at_ms, released_at_ms
+             FROM workers
+             WHERE terminal_state != 'released'
+             ORDER BY created_at_ms ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_worker)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn worker_mark_stopped(&mut self, dispatch_id: &str) -> Result<Worker> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut worker = get_worker_by_dispatch_in_conn(&tx, dispatch_id)?;
+        match worker.terminal_state {
+            TerminalState::Released => {
+                return Err(OrchError::InvalidTransition(format!(
+                    "worker for dispatch '{}' is already released",
+                    worker.dispatch_id
+                )));
+            }
+            TerminalState::Stopped => return Ok(worker),
+            TerminalState::Live => {}
+        }
+        tx.execute(
+            "UPDATE workers SET terminal_state = 'stopped' WHERE id = ?1",
+            [&worker.id],
+        )?;
+        tx.commit()?;
+        worker.terminal_state = TerminalState::Stopped;
+        Ok(worker)
+    }
+
+    pub fn worker_mark_released(&mut self, dispatch_id: &str) -> Result<Worker> {
+        let now = now_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut worker = get_worker_by_dispatch_in_conn(&tx, dispatch_id)?;
+        if worker.terminal_state == TerminalState::Released {
+            return Err(OrchError::InvalidTransition(format!(
+                "worker for dispatch '{}' is already released",
+                worker.dispatch_id
+            )));
+        }
+        let dispatch = get_dispatch_in_conn(&tx, &worker.dispatch_id)?;
+        if dispatch.status == DispatchStatus::Active {
+            return Err(OrchError::DispatchNotSettled(format!(
+                "dispatch '{}' is still active; wait for settlement or stop worker before releasing",
+                dispatch.id
+            )));
+        }
+        tx.execute(
+            "UPDATE workers SET terminal_state = 'released', released_at_ms = ?1 WHERE id = ?2",
+            params![now, worker.id],
+        )?;
+        tx.commit()?;
+        worker.terminal_state = TerminalState::Released;
+        worker.released_at_ms = Some(now);
+        Ok(worker)
+    }
+}
