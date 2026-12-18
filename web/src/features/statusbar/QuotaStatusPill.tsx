@@ -44,7 +44,7 @@ const MESSAGE_TONE: Partial<Record<ProviderQuotaStatus, string>> = {
   rate_limited: "text-amber-700 dark:text-amber-300",
 };
 
-export function QuotaStatusPill(props: {
+function QuotaStatusPill(props: {
   pollMs?: number;
   fetchSnapshot?: (force: boolean) => Promise<QuotaSnapshot_Serialize>;
 }) {

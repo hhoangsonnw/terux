@@ -1,5 +1,5 @@
 import type { QuotaSnapshot_Serialize } from "@/core/quotaBindings";
-import { QuotaStatusPill } from "@/features/statusbar/QuotaStatusPill";
+import QuotaStatusPill from "@/features/statusbar/QuotaStatusPill";
 import { QUOTA_POLL_MS } from "@/features/statusbar/quotaModel";
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";

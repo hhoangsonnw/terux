@@ -18,7 +18,7 @@ export type AgentTreeBadge =
   | "Exited"
   | "Failed";
 
-export type SubagentTreeRow = {
+type SubagentTreeRow = {
   id: string;
   label: string;
   badge: "Running" | "Finished";

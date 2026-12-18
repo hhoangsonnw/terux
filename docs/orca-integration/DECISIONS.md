@@ -28,6 +28,6 @@
 | P4 | Orchestration v1 (`rusqlite` WAL, runs, tasks, mailbox, workers) + left-sidebar agent & subagent tree | Coordinator + 2 workers round-trip in tests; sidebar renders live agent states, hook subagents, and nested workers without startup JS growth |
 | P5 | Quota tracking (Claude Code + Codex live limits, status-bar chip) | Claude/Codex windows render, 80% amber chip, focused-only polling verified |
 
-## Supersedes
+## Notes
 
-Decisions 6, 11, 12, 13, and 14 replace the corresponding parts of `STAGE-4.md` (no Orca-compatible CLI or `ORCA_CLI_COMMAND`; browser is a full tab kind rather than only a preview host; updated P1 -> P5 phase order; quota tracking added). `P4-ORCHESTRATION.md` specifies the v1 schema, control protocol, CLI commands, worker launch contract, and sidebar agent tree details for Decisions 9, 10, and 17.
+`P4-ORCHESTRATION.md` specifies the v1 schema, control protocol, CLI commands, worker launch contract, and sidebar agent tree details for Decisions 9, 10, and 17.
