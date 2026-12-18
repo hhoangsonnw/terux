@@ -450,6 +450,8 @@ command_group!(
         modules::browser::browser_stop,
         modules::browser::browser_find,
         modules::browser::browser_find_clear,
+        modules::browser::browser_set_zoom,
+        modules::browser::browser_capture_snapshot,
         modules::browser::browser_toggle_devtools,
         modules::browser::browser_close,
         modules::browser::browser_state,
@@ -460,6 +462,8 @@ command_group!(
         modules::browser::credentials::browser_saved_logins,
         modules::browser::credentials::browser_fill_login,
         modules::browser::credentials::browser_delete_login,
+        modules::browser::credentials::browser_confirm_save_login,
+        modules::browser::credentials::browser_dismiss_save_login,
         modules::browser::omnibox::browser_omnibox_local,
         modules::browser::omnibox::browser_omnibox_remote,
         modules::browser::omnibox::browser_history_remove,
@@ -712,6 +716,8 @@ pub fn run() {
         .manage(modules::workspace_state::WorkspaceService::default())
         .manage(modules::projects::ProjectsState::default())
         .manage(modules::browser::BrowserState::default())
+        .manage(modules::browser::BrowserZoomState::default())
+        .manage(modules::browser::BrowserDownloadsState::default())
         .manage(modules::browser::credentials::BrowserCredentialsState::default())
         .manage(modules::browser::omnibox::BrowserHistoryState::default())
         .manage(modules::browser::adblock::BrowserAdblockState::default())

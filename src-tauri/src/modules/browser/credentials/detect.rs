@@ -613,8 +613,9 @@ pub fn extract_cookies(
     }
 }
 
-fn chromium_same_site(code: i64) -> Option<String> {
+fn chromium_same_site(code: i64, secure: bool) -> Option<String> {
     match code {
+        0 => secure.then(|| "none".to_string()),
         1 => Some("lax".to_string()),
         2 => Some("strict".to_string()),
         _ => None,
@@ -634,7 +635,7 @@ fn extract_chromium_cookies(
     let db = ReadOnlyDb::open(&copied)?;
     let now_us = now_chrome_micros();
     let sql = format!(
-        "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, samesite \
+        "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite \
          FROM cookies WHERE host_key != '' AND (expires_utc = 0 OR expires_utc > {now_us})"
     );
     let rows = db.query_map(&sql, |row| {
@@ -652,7 +653,8 @@ fn extract_chromium_cookies(
             path,
             row.int64(5),
             row.int64(6) != 0,
-            row.int64(7),
+            row.int64(7) != 0,
+            row.int64(8),
         ))
     })?;
 
@@ -676,7 +678,8 @@ fn extract_chromium_cookies(
     };
 
     let mut out = Vec::with_capacity(matching.len());
-    for (host, name, plain_value, encrypted_value, path, expires_utc, secure, same_site) in matching
+    for (host, name, plain_value, encrypted_value, path, expires_utc, secure, http_only, same_site) in
+        matching
     {
         let value = if !plain_value.is_empty() {
             plain_value
@@ -696,7 +699,8 @@ fn extract_chromium_cookies(
             path,
             expires_unix: chrome_micros_to_unix(expires_utc),
             secure,
-            same_site: chromium_same_site(same_site),
+            http_only,
+            same_site: chromium_same_site(same_site, secure),
         });
     }
     Ok(out)
@@ -723,7 +727,7 @@ pub(crate) fn extract_firefox_cookies_from_profile(
     let db = ReadOnlyDb::open(&copied)?;
     let now_secs = now_unix_secs();
     let sql = format!(
-        "SELECT host, name, value, path, expiry, isSecure, sameSite \
+        "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite \
          FROM moz_cookies WHERE host != '' AND (expiry = 0 OR expiry > {now_secs})"
     );
     let rows = db.query_map(&sql, |row| {
@@ -740,12 +744,13 @@ pub(crate) fn extract_firefox_cookies_from_profile(
             path,
             row.int64(4),
             row.int64(5) != 0,
-            row.int64(6),
+            row.int64(6) != 0,
+            row.int64(7),
         ))
     })?;
 
     let mut out = Vec::new();
-    for (host, name, value, path, expiry, secure, same_site) in rows {
+    for (host, name, value, path, expiry, secure, http_only, same_site) in rows {
         if name.is_empty() || !wanted_domains.contains(&normalize_cookie_domain(&host)) {
             continue;
         }
@@ -756,7 +761,8 @@ pub(crate) fn extract_firefox_cookies_from_profile(
             path,
             expires_unix: if expiry > 0 { Some(expiry) } else { None },
             secure,
-            same_site: chromium_same_site(same_site),
+            http_only,
+            same_site: chromium_same_site(same_site, secure),
         });
     }
     Ok(out)
@@ -846,11 +852,12 @@ mod tests {
                 path TEXT,
                 expiry INTEGER,
                 isSecure INTEGER,
+                isHttpOnly INTEGER,
                 sameSite INTEGER
             );
-            INSERT INTO moz_cookies VALUES ('.github.com', 'user_session', 'tok123', '/', 4000000000, 1, 1);
-            INSERT INTO moz_cookies VALUES ('.github.com', 'expired_tok', 'old', '/', 1000000000, 1, 0);
-            INSERT INTO moz_cookies VALUES ('linear.app', 'sid', 'abc', '/app', 0, 1, 2);",
+            INSERT INTO moz_cookies VALUES ('.github.com', 'user_session', 'tok123', '/', 4000000000, 1, 1, 1);
+            INSERT INTO moz_cookies VALUES ('.github.com', 'expired_tok', 'old', '/', 1000000000, 1, 1, 0);
+            INSERT INTO moz_cookies VALUES ('linear.app', 'sid', 'abc', '/app', 0, 1, 0, 2);",
         )
         .expect("seed firefox db");
 
@@ -861,6 +868,7 @@ mod tests {
         assert_eq!(cookies[0].name, "user_session");
         assert_eq!(cookies[0].value, "tok123");
         assert!(cookies[0].secure);
+        assert!(cookies[0].http_only);
         assert_eq!(cookies[0].same_site.as_deref(), Some("lax"));
     }
 }

@@ -5,12 +5,18 @@ pub mod platform;
 pub mod policy;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Webview, WebviewUrl};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Runtime, State, Webview,
+    WebviewUrl,
+};
 use terax_state::workspace::TabId;
 
 use crate::modules::workspace::WorkspaceRegistry;
@@ -18,6 +24,7 @@ use policy::{ValidatedTarget, default_favicon_url, validate_artifact_path, valid
 
 pub const BROWSER_STATE_EVENT: &str = "terax:browser-state";
 pub const BROWSER_NEW_TAB_EVENT: &str = "terax:browser-new-tab";
+pub const BROWSER_DOWNLOAD_EVENT: &str = "terax:browser-download";
 
 pub fn webview_label(tab_id: TabId) -> String {
     format!("browser-{tab_id}")
@@ -70,12 +77,308 @@ pub struct BrowserStateSnapshot {
     pub can_go_forward: bool,
     pub devtools_open: bool,
     pub artifact_path: Option<String>,
+    pub zoom: f64,
+    pub has_password_field: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BrowserNewTabEvent {
     url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserDownloadEvent {
+    pub id: String,
+    pub tab_id: TabId,
+    pub filename: String,
+    pub path: String,
+    pub status: String,
+}
+
+#[derive(Default)]
+pub struct BrowserZoomState {
+    hosts: Mutex<Option<HashMap<String, f64>>>,
+}
+
+#[derive(Debug, Clone)]
+struct DownloadRecord {
+    id: String,
+    filename: String,
+    path: PathBuf,
+}
+
+#[derive(Default)]
+pub struct BrowserDownloadsState {
+    active: Mutex<HashMap<(TabId, String), DownloadRecord>>,
+    seq: AtomicU64,
+}
+
+fn zoom_config_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("failed to locate app_data_dir: {err}"))?;
+    Ok(dir.join("browser-zoom.json"))
+}
+
+fn load_zoom_map_at(path: &Path) -> Result<HashMap<String, f64>, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(HashMap::new());
+            }
+            serde_json::from_str(&raw).map_err(|err| format!("corrupt browser zoom file: {err}"))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+    }
+}
+
+fn save_zoom_map_at(path: &Path, map: &HashMap<String, f64>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let payload = serde_json::to_vec_pretty(map)
+        .map_err(|err| format!("failed to serialize browser zoom map: {err}"))?;
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("browser-zoom"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(|err| format!("failed to create temp zoom file: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("failed to set temp zoom permissions: {err}"))?;
+    }
+    file.write_all(&payload)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("failed to write zoom config: {err}")
+        })?;
+    drop(file);
+    fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to finalize zoom config: {err}")
+    })
+}
+
+fn zoom_for_host_in_map(map: &HashMap<String, f64>, host: &str) -> f64 {
+    map.get(host).copied().map(platform::clamp_zoom).unwrap_or(1.0)
+}
+
+fn set_zoom_for_host_in_map(map: &mut HashMap<String, f64>, host: &str, zoom: f64) -> f64 {
+    let clamped = platform::clamp_zoom(zoom);
+    if (clamped - 1.0).abs() < 0.005 {
+        map.remove(host);
+        1.0
+    } else {
+        map.insert(host.to_string(), clamped);
+        clamped
+    }
+}
+
+impl BrowserZoomState {
+    fn with_map<R: Runtime, T>(
+        &self,
+        app: &AppHandle<R>,
+        persist: bool,
+        f: impl FnOnce(&mut HashMap<String, f64>) -> T,
+    ) -> Result<T, String> {
+        let path = zoom_config_path(app)?;
+        let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(load_zoom_map_at(&path).unwrap_or_default());
+        }
+        let map = guard.as_mut().expect("zoom map initialized");
+        let out = f(map);
+        if persist {
+            save_zoom_map_at(&path, map)?;
+        }
+        Ok(out)
+    }
+
+    pub fn zoom_for_url<R: Runtime>(&self, app: &AppHandle<R>, url: &str) -> f64 {
+        let Some(host) = adblock::normalize_host(url) else {
+            return 1.0;
+        };
+        self.with_map(app, false, |map| zoom_for_host_in_map(map, &host))
+            .unwrap_or(1.0)
+    }
+
+    pub fn set_zoom_for_url<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        url: &str,
+        zoom: f64,
+    ) -> Result<f64, String> {
+        let Some(host) = adblock::normalize_host(url) else {
+            return Ok(platform::clamp_zoom(zoom));
+        };
+        self.with_map(app, true, |map| set_zoom_for_host_in_map(map, &host, zoom))
+    }
+}
+
+fn sanitize_download_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .collect::<String>();
+    let trimmed = base.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn unique_download_path(dir: &Path, suggested_name: &str) -> PathBuf {
+    let safe_name = sanitize_download_filename(suggested_name);
+    let candidate = dir.join(&safe_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(&safe_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download");
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    for n in 1..1000_u32 {
+        let next_name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let next_path = dir.join(next_name);
+        if !next_path.exists() {
+            return next_path;
+        }
+    }
+    dir.join(format!(
+        "{stem}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ))
+}
+
+fn default_downloads_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+impl BrowserDownloadsState {
+    fn begin_download(&self, tab_id: TabId, url: &tauri::Url, destination: &mut PathBuf) -> BrowserDownloadEvent {
+        let suggested = destination
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                url.path_segments()
+                    .and_then(|mut segs| segs.next_back().filter(|s| !s.is_empty()))
+            })
+            .unwrap_or("download")
+            .to_string();
+        let dir = default_downloads_dir();
+        let _ = fs::create_dir_all(&dir);
+        let target = unique_download_path(&dir, &suggested);
+        let filename = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download")
+            .to_string();
+        *destination = target.clone();
+
+        let id = format!("dl-{}", self.seq.fetch_add(1, Ordering::Relaxed) + 1);
+        let record = DownloadRecord {
+            id: id.clone(),
+            filename: filename.clone(),
+            path: target.clone(),
+        };
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((tab_id, url.to_string()), record);
+
+        BrowserDownloadEvent {
+            id,
+            tab_id,
+            filename,
+            path: target.to_string_lossy().into_owned(),
+            status: "downloading".to_string(),
+        }
+    }
+
+    fn finish_download(
+        &self,
+        tab_id: TabId,
+        url: &tauri::Url,
+        reported_path: Option<PathBuf>,
+        success: bool,
+    ) -> BrowserDownloadEvent {
+        let existing = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(tab_id, url.to_string()));
+        let (id, filename, path) = match existing {
+            Some(rec) => (
+                rec.id,
+                rec.filename,
+                rec.path.to_string_lossy().into_owned(),
+            ),
+            None => {
+                let p = reported_path.unwrap_or_default();
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("download")
+                    .to_string();
+                (
+                    format!("dl-{}", self.seq.fetch_add(1, Ordering::Relaxed) + 1),
+                    name,
+                    p.to_string_lossy().into_owned(),
+                )
+            }
+        };
+        BrowserDownloadEvent {
+            id,
+            tab_id,
+            filename,
+            path,
+            status: if success {
+                "completed".to_string()
+            } else {
+                "failed".to_string()
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +393,12 @@ pub struct BrowserState {
 }
 
 impl BrowserState {
-    fn upsert_target(&self, tab_id: TabId, target: &ValidatedTarget) -> BrowserStateSnapshot {
+    fn upsert_target(
+        &self,
+        tab_id: TabId,
+        target: &ValidatedTarget,
+        initial_zoom: f64,
+    ) -> BrowserStateSnapshot {
         let (url, title, favicon, artifact_path, read_root) = match target {
             ValidatedTarget::Web(url) => (
                 url.to_string(),
@@ -118,6 +426,7 @@ impl BrowserState {
                 )
             }
         };
+        let clamped_zoom = platform::clamp_zoom(initial_zoom);
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(tab_id).or_insert_with(|| BrowserEntry {
             snapshot: BrowserStateSnapshot {
@@ -130,6 +439,8 @@ impl BrowserState {
                 can_go_forward: false,
                 devtools_open: false,
                 artifact_path: artifact_path.clone(),
+                zoom: clamped_zoom,
+                has_password_field: false,
             },
             artifact_read_root: read_root.clone(),
         });
@@ -138,6 +449,8 @@ impl BrowserState {
         entry.snapshot.favicon = favicon;
         entry.snapshot.loading = true;
         entry.snapshot.artifact_path = artifact_path;
+        entry.snapshot.zoom = clamped_zoom;
+        entry.snapshot.has_password_field = false;
         entry.artifact_read_root = read_root;
         entry.snapshot.clone()
     }
@@ -183,8 +496,12 @@ impl BrowserState {
             guard.remove(&tab_id);
         }
         if let Some(child) = app.get_webview(&webview_label(tab_id)) {
+            platform::unregister_webview(&child);
             let _ = child.hide();
             let _ = child.close();
+        }
+        if let Some(creds_state) = app.try_state::<credentials::BrowserCredentialsState>() {
+            creds_state.clear_pending_for_tab(tab_id);
         }
         if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
             adblock_state.on_tab_closed(tab_id);
@@ -251,7 +568,16 @@ async fn open_validated_target(
     require_main(&webview)?;
     let app = webview.app_handle().clone();
     let label = webview_label(tab_id);
-    let snapshot = app.state::<BrowserState>().upsert_target(tab_id, &target);
+    let target_url_str = match &target {
+        ValidatedTarget::Web(url) => url.as_str(),
+        ValidatedTarget::Artifact { url, .. } => url.as_str(),
+    };
+    let initial_zoom = app
+        .try_state::<BrowserZoomState>()
+        .map_or(1.0, |zs| zs.zoom_for_url(&app, target_url_str));
+    let snapshot = app
+        .state::<BrowserState>()
+        .upsert_target(tab_id, &target, initial_zoom);
     emit_state(&app, &snapshot);
 
     if let Some(existing) = app.get_webview(&label) {
@@ -263,6 +589,7 @@ async fn open_validated_target(
                 ..
             } => platform::load_file_url(&existing, file_path, read_root).await?,
         }
+        let _ = platform::set_page_zoom(&existing, initial_zoom).await;
         apply_bounds(&existing, bounds, visible)?;
         return Ok(snapshot);
     }
@@ -280,8 +607,11 @@ async fn open_validated_target(
     let title_app = app.clone();
     let load_app = app.clone();
     let new_win_app = app.clone();
+    let dl_app = app.clone();
 
-    let mut builder = WebviewBuilder::new(&label, initial_url).devtools(true);
+    let mut builder = WebviewBuilder::new(&label, initial_url)
+        .devtools(true)
+        .user_agent(policy::SAFARI_MACOS_USER_AGENT);
     if adblock::is_enabled_for_app(&app) {
         builder = builder.initialization_script(adblock::YOUTUBE_ADBLOCK_SCRIPT);
         if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
@@ -338,12 +668,19 @@ async fn open_validated_target(
                         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 })
                 .flatten();
+            let host_zoom = load_app
+                .try_state::<BrowserZoomState>()
+                .map_or(1.0, |zs| zs.zoom_for_url(&load_app, &updated_url));
             let updated_snapshot = load_app
                 .state::<BrowserState>()
                 .update_and_emit(&load_app, tab_id, |entry| {
                     entry.snapshot.url = updated_url;
                     entry.snapshot.loading = loading;
                     entry.snapshot.favicon = favicon;
+                    entry.snapshot.zoom = host_zoom;
+                    if loading {
+                        entry.snapshot.has_password_field = false;
+                    }
                     if let Some(name) = next_title {
                         if entry.snapshot.title.is_empty() || entry.snapshot.title == "Browser" {
                             entry.snapshot.title = name;
@@ -367,7 +704,9 @@ async fn open_validated_target(
                 let app_handle = load_app.clone();
                 let child_handle = child.clone();
                 tauri::async_runtime::spawn(async move {
+                    let _ = platform::set_page_zoom(&child_handle, host_zoom).await;
                     let nav = platform::query_nav_state(&child_handle).await;
+                    let has_password_field = platform::detect_password_field(&child_handle).await;
                     let devtools_open = child_handle.is_devtools_open();
                     app_handle
                         .state::<BrowserState>()
@@ -376,11 +715,17 @@ async fn open_validated_target(
                             entry.snapshot.can_go_forward = nav.can_go_forward;
                             entry.snapshot.loading = nav.loading;
                             entry.snapshot.devtools_open = devtools_open;
+                            entry.snapshot.zoom = host_zoom;
+                            entry.snapshot.has_password_field = has_password_field;
                         });
                 });
             }
         })
-        .on_new_window(move |url, _features| {
+        .on_new_window(move |url, features| {
+            let has_size = features.size().is_some();
+            if policy::should_allow_popup(&url, has_size) {
+                return NewWindowResponse::Allow;
+            }
             if policy::validate_web_url(url.as_str()).is_ok() {
                 let _ = new_win_app.emit_to(
                     "main",
@@ -391,6 +736,24 @@ async fn open_validated_target(
                 );
             }
             NewWindowResponse::Deny
+        })
+        .on_download(move |_child, event| {
+            let Some(dl_state) = dl_app.try_state::<BrowserDownloadsState>() else {
+                return false;
+            };
+            match event {
+                DownloadEvent::Requested { url, destination } => {
+                    let payload = dl_state.begin_download(tab_id, &url, destination);
+                    let _ = dl_app.emit_to("main", BROWSER_DOWNLOAD_EVENT, payload);
+                    true
+                }
+                DownloadEvent::Finished { url, path, success } => {
+                    let payload = dl_state.finish_download(tab_id, &url, path, success);
+                    let _ = dl_app.emit_to("main", BROWSER_DOWNLOAD_EVENT, payload);
+                    true
+                }
+                _ => true,
+            }
         });
 
     let (x, y, width, height) = bounds.sanitized();
@@ -402,7 +765,7 @@ async fn open_validated_target(
         )
         .map_err(|e| e.to_string())?;
 
-    platform::enable_inspector(&child);
+    platform::register_webview(&app, &child, tab_id, initial_zoom);
     if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
         adblock::apply_to_webview(
             &app,
@@ -542,20 +905,10 @@ pub async fn browser_find(
     query: String,
     forward: bool,
     match_case: bool,
-) -> Result<(), String> {
+) -> Result<platform::BrowserFindResult, String> {
     require_main(&webview)?;
     let child = child_webview(webview.app_handle(), tab_id)?;
-    if query.is_empty() {
-        return child
-            .eval("var s = window.getSelection && window.getSelection(); if (s) s.removeAllRanges();")
-            .map_err(|e| e.to_string());
-    }
-    let encoded_query = serde_json::to_string(&query).map_err(|e| e.to_string())?;
-    let backwards = !forward;
-    let script = format!(
-        "(function(){{ if (typeof window.find === 'function') {{ window.find({encoded_query}, {match_case}, {backwards}, true, false, false, false); }} }})()"
-    );
-    child.eval(script).map_err(|e| e.to_string())
+    platform::find_in_page(&child, &query, forward, match_case).await
 }
 
 #[tauri::command]
@@ -565,9 +918,42 @@ pub async fn browser_find_clear(webview: Webview, tab_id: TabId) -> Result<(), S
     let Some(child) = webview.app_handle().get_webview(&webview_label(tab_id)) else {
         return Ok(());
     };
-    child
-        .eval("var s = window.getSelection && window.getSelection(); if (s) s.removeAllRanges();")
-        .map_err(|e| e.to_string())
+    platform::clear_find(&child).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_set_zoom(
+    webview: Webview,
+    browser_state: State<'_, BrowserState>,
+    zoom_state: State<'_, BrowserZoomState>,
+    tab_id: TabId,
+    zoom: f64,
+) -> Result<f64, String> {
+    require_main(&webview)?;
+    let app = webview.app_handle();
+    let child = child_webview(app, tab_id)?;
+    let applied = platform::set_page_zoom(&child, zoom).await?;
+    if let Some(snap) = browser_state.snapshot(tab_id) {
+        let _ = zoom_state.set_zoom_for_url(app, &snap.url, applied);
+    }
+    browser_state.update_and_emit(app, tab_id, |entry| {
+        entry.snapshot.zoom = applied;
+    });
+    Ok(applied)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_capture_snapshot(
+    webview: Webview,
+    tab_id: TabId,
+) -> Result<Option<String>, String> {
+    require_main(&webview)?;
+    let Some(child) = webview.app_handle().get_webview(&webview_label(tab_id)) else {
+        return Ok(None);
+    };
+    platform::capture_snapshot_data_url(&child).await
 }
 
 #[tauri::command]
@@ -612,4 +998,56 @@ pub async fn browser_state(
         .app_handle()
         .state::<BrowserState>()
         .snapshot(tab_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::{
+        load_zoom_map_at, save_zoom_map_at, set_zoom_for_host_in_map, unique_download_path,
+        zoom_for_host_in_map,
+    };
+
+    #[test]
+    fn persists_host_zoom_levels_and_prunes_default_zoom() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("browser-zoom.json");
+        let mut map = HashMap::new();
+
+        assert_eq!(set_zoom_for_host_in_map(&mut map, "docs.rs", 1.25), 1.25);
+        assert_eq!(set_zoom_for_host_in_map(&mut map, "big.test", 9.0), 3.0);
+        assert_eq!(set_zoom_for_host_in_map(&mut map, "small.test", 0.1), 0.5);
+        assert_eq!(set_zoom_for_host_in_map(&mut map, "reset.test", 1.5), 1.5);
+        assert_eq!(set_zoom_for_host_in_map(&mut map, "reset.test", 1.0), 1.0);
+        assert!(!map.contains_key("reset.test"));
+
+        save_zoom_map_at(&path, &map).expect("save zoom");
+        let loaded = load_zoom_map_at(&path).expect("load zoom");
+        assert_eq!(zoom_for_host_in_map(&loaded, "docs.rs"), 1.25);
+        assert_eq!(zoom_for_host_in_map(&loaded, "big.test"), 3.0);
+        assert_eq!(zoom_for_host_in_map(&loaded, "small.test"), 0.5);
+        assert_eq!(zoom_for_host_in_map(&loaded, "unknown.test"), 1.0);
+    }
+
+    #[test]
+    fn resolves_unique_download_paths_safely() {
+        let tmp = TempDir::new().expect("tempdir");
+        let first = unique_download_path(tmp.path(), "../../etc/report.pdf");
+        assert_eq!(first, tmp.path().join("report.pdf"));
+
+        fs::write(&first, b"one").expect("write first");
+        let second = unique_download_path(tmp.path(), "report.pdf");
+        assert_eq!(second, tmp.path().join("report (1).pdf"));
+
+        fs::write(&second, b"two").expect("write second");
+        let third = unique_download_path(tmp.path(), "report.pdf");
+        assert_eq!(third, tmp.path().join("report (2).pdf"));
+
+        let fallback = unique_download_path(tmp.path(), "");
+        assert_eq!(fallback, tmp.path().join("download"));
+    }
 }

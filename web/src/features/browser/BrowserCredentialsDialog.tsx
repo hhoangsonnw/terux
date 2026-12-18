@@ -4,6 +4,7 @@ import {
   type SavedBrowserLogin,
 } from "@/core/browserBindings";
 import { Button } from "@/ui/button";
+import { Checkbox } from "@/ui/checkbox";
 import { Dialog } from "@/ui/dialog";
 import { Icon } from "@/ui/Icon";
 import { Input } from "@/ui/input";
@@ -44,6 +45,7 @@ export function BrowserCredentialsDialog(props: {
   tabId: number;
   currentOrigin: string | null;
   preferSavedTab?: boolean;
+  initialDetectKind?: DetectKind;
   onClose(): void;
   onImported(notice: ImportedCredentialsNotice): void;
   onSavedChanged(): void;
@@ -53,12 +55,14 @@ export function BrowserCredentialsDialog(props: {
   const [tab, setTab] = createSignal<DialogTab>(
     untrack(() => props.preferSavedTab) ? "saved" : "detect",
   );
-  const [detectKind, setDetectKind] = createSignal<DetectKind>("logins");
+  const [detectKind, setDetectKind] = createSignal<DetectKind>(
+    untrack(() => props.initialDetectKind ?? "logins"),
+  );
   const [sources, setSources] = createSignal<DetectedCredentialSource[]>([]);
   const [selectedSourceId, setSelectedSourceId] = createSignal<string | null>(
     null,
   );
-  const [detecting, setDetecting] = createSignal(false);
+  const [detecting, setDetecting] = createSignal(true);
   const [detectError, setDetectError] = createSignal<string | null>(null);
   const [detectFilter, setDetectFilter] = createSignal("");
   const [selectedLoginIds, setSelectedLoginIds] = createSignal<number[]>([]);
@@ -66,7 +70,7 @@ export function BrowserCredentialsDialog(props: {
   const [importing, setImporting] = createSignal(false);
 
   const [savedLogins, setSavedLogins] = createSignal<SavedBrowserLogin[]>([]);
-  const [loadingSaved, setLoadingSaved] = createSignal(false);
+  const [loadingSaved, setLoadingSaved] = createSignal(true);
   const [savedFilter, setSavedFilter] = createSignal("");
   const [fillingId, setFillingId] = createSignal<string | null>(null);
   const [deletingId, setDeletingId] = createSignal<string | null>(null);
@@ -121,7 +125,11 @@ export function BrowserCredentialsDialog(props: {
     setSelectedSourceId(source.sourceId);
     setSelectedLoginIds([]);
     setSelectedDomains([]);
-    if (source.logins.length === 0 && source.cookieDomains.length > 0) {
+    if (
+      detectKind() === "logins" &&
+      source.logins.length === 0 &&
+      source.cookieDomains.length > 0
+    ) {
       setDetectKind("cookies");
     } else if (
       source.logins.length > 0 &&
@@ -175,17 +183,23 @@ export function BrowserCredentialsDialog(props: {
     () => selectedLoginIds().length + selectedDomains().length,
   );
 
-  function toggleLoginId(id: number) {
+  function setLoginSelected(id: number, checked: boolean) {
     setSelectedLoginIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+      checked
+        ? prev.includes(id)
+          ? prev
+          : [...prev, id]
+        : prev.filter((item) => item !== id),
     );
   }
 
-  function toggleDomain(host: string) {
+  function setDomainSelected(host: string, checked: boolean) {
     setSelectedDomains((prev) =>
-      prev.includes(host)
-        ? prev.filter((item) => item !== host)
-        : [...prev, host],
+      checked
+        ? prev.includes(host)
+          ? prev
+          : [...prev, host]
+        : prev.filter((item) => item !== host),
     );
   }
 
@@ -351,12 +365,11 @@ export function BrowserCredentialsDialog(props: {
   return (
     <Dialog
       title="Browser Credentials"
-      wide
       showCloseButton
       onDismiss={props.onClose}
-      class="max-w-2xl"
+      class="sm:max-w-2xl max-h-[84vh] grid-rows-[auto_minmax(0,1fr)] gap-4 overflow-hidden"
     >
-      <div class="flex flex-col gap-3">
+      <div class="flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden">
         <input
           ref={csvInput}
           type="file"
@@ -365,7 +378,7 @@ export function BrowserCredentialsDialog(props: {
           onChange={(e) => void handleCsvFile(e.currentTarget.files?.[0])}
         />
 
-        <div class="flex items-center justify-between gap-2 border-b border-border/60 pb-2">
+        <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2">
           <div class="flex items-center gap-1 rounded-md bg-muted/50 p-0.5">
             <Button
               type="button"
@@ -418,10 +431,10 @@ export function BrowserCredentialsDialog(props: {
         </div>
 
         <Show when={tab() === "detect"}>
-          <div class="flex flex-col gap-3">
+          <div class="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden">
             <Show when={detectError()}>
               {(message) => (
-                <div class="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <div class="shrink-0 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
                   {message()}
                 </div>
               )}
@@ -445,7 +458,7 @@ export function BrowserCredentialsDialog(props: {
                   </div>
                 }
               >
-                <div class="flex flex-wrap gap-1.5">
+                <div class="flex max-h-20 shrink-0 flex-wrap gap-1.5 overflow-y-auto">
                   <For each={sources()}>
                     {(source) => {
                       const active = () =>
@@ -457,15 +470,19 @@ export function BrowserCredentialsDialog(props: {
                           type="button"
                           onClick={() => selectSource(source)}
                           class={[
-                            "flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors",
+                            "flex max-w-full items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors",
                             active()
                               ? "border-primary bg-primary/10 text-foreground"
                               : "border-border/60 bg-card/40 text-muted-foreground hover:bg-accent hover:text-foreground",
                           ].join(" ")}
                         >
-                          <span class="font-medium">{source.browserName}</span>
-                          <span class="opacity-70">({source.profileName})</span>
-                          <span class="rounded bg-muted px-1 py-0.2 text-[10px]">
+                          <span class="truncate font-medium">
+                            {source.browserName}
+                          </span>
+                          <span class="truncate opacity-70">
+                            ({source.profileName})
+                          </span>
+                          <span class="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px]">
                             {count}
                           </span>
                         </button>
@@ -476,8 +493,8 @@ export function BrowserCredentialsDialog(props: {
 
                 <Show when={activeSource()}>
                   {(src) => (
-                    <div class="flex flex-col gap-2.5">
-                      <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 overflow-hidden">
+                      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
                         <div class="flex items-center gap-1 rounded-md bg-muted/50 p-0.5">
                           <Button
                             type="button"
@@ -503,7 +520,7 @@ export function BrowserCredentialsDialog(props: {
                           </Button>
                         </div>
 
-                        <div class="relative flex-1 min-w-48 max-w-64">
+                        <div class="relative min-w-0 flex-1 sm:max-w-56">
                           <Icon
                             icon={Search01Icon}
                             size={13}
@@ -525,12 +542,12 @@ export function BrowserCredentialsDialog(props: {
                         </div>
                       </div>
 
-                      <div class="flex items-center justify-between text-[11px] text-muted-foreground">
-                        <span>
+                      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span class="min-w-0">
                           Metadata only until import. Keychain prompts once per
                           browser when decrypting selected items.
                         </span>
-                        <div class="flex items-center gap-2 shrink-0">
+                        <div class="flex shrink-0 items-center gap-2">
                           <button
                             type="button"
                             class="underline-offset-2 hover:text-foreground hover:underline"
@@ -548,7 +565,7 @@ export function BrowserCredentialsDialog(props: {
                         </div>
                       </div>
 
-                      <div class="max-h-72 overflow-y-auto rounded-md border border-border/60 divide-y divide-border/50">
+                      <div class="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border/60 divide-y divide-border/50">
                         <Show
                           when={detectKind() === "logins"}
                           fallback={
@@ -561,29 +578,37 @@ export function BrowserCredentialsDialog(props: {
                               }
                             >
                               <For each={filteredCookieDomains()}>
-                                {(domain) => (
-                                  <label class="flex cursor-pointer items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-accent/50">
-                                    <span class="flex items-center gap-2.5 min-w-0">
-                                      <input
-                                        type="checkbox"
-                                        checked={selectedDomainSet().has(
-                                          domain.host,
-                                        )}
-                                        onChange={() =>
-                                          toggleDomain(domain.host)
-                                        }
-                                        class="size-3.5 accent-primary shrink-0"
-                                      />
-                                      <span class="truncate font-medium text-foreground">
-                                        {domain.host}
+                                {(domain) => {
+                                  const inputId = `cred-cookie-${domain.host}`;
+                                  return (
+                                    <label
+                                      for={inputId}
+                                      class="flex cursor-pointer items-center justify-between gap-3 overflow-hidden px-3 py-2 text-xs hover:bg-accent/50"
+                                    >
+                                      <span class="flex min-w-0 flex-1 items-center gap-2.5">
+                                        <Checkbox
+                                          id={inputId}
+                                          checked={selectedDomainSet().has(
+                                            domain.host,
+                                          )}
+                                          onCheckedChange={(checked) =>
+                                            setDomainSelected(
+                                              domain.host,
+                                              checked,
+                                            )
+                                          }
+                                        />
+                                        <span class="truncate font-medium text-foreground">
+                                          {domain.host}
+                                        </span>
                                       </span>
-                                    </span>
-                                    <span class="shrink-0 text-[11px] text-muted-foreground">
-                                      {domain.cookieCount} cookie
-                                      {domain.cookieCount === 1 ? "" : "s"}
-                                    </span>
-                                  </label>
-                                )}
+                                      <span class="shrink-0 text-[11px] text-muted-foreground">
+                                        {domain.cookieCount} cookie
+                                        {domain.cookieCount === 1 ? "" : "s"}
+                                      </span>
+                                    </label>
+                                  );
+                                }}
                               </For>
                             </Show>
                           }
@@ -599,40 +624,45 @@ export function BrowserCredentialsDialog(props: {
                             }
                           >
                             <For each={filteredDetectedLogins()}>
-                              {(item) => (
-                                <label class="flex cursor-pointer items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-accent/50">
-                                  <span class="flex items-center gap-2.5 min-w-0">
-                                    <input
-                                      type="checkbox"
+                              {(item) => {
+                                const inputId = `cred-login-${item.id}`;
+                                return (
+                                  <label
+                                    for={inputId}
+                                    title={item.origin}
+                                    class="flex cursor-pointer items-center gap-2.5 overflow-hidden px-3 py-2 text-xs hover:bg-accent/50"
+                                  >
+                                    <Checkbox
+                                      id={inputId}
                                       checked={selectedLoginSet().has(item.id)}
-                                      onChange={() => toggleLoginId(item.id)}
-                                      class="size-3.5 accent-primary shrink-0"
+                                      onCheckedChange={(checked) =>
+                                        setLoginSelected(item.id, checked)
+                                      }
                                     />
-                                    <span class="truncate font-medium text-foreground">
-                                      {formatSavedHost(item.origin)}
+                                    <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+                                      <span class="truncate font-medium text-foreground">
+                                        {formatSavedHost(item.origin)}
+                                      </span>
+                                      <span class="truncate text-[11px] text-muted-foreground">
+                                        {item.username || "(no username)"}
+                                      </span>
                                     </span>
-                                    <span class="truncate text-muted-foreground">
-                                      {item.username || "(no username)"}
-                                    </span>
-                                  </span>
-                                  <span class="shrink-0 text-[11px] text-muted-foreground">
-                                    {item.origin}
-                                  </span>
-                                </label>
-                              )}
+                                  </label>
+                                );
+                              }}
                             </For>
                           </Show>
                         </Show>
                       </div>
 
-                      <div class="flex items-center justify-between gap-2 pt-1">
-                        <span class="text-xs text-muted-foreground">
+                      <div class="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+                        <span class="truncate text-xs text-muted-foreground">
                           {selectedLoginIds().length} login
                           {selectedLoginIds().length === 1 ? "" : "s"},{" "}
                           {selectedDomains().length} session domain
                           {selectedDomains().length === 1 ? "" : "s"} selected
                         </span>
-                        <div class="flex items-center gap-2">
+                        <div class="flex shrink-0 items-center gap-2">
                           <Button
                             type="button"
                             variant="ghost"
@@ -662,9 +692,9 @@ export function BrowserCredentialsDialog(props: {
         </Show>
 
         <Show when={tab() === "saved"}>
-          <div class="flex flex-col gap-3">
-            <div class="flex items-center justify-between gap-2">
-              <div class="relative flex-1 max-w-xs">
+          <div class="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden">
+            <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+              <div class="relative min-w-0 flex-1 sm:max-w-xs">
                 <Icon
                   icon={Search01Icon}
                   size={13}
@@ -680,14 +710,14 @@ export function BrowserCredentialsDialog(props: {
               </div>
               <Show when={props.currentOrigin}>
                 {(origin) => (
-                  <span class="text-[11px] text-muted-foreground truncate">
+                  <span class="truncate text-[11px] text-muted-foreground">
                     Active site: {origin()}
                   </span>
                 )}
               </Show>
             </div>
 
-            <div class="max-h-80 overflow-y-auto rounded-md border border-border/60 divide-y divide-border/50">
+            <div class="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border/60 divide-y divide-border/50">
               <Show
                 when={!loadingSaved() || savedLogins().length > 0}
                 fallback={
@@ -701,7 +731,7 @@ export function BrowserCredentialsDialog(props: {
                   fallback={
                     <div class="p-6 text-center text-xs text-muted-foreground">
                       No saved logins in Terux yet. Switch to Import from System
-                      or use Import CSV....
+                      or use Import CSV...
                     </div>
                   }
                 >
@@ -711,9 +741,9 @@ export function BrowserCredentialsDialog(props: {
                         props.currentOrigin !== null &&
                         item.origin === props.currentOrigin;
                       return (
-                        <div class="flex items-center justify-between gap-3 px-3 py-2 text-xs">
-                          <div class="flex flex-col gap-0.5 min-w-0">
-                            <div class="flex items-center gap-2 min-w-0">
+                        <div class="flex items-center justify-between gap-3 overflow-hidden px-3 py-2 text-xs">
+                          <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <div class="flex min-w-0 items-center gap-2">
                               <Icon
                                 icon={Key01Icon}
                                 size={12}
@@ -724,11 +754,11 @@ export function BrowserCredentialsDialog(props: {
                                 {formatSavedHost(item.origin)}
                               </span>
                               <Show when={matchesCurrent()}>
-                                <span class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                                <span class="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
                                   This site
                                 </span>
                               </Show>
-                              <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                              <span class="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                                 {item.sourceBrowser}
                               </span>
                             </div>
@@ -736,7 +766,7 @@ export function BrowserCredentialsDialog(props: {
                               {item.username || "(no username)"}
                             </span>
                           </div>
-                          <div class="flex items-center gap-1.5 shrink-0">
+                          <div class="flex shrink-0 items-center gap-1.5">
                             <Button
                               type="button"
                               variant={matchesCurrent() ? "default" : "outline"}

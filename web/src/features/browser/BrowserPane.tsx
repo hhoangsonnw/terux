@@ -1,6 +1,7 @@
 import {
   type BrowserAdblockStatus_Serialize,
   type BrowserBounds,
+  type BrowserFindResult,
   type BrowserStateSnapshot_Serialize,
   commands as browserCommands,
   type SavedBrowserLogin,
@@ -18,13 +19,17 @@ import {
   ArrowUp01Icon,
   Cancel01Icon,
   Globe02Icon,
+  Key01Icon,
+  LinkSquare02Icon,
 } from "@hugeicons/core-free-icons";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   createEffect,
   createMemo,
   createSignal,
+  For,
   Loading,
   lazy,
   onSettled,
@@ -39,6 +44,36 @@ const BrowserCredentialsDialog = lazy(
 );
 
 const BROWSER_STATE_EVENT = "terax:browser-state";
+const BROWSER_SHORTCUT_EVENT = "terax:browser-shortcut";
+const BROWSER_SAVE_LOGIN_EVENT = "terax:browser-save-login-prompt";
+const BROWSER_DOWNLOAD_EVENT = "terax:browser-download";
+
+type SaveLoginPromptPayload = {
+  tabId: number;
+  origin: string;
+  username: string;
+};
+
+type DownloadEventPayload = {
+  id: string;
+  tabId: number;
+  filename: string;
+  path: string;
+  status: string;
+};
+
+type ShortcutEventPayload = {
+  tabId: number;
+  action: string;
+};
+
+function formatOriginHost(origin: string): string {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
+}
 
 function parseUrlOriginHost(rawUrl: string): {
   origin: string | null;
@@ -95,9 +130,28 @@ export function BrowserPane(props: {
   const [error, setError] = createSignal<string | null>(null);
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
+  const [findResult, setFindResult] = createSignal<BrowserFindResult | null>(
+    null,
+  );
   const [hasWebview, setHasWebview] = createSignal(false);
   const [credentialsOpen, setCredentialsOpen] = createSignal(false);
+  const [dialogPreferSaved, setDialogPreferSaved] = createSignal(false);
+  const [dialogDetectKind, setDialogDetectKind] = createSignal<
+    "logins" | "cookies"
+  >("logins");
   const [savedLogins, setSavedLogins] = createSignal<SavedBrowserLogin[]>([]);
+  const [dismissedGoogleAuth, setDismissedGoogleAuth] = createSignal(false);
+  const [dismissedAutofillOrigin, setDismissedAutofillOrigin] = createSignal<
+    string | null
+  >(null);
+  const [savePrompt, setSavePrompt] = createSignal<{
+    origin: string;
+    username: string;
+  } | null>(null);
+  const [downloads, setDownloads] = createSignal<DownloadEventPayload[]>([]);
+  const [snapshotBackdrop, setSnapshotBackdrop] = createSignal<string | null>(
+    null,
+  );
   const [adblockStatus, setAdblockStatus] =
     createSignal<BrowserAdblockStatus_Serialize>({
       enabled: true,
@@ -112,20 +166,42 @@ export function BrowserPane(props: {
   const urlMeta = createMemo(() => parseUrlOriginHost(liveUrl()));
   const currentOrigin = createMemo(() => urlMeta().origin);
   const currentHost = createMemo(() => urlMeta().host);
-  const savedLoginCount = createMemo(() => {
+  const matchingLogins = createMemo(() => {
     const origin = currentOrigin();
-    if (!origin) return 0;
-    return savedLogins().filter((item) => item.origin === origin).length;
+    if (!origin) return [];
+    return savedLogins().filter((item) => item.origin === origin);
   });
+  const savedLoginCount = createMemo(() => matchingLogins().length);
   const loading = createMemo(() => snapshot()?.loading ?? false);
   const canGoBack = createMemo(() => snapshot()?.canGoBack ?? false);
   const canGoForward = createMemo(() => snapshot()?.canGoForward ?? false);
   const favicon = createMemo(() => snapshot()?.favicon ?? null);
   const devtoolsOpen = createMemo(() => snapshot()?.devtoolsOpen ?? false);
+  const zoom = createMemo(() => snapshot()?.zoom ?? 1);
+  const hasPasswordField = createMemo(
+    () => snapshot()?.hasPasswordField ?? false,
+  );
   const hasTarget = createMemo(() => Boolean(liveUrl()));
   const artifactPath = createMemo(
     () => snapshot()?.artifactPath ?? fileUrlToPath(liveUrl()),
   );
+  const isGoogleAuthPage = createMemo(() => {
+    const host = currentHost();
+    return host === "accounts.google.com" || host === "accounts.youtube.com";
+  });
+  const showGoogleAuthBanner = createMemo(
+    () => isGoogleAuthPage() && !dismissedGoogleAuth(),
+  );
+  const showAutofillBanner = createMemo(() => {
+    const origin = currentOrigin();
+    return (
+      Boolean(origin) &&
+      hasPasswordField() &&
+      matchingLogins().length > 0 &&
+      dismissedAutofillOrigin() !== origin &&
+      !savePrompt()
+    );
+  });
   const effectiveOccluded = createMemo(() => occluded() || credentialsOpen());
   const nativeVisible = createMemo(
     () => props.visible && !effectiveOccluded() && hasTarget(),
@@ -143,6 +219,10 @@ export function BrowserPane(props: {
   let lastSyncedTitle = "";
   let lastBoundsKey = "";
   let openGeneration = 0;
+  let findGeneration = 0;
+  let wasOccluded = false;
+  let occludeGeneration = 0;
+  let focusAddressInput: (() => void) | undefined;
 
   function applySnapshot(next: BrowserStateSnapshot_Serialize) {
     setSnapshot(next);
@@ -154,19 +234,65 @@ export function BrowserPane(props: {
     }
   }
 
-  function syncBounds() {
+  function applyZoom(nextZoom: number) {
     if (!native || !untrack(hasWebview)) return;
+    const target = Math.max(0.5, Math.min(3, Math.round(nextZoom * 100) / 100));
+    void browserCommands
+      .browserSetZoom(props.tabId, target)
+      .then((applied) => {
+        const value = applied ?? target;
+        setSnapshot((prev) => (prev ? { ...prev, zoom: value } : prev));
+      })
+      .catch(() => {});
+  }
+
+  function openCredentials(options?: {
+    preferSaved?: boolean;
+    detectKind?: "logins" | "cookies";
+  }) {
+    setDialogPreferSaved(options?.preferSaved ?? savedLoginCount() > 0);
+    setDialogDetectKind(options?.detectKind ?? "logins");
+    setCredentialsOpen(true);
+  }
+
+  function syncBoundsNow(show: boolean) {
     const bounds = readElementBounds(viewport);
-    const show =
-      untrack(nativeVisible) &&
-      (bounds.width ?? 0) >= 1 &&
-      (bounds.height ?? 0) >= 1;
-    const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height},${show}`;
+    const effectiveShow =
+      show && (bounds.width ?? 0) >= 1 && (bounds.height ?? 0) >= 1;
+    const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height},${effectiveShow}`;
     if (key === lastBoundsKey) return;
     lastBoundsKey = key;
     void browserCommands
-      .browserSetBounds(props.tabId, bounds, show)
+      .browserSetBounds(props.tabId, bounds, effectiveShow)
       .catch(() => {});
+  }
+
+  function syncBounds() {
+    if (!native || !untrack(hasWebview)) return;
+    const isOccluded = untrack(effectiveOccluded);
+    const tabVisible = untrack(() => props.visible && hasTarget());
+    if (isOccluded && !wasOccluded && tabVisible) {
+      wasOccluded = true;
+      const gen = ++occludeGeneration;
+      const capture = browserCommands
+        .browserCaptureSnapshot(props.tabId)
+        .catch(() => null);
+      const timeout = new Promise<null>((resolve) =>
+        setTimeout(() => resolve(null), 120),
+      );
+      void Promise.race([capture, timeout]).then((dataUrl) => {
+        if (gen !== occludeGeneration) return;
+        if (dataUrl) setSnapshotBackdrop(dataUrl);
+        syncBoundsNow(false);
+      });
+      return;
+    }
+    if (!isOccluded && wasOccluded) {
+      wasOccluded = false;
+      ++occludeGeneration;
+      setSnapshotBackdrop(null);
+    }
+    syncBoundsNow(untrack(nativeVisible));
   }
 
   async function openTarget(targetUrl: string) {
@@ -216,8 +342,10 @@ export function BrowserPane(props: {
   }
 
   function closeFindBar() {
+    ++findGeneration;
     setFindOpen(false);
     setFindQuery("");
+    setFindResult(null);
     if (native && untrack(hasWebview)) {
       void browserCommands.browserFindClear(props.tabId).catch(() => {});
     }
@@ -225,9 +353,56 @@ export function BrowserPane(props: {
 
   function runFind(query: string, forward: boolean) {
     if (!native || !untrack(hasWebview)) return;
+    const gen = ++findGeneration;
+    if (!query) {
+      setFindResult(null);
+      void browserCommands.browserFindClear(props.tabId).catch(() => {});
+      return;
+    }
     void browserCommands
       .browserFind(props.tabId, query, forward, false)
+      .then((res) => {
+        if (gen !== findGeneration) return;
+        setFindResult(res);
+      })
       .catch(() => {});
+  }
+
+  function handleShortcut(action: string) {
+    switch (action) {
+      case "focusAddress":
+        focusAddressInput?.();
+        break;
+      case "reload":
+        void browserCommands.browserReload(props.tabId).catch(() => {});
+        break;
+      case "find":
+        openFindBar();
+        break;
+      case "back":
+        void browserCommands.browserBack(props.tabId).catch(() => {});
+        break;
+      case "forward":
+        void browserCommands.browserForward(props.tabId).catch(() => {});
+        break;
+      case "zoomIn":
+        applyZoom(untrack(zoom) + 0.1);
+        break;
+      case "zoomOut":
+        applyZoom(untrack(zoom) - 0.1);
+        break;
+      case "zoomReset":
+        applyZoom(1);
+        break;
+      case "closeTab":
+        void commands
+          .workspaceClosePlan({ kind: "tab", tabId: props.tabId })
+          .then((plan) => commands.workspaceClose(plan))
+          .catch(() => {});
+        break;
+      default:
+        break;
+    }
   }
 
   onSettled(() => {
@@ -266,7 +441,11 @@ export function BrowserPane(props: {
         if (!disposed) setAdblockStatus(status);
       })
       .catch(() => {});
-    let stopListener: (() => void) | undefined;
+    let stopStateListener: (() => void) | undefined;
+    let stopShortcutListener: (() => void) | undefined;
+    let stopSaveLoginListener: (() => void) | undefined;
+    let stopDownloadListener: (() => void) | undefined;
+
     void listen<BrowserStateSnapshot_Serialize>(
       BROWSER_STATE_EVENT,
       ({ payload }) => {
@@ -277,7 +456,43 @@ export function BrowserPane(props: {
     )
       .then((unlisten) => {
         if (disposed) unlisten();
-        else stopListener = unlisten;
+        else stopStateListener = unlisten;
+      })
+      .catch(() => {});
+
+    void listen<ShortcutEventPayload>(BROWSER_SHORTCUT_EVENT, ({ payload }) => {
+      if (disposed || payload.tabId !== props.tabId) return;
+      handleShortcut(payload.action);
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stopShortcutListener = unlisten;
+      })
+      .catch(() => {});
+
+    void listen<SaveLoginPromptPayload>(
+      BROWSER_SAVE_LOGIN_EVENT,
+      ({ payload }) => {
+        if (disposed || payload.tabId !== props.tabId) return;
+        setSavePrompt({ origin: payload.origin, username: payload.username });
+      },
+    )
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stopSaveLoginListener = unlisten;
+      })
+      .catch(() => {});
+
+    void listen<DownloadEventPayload>(BROWSER_DOWNLOAD_EVENT, ({ payload }) => {
+      if (disposed || payload.tabId !== props.tabId) return;
+      setDownloads((prev) => {
+        const rest = prev.filter((item) => item.id !== payload.id);
+        return [payload, ...rest].slice(0, 3);
+      });
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stopDownloadListener = unlisten;
       })
       .catch(() => {});
 
@@ -317,7 +532,11 @@ export function BrowserPane(props: {
     return () => {
       releaseSearch?.();
       disposed = true;
-      stopListener?.();
+      ++occludeGeneration;
+      stopStateListener?.();
+      stopShortcutListener?.();
+      stopSaveLoginListener?.();
+      stopDownloadListener?.();
       observer?.disconnect();
       styleObserver?.disconnect();
       window.removeEventListener("resize", scheduleSync);
@@ -338,7 +557,29 @@ export function BrowserPane(props: {
   );
 
   createEffect(
-    () => [nativeVisible(), findOpen()] as const,
+    () => isGoogleAuthPage(),
+    (isAuth) => {
+      if (!isAuth) setDismissedGoogleAuth(false);
+    },
+  );
+
+  createEffect(
+    () => currentOrigin(),
+    () => {
+      setDismissedAutofillOrigin(null);
+    },
+  );
+
+  createEffect(
+    () =>
+      [
+        nativeVisible(),
+        findOpen(),
+        showGoogleAuthBanner(),
+        showAutofillBanner(),
+        Boolean(savePrompt()),
+        downloads().length > 0,
+      ] as const,
     () => {
       queueMicrotask(syncBounds);
     },
@@ -391,6 +632,7 @@ export function BrowserPane(props: {
         findOpen={findOpen()}
         hasTarget={hasTarget()}
         savedLoginCount={savedLoginCount()}
+        zoom={zoom()}
         adblockEnabled={adblockStatus().enabled}
         adblockSitePaused={adblockStatus().sitePaused}
         adblockSiteHost={adblockStatus().siteHost}
@@ -409,6 +651,10 @@ export function BrowserPane(props: {
           void browserCommands.browserStop(props.tabId).catch(() => {})
         }
         onToggleFind={() => (findOpen() ? closeFindBar() : openFindBar())}
+        onResetZoom={() => applyZoom(1)}
+        onRegisterAddressFocus={(fn) => {
+          focusAddressInput = fn;
+        }}
         onToggleDevtools={() =>
           void browserCommands
             .browserToggleDevtools(props.tabId)
@@ -419,7 +665,7 @@ export function BrowserPane(props: {
             })
             .catch(() => {})
         }
-        onOpenCredentials={() => setCredentialsOpen(true)}
+        onOpenCredentials={() => openCredentials()}
         onSwitchTab={(targetTabId) =>
           void commands
             .workspaceCommand({ kind: "focusTab", tabId: targetTabId })
@@ -475,6 +721,15 @@ export function BrowserPane(props: {
               }
             }}
           />
+          <Show when={findQuery().length > 0 ? findResult() : null}>
+            {(result) => (
+              <span class="shrink-0 px-1.5 text-[11px] tabular-nums text-muted-foreground">
+                {result().total === 0
+                  ? "No matches"
+                  : `${result().total} match${result().total === 1 ? "" : "es"}`}
+              </span>
+            )}
+          </Show>
           <Button
             type="button"
             variant="ghost"
@@ -512,6 +767,164 @@ export function BrowserPane(props: {
           </Button>
         </div>
       </Show>
+      <Show when={showGoogleAuthBanner()}>
+        <section
+          aria-label="Google sign-in assistance"
+          class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/8 px-3 py-1.5 text-xs"
+        >
+          <span class="min-w-0 truncate text-foreground">
+            Google blocks direct sign-in in embedded browsers. Import your
+            signed-in session or continue in your default browser.
+          </span>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              class="h-6 px-2 text-[11px]"
+              onClick={() =>
+                openCredentials({ preferSaved: false, detectKind: "cookies" })
+              }
+            >
+              Import Session
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              class="h-6 gap-1 px-2 text-[11px]"
+              onClick={() => void openUrl(liveUrl()).catch(() => {})}
+            >
+              <Icon icon={LinkSquare02Icon} size={12} strokeWidth={1.75} />
+              Open in Browser
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Dismiss Google sign-in banner"
+              onClick={() => setDismissedGoogleAuth(true)}
+              class="size-6 rounded-md text-muted-foreground hover:text-foreground"
+            >
+              <Icon icon={Cancel01Icon} size={12} strokeWidth={1.75} />
+            </Button>
+          </div>
+        </section>
+      </Show>
+      <Show when={showAutofillBanner()}>
+        <section
+          aria-label="Autofill saved login"
+          class="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/40 px-3 py-1 text-xs"
+        >
+          <span class="flex min-w-0 items-center gap-1.5 text-foreground">
+            <Icon
+              icon={Key01Icon}
+              size={12}
+              strokeWidth={1.75}
+              class="shrink-0 text-muted-foreground"
+            />
+            <span class="truncate">
+              Saved login ready for {formatOriginHost(currentOrigin() ?? "")}
+            </span>
+          </span>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              class="h-6 px-2 text-[11px]"
+              onClick={() => {
+                const login = matchingLogins()[0];
+                if (!login) return;
+                void browserCommands
+                  .browserFillLogin(props.tabId, login.id)
+                  .then(() => setDismissedAutofillOrigin(currentOrigin()))
+                  .catch(() => {});
+              }}
+            >
+              Fill{" "}
+              {matchingLogins()[0]?.username
+                ? matchingLogins()[0].username
+                : "login"}
+            </Button>
+            <Show when={matchingLogins().length > 1}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                class="h-6 px-2 text-[11px]"
+                onClick={() => openCredentials({ preferSaved: true })}
+              >
+                All ({matchingLogins().length})
+              </Button>
+            </Show>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Dismiss autofill prompt"
+              onClick={() => setDismissedAutofillOrigin(currentOrigin())}
+              class="size-6 rounded-md text-muted-foreground hover:text-foreground"
+            >
+              <Icon icon={Cancel01Icon} size={12} strokeWidth={1.75} />
+            </Button>
+          </div>
+        </section>
+      </Show>
+      <Show when={savePrompt()}>
+        {(prompt) => (
+          <section
+            aria-label="Save submitted login"
+            class="flex shrink-0 items-center justify-between gap-2 border-b border-primary/25 bg-primary/8 px-3 py-1.5 text-xs"
+          >
+            <span class="flex min-w-0 items-center gap-1.5 text-foreground">
+              <Icon
+                icon={Key01Icon}
+                size={12}
+                strokeWidth={1.75}
+                class="shrink-0 text-primary"
+              />
+              <span class="truncate">
+                Save login for{" "}
+                <strong>
+                  {prompt().username || formatOriginHost(prompt().origin)}
+                </strong>{" "}
+                on {formatOriginHost(prompt().origin)}?
+              </span>
+            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                class="h-6 px-2.5 text-[11px]"
+                onClick={() => {
+                  void browserCommands
+                    .browserConfirmSaveLogin(props.tabId)
+                    .then(() => {
+                      refreshSavedLogins();
+                      setSavePrompt(null);
+                    })
+                    .catch(() => {});
+                }}
+              >
+                Save
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                class="h-6 px-2 text-[11px]"
+                onClick={() => {
+                  void browserCommands
+                    .browserDismissSaveLogin(props.tabId)
+                    .finally(() => setSavePrompt(null));
+                }}
+              >
+                Not now
+              </Button>
+            </div>
+          </section>
+        )}
+      </Show>
       <div
         ref={viewport}
         data-browser-viewport={String(props.tabId)}
@@ -544,10 +957,14 @@ export function BrowserPane(props: {
               </div>
             )}
           </Show>
-          <Show when={!error() && effectiveOccluded()}>
-            <div class="flex h-full items-center justify-center bg-muted/20 text-xs text-muted-foreground">
-              Browser hidden while overlay is open
-            </div>
+          <Show when={effectiveOccluded() && snapshotBackdrop()}>
+            {(src) => (
+              <img
+                src={src()}
+                alt="Frozen page preview"
+                class="pointer-events-none h-full w-full object-cover object-top select-none"
+              />
+            )}
           </Show>
           <Show when={!error() && !effectiveOccluded() && !native}>
             <div class="flex h-full items-center justify-center text-xs text-muted-foreground">
@@ -556,12 +973,65 @@ export function BrowserPane(props: {
           </Show>
         </Show>
       </div>
+      <Show when={downloads().length > 0}>
+        <section
+          aria-label="Downloads"
+          class="flex shrink-0 flex-col divide-y divide-border/50 border-t border-border/60 bg-card/50 px-3 py-1 text-xs"
+        >
+          <For each={downloads()}>
+            {(item) => (
+              <div class="flex items-center justify-between gap-2 py-1">
+                <span class="min-w-0 truncate font-medium text-foreground">
+                  {item.filename}
+                </span>
+                <div class="flex shrink-0 items-center gap-2">
+                  <span class="text-[11px] text-muted-foreground">
+                    {item.status === "completed"
+                      ? "Saved"
+                      : item.status === "failed"
+                        ? "Failed"
+                        : "Downloading..."}
+                  </span>
+                  <Show when={item.status === "completed" && item.path}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      class="h-6 px-2 text-[11px]"
+                      onClick={() =>
+                        void revealItemInDir(item.path).catch(() => {})
+                      }
+                    >
+                      Reveal in Finder
+                    </Button>
+                  </Show>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label={`Dismiss ${item.filename}`}
+                    onClick={() =>
+                      setDownloads((prev) =>
+                        prev.filter((entry) => entry.id !== item.id),
+                      )
+                    }
+                    class="size-5 rounded text-muted-foreground hover:text-foreground"
+                  >
+                    <Icon icon={Cancel01Icon} size={11} strokeWidth={1.75} />
+                  </Button>
+                </div>
+              </div>
+            )}
+          </For>
+        </section>
+      </Show>
       <Show when={credentialsOpen()}>
         <Loading>
           <BrowserCredentialsDialog
             tabId={props.tabId}
             currentOrigin={currentOrigin()}
-            preferSavedTab={savedLoginCount() > 0}
+            preferSavedTab={dialogPreferSaved()}
+            initialDetectKind={dialogDetectKind()}
             onClose={() => setCredentialsOpen(false)}
             onSavedChanged={refreshSavedLogins}
             onImported={(notice) => {

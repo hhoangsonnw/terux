@@ -356,6 +356,18 @@ pub fn content_blocker_rules_json(allowlisted_hosts: &BTreeSet<String>) -> (Stri
             "trigger": {
                 "url-filter": format!("^https?://([^/]+\\.)?{escaped}/"),
                 "load-type": ["third-party"],
+                // Omit "document" so intentional top-level clicks on Google sponsored/shopping
+                // redirects can complete while ad scripts/trackers/frames stay blocked.
+                "resource-type": [
+                    "script",
+                    "image",
+                    "style-sheet",
+                    "raw",
+                    "font",
+                    "media",
+                    "svg-document",
+                    "popup",
+                ],
             },
             "action": { "type": "block" },
         }));
@@ -699,6 +711,15 @@ mod tests {
         for rule in arr {
             assert!(rule["trigger"]["url-filter"].is_string());
             assert!(rule["action"]["type"].is_string());
+            if rule["trigger"]["load-type"].is_array() {
+                let rtypes = rule["trigger"]["resource-type"]
+                    .as_array()
+                    .expect("ad domain rule specifies resource-type");
+                assert!(
+                    !rtypes.iter().any(|v| v.as_str() == Some("document")),
+                    "top-level document navigations must not be blocked: {rule}"
+                );
+            }
         }
 
         let mut allowlisted = BTreeSet::new();

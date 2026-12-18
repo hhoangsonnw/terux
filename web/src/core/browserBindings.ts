@@ -13,8 +13,10 @@ export const commands = {
 	browserForward: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_forward", { tabId }, options),
 	browserReload: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_reload", { tabId }, options),
 	browserStop: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_stop", { tabId }, options),
-	browserFind: (tabId: number, query: string, forward: boolean, matchCase: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_find", { tabId, query, forward, matchCase }, options),
+	browserFind: (tabId: number, query: string, forward: boolean, matchCase: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BrowserFindResult>("browser_find", { tabId, query, forward, matchCase }, options),
 	browserFindClear: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_find_clear", { tabId }, options),
+	browserSetZoom: (tabId: number, zoom: number | null, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("browser_set_zoom", { tabId, zoom }, options),
+	browserCaptureSnapshot: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("browser_capture_snapshot", { tabId }, options),
 	browserToggleDevtools: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("browser_toggle_devtools", { tabId }, options),
 	browserClose: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_close", { tabId }, options),
 	browserState: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<BrowserStateSnapshot_Serialize | null>("browser_state", { tabId }, options),
@@ -25,6 +27,8 @@ export const commands = {
 	browserSavedLogins: (options?: InvokeOptions) => __TAURI_INVOKE<SavedBrowserLogin[]>("browser_saved_logins", undefined, options),
 	browserFillLogin: (tabId: number, loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("browser_fill_login", { tabId, loginId }, options),
 	browserDeleteLogin: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_delete_login", { loginId }, options),
+	browserConfirmSaveLogin: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("browser_confirm_save_login", { tabId }, options),
+	browserDismissSaveLogin: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_dismiss_save_login", { tabId }, options),
 	browserOmniboxLocal: (tabId: number, query: string, options?: InvokeOptions) => __TAURI_INVOKE<BrowserOmniboxSuggestion_Serialize[]>("browser_omnibox_local", { tabId, query }, options),
 	browserOmniboxRemote: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<BrowserOmniboxSuggestion_Serialize[]>("browser_omnibox_remote", { query }, options),
 	browserHistoryRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_history_remove", { id }, options),
@@ -56,6 +60,11 @@ export type BrowserBounds = {
 	y: number | null,
 	width: number | null,
 	height: number | null,
+};
+
+export type BrowserFindResult = {
+	found: boolean,
+	total: number,
 };
 
 export type BrowserOmniboxSuggestion = BrowserOmniboxSuggestion_Serialize | BrowserOmniboxSuggestion_Deserialize;
@@ -94,6 +103,8 @@ export type BrowserStateSnapshot_Deserialize = {
 	canGoForward: boolean,
 	devtoolsOpen: boolean,
 	artifactPath?: string | null,
+	zoom: number | null,
+	hasPasswordField: boolean,
 };
 
 export type BrowserStateSnapshot_Serialize = {
@@ -106,6 +117,8 @@ export type BrowserStateSnapshot_Serialize = {
 	canGoForward: boolean,
 	devtoolsOpen: boolean,
 	artifactPath: string | null,
+	zoom: number | null,
+	hasPasswordField: boolean,
 };
 
 export type DetectedCookieDomain = {

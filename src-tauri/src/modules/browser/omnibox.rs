@@ -834,6 +834,8 @@ mod tests {
             can_go_forward: false,
             devtools_open: false,
             artifact_path: None,
+            zoom: 1.0,
+            has_password_field: false,
         }
     }
 

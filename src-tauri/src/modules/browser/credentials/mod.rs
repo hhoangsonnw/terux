@@ -6,18 +6,125 @@ pub mod sqlite;
 pub mod store;
 pub mod wk_cookies;
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use serde::Serialize;
-use tauri::{Manager, State, Webview};
+use tauri::{AppHandle, Emitter, Manager, State, Webview};
 use terax_state::workspace::TabId;
 use tokio::sync::Mutex;
 
 pub use detect::DetectedCredentialSource;
 pub use store::SavedBrowserLogin;
 
-/// Serializes writes to `browser-credentials.json` so concurrent imports never race.
+const PENDING_LOGIN_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug)]
+struct PendingBrowserLogin {
+    origin: String,
+    action_url: String,
+    username: String,
+    password: String,
+    created_at: Instant,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSaveLoginPromptEvent {
+    pub tab_id: TabId,
+    pub origin: String,
+    pub username: String,
+}
+
+/// Serializes writes to `browser-credentials.json` so concurrent imports never race,
+/// and holds short-lived submitted logins in memory until the user confirms saving.
 #[derive(Default)]
 pub struct BrowserCredentialsState {
     lock: Mutex<()>,
+    pending: std::sync::Mutex<HashMap<TabId, PendingBrowserLogin>>,
+}
+
+impl BrowserCredentialsState {
+    fn store_pending_at(
+        &self,
+        tab_id: TabId,
+        raw_origin: &str,
+        action_url: &str,
+        username: &str,
+        password: &str,
+        now: Instant,
+    ) -> Option<BrowserSaveLoginPromptEvent> {
+        if password.is_empty() {
+            return None;
+        }
+        let origin = store::origin_of_url(raw_origin).or_else(|| store::origin_of_url(action_url))?;
+        let trimmed_user = username.trim().to_owned();
+        let resolved_action = if action_url.trim().is_empty() {
+            origin.clone()
+        } else {
+            action_url.trim().to_owned()
+        };
+
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| now.saturating_duration_since(entry.created_at) < PENDING_LOGIN_TTL);
+        guard.insert(
+            tab_id,
+            PendingBrowserLogin {
+                origin: origin.clone(),
+                action_url: resolved_action,
+                username: trimmed_user.clone(),
+                password: password.to_owned(),
+                created_at: now,
+            },
+        );
+        Some(BrowserSaveLoginPromptEvent {
+            tab_id,
+            origin,
+            username: trimmed_user,
+        })
+    }
+
+    fn take_pending_at(&self, tab_id: TabId, now: Instant) -> Option<PendingBrowserLogin> {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.remove(&tab_id)?;
+        (now.saturating_duration_since(entry.created_at) < PENDING_LOGIN_TTL).then_some(entry)
+    }
+
+    pub fn clear_pending_for_tab(&self, tab_id: TabId) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tab_id);
+    }
+}
+
+/// Record a browser form submission in RAM only and ask the main UI whether to save it.
+pub fn record_pending_login(
+    app: &AppHandle,
+    tab_id: TabId,
+    origin: String,
+    action_url: String,
+    username: String,
+    password: String,
+) {
+    let Some(state) = app.try_state::<BrowserCredentialsState>() else {
+        return;
+    };
+    let Some(prompt) = state.store_pending_at(
+        tab_id,
+        &origin,
+        &action_url,
+        &username,
+        &password,
+        Instant::now(),
+    ) else {
+        return;
+    };
+    let _ = app.emit_to(
+        "main",
+        crate::modules::browser::platform::BROWSER_SAVE_LOGIN_EVENT,
+        prompt,
+    );
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, specta::Type)]
@@ -246,9 +353,45 @@ pub async fn browser_delete_login(
     store::delete_login(webview.app_handle(), &state.lock, &login_id).await
 }
 
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_confirm_save_login(
+    webview: Webview,
+    state: State<'_, BrowserCredentialsState>,
+    tab_id: TabId,
+) -> Result<bool, String> {
+    super::require_main(&webview)?;
+    let Some(pending) = state.take_pending_at(tab_id, Instant::now()) else {
+        return Ok(false);
+    };
+    let item = store::NewSavedLogin {
+        origin: pending.origin,
+        action_url: pending.action_url,
+        username: pending.username,
+        password: pending.password,
+        source_browser: "Terux Browser".to_string(),
+    };
+    let saved = store::upsert_logins(webview.app_handle(), &state.lock, vec![item]).await?;
+    Ok(saved > 0)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_dismiss_save_login(
+    webview: Webview,
+    state: State<'_, BrowserCredentialsState>,
+    tab_id: TabId,
+) -> Result<(), String> {
+    super::require_main(&webview)?;
+    state.clear_pending_for_tab(tab_id);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::autofill_script;
+    use std::time::{Duration, Instant};
+
+    use super::{BrowserCredentialsState, PENDING_LOGIN_TTL, autofill_script};
 
     #[test]
     fn autofill_script_safely_escapes_quotes_and_newlines() {
@@ -256,5 +399,47 @@ mod tests {
         assert!(script.contains(r#""alice\"@test.dev""#));
         assert!(script.contains(r#""pa\\ss'\n</script>""#));
         assert!(script.contains("HTMLInputElement.prototype"));
+    }
+
+    #[test]
+    fn pending_login_store_normalizes_origin_and_expires_after_ttl() {
+        let state = BrowserCredentialsState::default();
+        let t0 = Instant::now();
+
+        assert!(
+            state
+                .store_pending_at(7, "https://app.example.com/login", "", "alice", "", t0)
+                .is_none()
+        );
+        assert!(
+            state
+                .store_pending_at(7, "javascript:alert(1)", "", "alice", "secret", t0)
+                .is_none()
+        );
+
+        let prompt = state
+            .store_pending_at(
+                7,
+                "https://app.example.com/login?next=/",
+                "https://app.example.com/session",
+                "  alice@example.com  ",
+                "s3cr3t",
+                t0,
+            )
+            .expect("prompt");
+        assert_eq!(prompt.tab_id, 7);
+        assert_eq!(prompt.origin, "https://app.example.com");
+        assert_eq!(prompt.username, "alice@example.com");
+
+        let expired_t = t0 + PENDING_LOGIN_TTL + Duration::from_secs(1);
+        assert!(state.take_pending_at(7, expired_t).is_none());
+
+        state.store_pending_at(9, "https://git.test/", "", "bob", "pw", t0);
+        let taken = state
+            .take_pending_at(9, t0 + Duration::from_secs(5))
+            .expect("fresh pending");
+        assert_eq!(taken.origin, "https://git.test");
+        assert_eq!(taken.password, "pw");
+        assert!(state.take_pending_at(9, t0 + Duration::from_secs(6)).is_none());
     }
 }

@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   browserStop: vi.fn(),
   browserFind: vi.fn(),
   browserFindClear: vi.fn(),
+  browserSetZoom: vi.fn(),
+  browserCaptureSnapshot: vi.fn(),
   browserToggleDevtools: vi.fn(),
   browserClose: vi.fn(),
   browserDetectCredentialSources: vi.fn(),
@@ -24,6 +26,8 @@ const mocks = vi.hoisted(() => ({
   browserSavedLogins: vi.fn(),
   browserFillLogin: vi.fn(),
   browserDeleteLogin: vi.fn(),
+  browserConfirmSaveLogin: vi.fn(),
+  browserDismissSaveLogin: vi.fn(),
   browserOmniboxLocal: vi.fn(),
   browserOmniboxRemote: vi.fn(),
   browserHistoryRemove: vi.fn(),
@@ -32,6 +36,8 @@ const mocks = vi.hoisted(() => ({
   browserAdblockSetEnabled: vi.fn(),
   browserAdblockToggleSite: vi.fn(),
   workspaceCommand: vi.fn(),
+  workspaceClosePlan: vi.fn(),
+  workspaceClose: vi.fn(),
   openUrl: vi.fn(),
   revealItemInDir: vi.fn(),
   watchCallback: null as null | (() => void),
@@ -51,6 +57,8 @@ vi.mock("@/core/browserBindings", () => ({
     browserStop: mocks.browserStop,
     browserFind: mocks.browserFind,
     browserFindClear: mocks.browserFindClear,
+    browserSetZoom: mocks.browserSetZoom,
+    browserCaptureSnapshot: mocks.browserCaptureSnapshot,
     browserToggleDevtools: mocks.browserToggleDevtools,
     browserClose: mocks.browserClose,
     browserDetectCredentialSources: mocks.browserDetectCredentialSources,
@@ -60,6 +68,8 @@ vi.mock("@/core/browserBindings", () => ({
     browserSavedLogins: mocks.browserSavedLogins,
     browserFillLogin: mocks.browserFillLogin,
     browserDeleteLogin: mocks.browserDeleteLogin,
+    browserConfirmSaveLogin: mocks.browserConfirmSaveLogin,
+    browserDismissSaveLogin: mocks.browserDismissSaveLogin,
     browserOmniboxLocal: mocks.browserOmniboxLocal,
     browserOmniboxRemote: mocks.browserOmniboxRemote,
     browserHistoryRemove: mocks.browserHistoryRemove,
@@ -74,6 +84,8 @@ vi.mock("@/core/commands", async (original) => ({
   ...(await original<typeof import("@/core/commands")>()),
   commands: {
     workspaceCommand: mocks.workspaceCommand,
+    workspaceClosePlan: mocks.workspaceClosePlan,
+    workspaceClose: mocks.workspaceClose,
   },
 }));
 
@@ -123,6 +135,8 @@ function makeSnapshot(
     canGoForward: false,
     devtoolsOpen: false,
     artifactPath: null,
+    zoom: 1,
+    hasPasswordField: false,
     ...overrides,
   };
 }
@@ -145,8 +159,12 @@ beforeEach(() => {
   mocks.browserForward.mockResolvedValue(null);
   mocks.browserReload.mockResolvedValue(null);
   mocks.browserStop.mockResolvedValue(null);
-  mocks.browserFind.mockResolvedValue(null);
+  mocks.browserFind.mockResolvedValue({ found: true, total: 3 });
   mocks.browserFindClear.mockResolvedValue(null);
+  mocks.browserSetZoom.mockImplementation(
+    async (_tabId: number, z: number | null) => z ?? 1,
+  );
+  mocks.browserCaptureSnapshot.mockResolvedValue(null);
   mocks.browserToggleDevtools.mockResolvedValue(true);
   mocks.browserClose.mockResolvedValue(null);
   mocks.browserDetectCredentialSources.mockResolvedValue([]);
@@ -168,6 +186,8 @@ beforeEach(() => {
   mocks.browserSavedLogins.mockResolvedValue([]);
   mocks.browserFillLogin.mockResolvedValue(true);
   mocks.browserDeleteLogin.mockResolvedValue(null);
+  mocks.browserConfirmSaveLogin.mockResolvedValue(true);
+  mocks.browserDismissSaveLogin.mockResolvedValue(null);
   mocks.browserOmniboxLocal.mockResolvedValue([]);
   mocks.browserOmniboxRemote.mockResolvedValue([]);
   mocks.browserHistoryRemove.mockResolvedValue(null);
@@ -191,6 +211,22 @@ beforeEach(() => {
     ruleCount: 47,
   });
   mocks.workspaceCommand.mockResolvedValue(null);
+  mocks.workspaceClosePlan.mockResolvedValue({
+    target: { kind: "tab", tabId: 42 },
+    closeTabIds: [42],
+    leafIds: [],
+    dirtyTabIds: [],
+    busyLeafIds: [],
+    affectedSpaceIds: ["space-1"],
+    closeWindow: false,
+  });
+  mocks.workspaceClose.mockResolvedValue({
+    disposeLeafIds: [],
+    affectedSpaceIds: ["space-1"],
+    closeWindow: false,
+  });
+  mocks.openUrl.mockResolvedValue(null);
+  mocks.revealItemInDir.mockResolvedValue(null);
   try {
     localStorage.clear();
   } catch {
@@ -272,6 +308,8 @@ describe("BrowserPane", () => {
     fireEvent.input(findBox, { target: { value: "hello" } });
     flush();
     expect(mocks.browserFind).toHaveBeenCalledWith(42, "hello", true, false);
+    await screen.findByText("3 matches");
+    mocks.browserFind.mockResolvedValueOnce({ found: false, total: 0 });
     fireEvent.keyDown(findBox, { key: "Enter", shiftKey: true });
     flush();
     expect(mocks.browserFind).toHaveBeenLastCalledWith(
@@ -280,6 +318,7 @@ describe("BrowserPane", () => {
       false,
       false,
     );
+    await screen.findByText("No matches");
     fireEvent.keyDown(findBox, { key: "Escape" });
     flush();
     expect(mocks.browserFindClear).toHaveBeenCalledWith(42);
@@ -329,8 +368,8 @@ describe("BrowserPane", () => {
       ),
     );
     expect(
-      screen.getByText("Browser hidden while overlay is open"),
-    ).toBeDefined();
+      screen.queryByText("Browser hidden while overlay is open"),
+    ).toBeNull();
 
     dialog.remove();
     await vi.waitFor(() =>
@@ -450,14 +489,30 @@ describe("BrowserPane", () => {
     expect(mocks.browserDetectCredentialSources).toHaveBeenCalled();
 
     await screen.findByText("alice");
-    const loginCheckbox = await screen.findByRole("checkbox");
+    const loginCheckbox = (await screen.findByRole(
+      "checkbox",
+    )) as HTMLInputElement;
+    expect(loginCheckbox.checked).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Select all visible" }));
+    flush();
+    await vi.waitFor(() => expect(loginCheckbox.checked).toBe(true));
+    await screen.findByRole("button", { name: "Import Selected (1)" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    flush();
+    await vi.waitFor(() => expect(loginCheckbox.checked).toBe(false));
+    await screen.findByRole("button", { name: "Import Selected (0)" });
+
     fireEvent.click(loginCheckbox);
     flush();
 
     fireEvent.click(screen.getByRole("button", { name: /Signed-in Sessions/ }));
     flush();
     await screen.findByText(/4 cookies/);
-    const domainCheckbox = await screen.findByRole("checkbox");
+    const domainCheckbox = (await screen.findByRole(
+      "checkbox",
+    )) as HTMLInputElement;
     fireEvent.click(domainCheckbox);
     flush();
 
@@ -680,5 +735,172 @@ describe("BrowserPane", () => {
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
       ),
     );
+  });
+
+  it("renders frozen snapshot while occluded and supports zoom, downloads, Google sign-in banner, autofill, save prompt, and native shortcuts", async () => {
+    mocks.browserNavigate.mockResolvedValue(
+      makeSnapshot({
+        url: "https://accounts.google.com/v3/signin/identifier",
+        title: "Sign in - Google Accounts",
+        zoom: 1.2,
+      }),
+    );
+    mocks.browserDetectCredentialSources.mockResolvedValue([
+      {
+        sourceId: "chrome::Default",
+        browserName: "Google Chrome",
+        profileName: "Work",
+        family: "chromium",
+        logins: [
+          {
+            id: 1,
+            origin: "https://app.example.com",
+            actionUrl: "https://app.example.com/login",
+            username: "alice@example.com",
+          },
+        ],
+        cookieDomains: [{ host: "google.com", cookieCount: 12 }],
+      },
+    ]);
+    mocks.browserSavedLogins.mockResolvedValue([
+      {
+        id: "login-app",
+        origin: "https://app.example.com",
+        actionUrl: "https://app.example.com/login",
+        username: "alice@example.com",
+        sourceBrowser: "Terux Browser",
+        updatedAt: 1_700_000_000,
+      },
+    ]);
+    mocks.browserCaptureSnapshot.mockResolvedValue(
+      "data:image/jpeg;base64,/9j/4AAQ",
+    );
+
+    const ui = render(() => (
+      <BrowserPane
+        tabId={42}
+        url="https://accounts.google.com/v3/signin/identifier"
+        visible={true}
+        workspace={{ kind: "local" }}
+        onStateChange={vi.fn()}
+      />
+    ));
+
+    await vi.waitFor(() => expect(mocks.browserNavigate).toHaveBeenCalled());
+    await vi.waitFor(() =>
+      expect(mocks.listeners.has("terax:browser-shortcut")).toBe(true),
+    );
+
+    // Zoom pill displays 120% and click resets to 100%.
+    const resetZoomBtn = await ui.findByRole("button", { name: "Reset zoom" });
+    expect(resetZoomBtn.textContent).toContain("120%");
+    fireEvent.click(resetZoomBtn);
+    expect(mocks.browserSetZoom).toHaveBeenCalledWith(42, 1);
+
+    // Google sign-in recovery banner offers Open in Browser and Import Session directly to Signed-in Sessions.
+    await ui.findByRole("region", { name: "Google sign-in assistance" });
+    fireEvent.click(ui.getByRole("button", { name: "Open in Browser" }));
+    expect(mocks.openUrl).toHaveBeenCalledWith(
+      "https://accounts.google.com/v3/signin/identifier",
+    );
+
+    fireEvent.click(ui.getByRole("button", { name: "Import Session" }));
+    await screen.findByText(/12 cookies/);
+    await vi.waitFor(() =>
+      expect(mocks.browserCaptureSnapshot).toHaveBeenCalledWith(42),
+    );
+    const frozenImg = (await ui.findByAltText(
+      "Frozen page preview",
+    )) as HTMLImageElement;
+    expect(frozenImg.src).toContain("data:image/jpeg;base64");
+
+    const [closeBtn] = screen.getAllByRole("button", { name: "Close" });
+    if (!closeBtn) throw new Error("Close button missing");
+    fireEvent.click(closeBtn);
+    flush();
+    await vi.waitFor(() =>
+      expect(ui.queryByAltText("Frozen page preview")).toBeNull(),
+    );
+
+    // Password field + matching saved login surfaces 1-click autofill bar.
+    mocks.listeners.get("terax:browser-state")?.({
+      payload: makeSnapshot({
+        url: "https://app.example.com/login",
+        title: "App Login",
+        hasPasswordField: true,
+        zoom: 1,
+      }),
+    });
+    const fillBarBtn = await ui.findByRole("button", {
+      name: "Fill alice@example.com",
+    });
+    fireEvent.click(fillBarBtn);
+    await vi.waitFor(() =>
+      expect(mocks.browserFillLogin).toHaveBeenCalledWith(42, "login-app"),
+    );
+
+    // Submitted login event prompts to save and persists via browserConfirmSaveLogin.
+    mocks.listeners.get("terax:browser-save-login-prompt")?.({
+      payload: {
+        tabId: 42,
+        origin: "https://app.example.com",
+        username: "newuser@example.com",
+      },
+    });
+    const savePromptBar = await ui.findByRole("region", {
+      name: "Save submitted login",
+    });
+    expect(savePromptBar.textContent).toContain("newuser@example.com");
+    fireEvent.click(ui.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() =>
+      expect(mocks.browserConfirmSaveLogin).toHaveBeenCalledWith(42),
+    );
+
+    // Download events update the downloads tray and reveal completed file in Finder.
+    mocks.listeners.get("terax:browser-download")?.({
+      payload: {
+        id: "dl-1",
+        tabId: 42,
+        filename: "archive.zip",
+        path: "/Users/alice/Downloads/archive.zip",
+        status: "downloading",
+      },
+    });
+    await ui.findByText("Downloading...");
+    mocks.listeners.get("terax:browser-download")?.({
+      payload: {
+        id: "dl-1",
+        tabId: 42,
+        filename: "archive.zip",
+        path: "/Users/alice/Downloads/archive.zip",
+        status: "completed",
+      },
+    });
+    const revealBtn = await ui.findByRole("button", {
+      name: "Reveal in Finder",
+    });
+    fireEvent.click(revealBtn);
+    expect(mocks.revealItemInDir).toHaveBeenCalledWith(
+      "/Users/alice/Downloads/archive.zip",
+    );
+
+    // Native WKWebView shortcut events dispatch reload, zoomIn, find, focusAddress, and closeTab.
+    const shortcutCb = mocks.listeners.get("terax:browser-shortcut");
+    shortcutCb?.({ payload: { tabId: 42, action: "reload" } });
+    expect(mocks.browserReload).toHaveBeenCalledWith(42);
+    shortcutCb?.({ payload: { tabId: 42, action: "zoomIn" } });
+    expect(mocks.browserSetZoom).toHaveBeenCalledWith(42, 1.1);
+    shortcutCb?.({ payload: { tabId: 42, action: "find" } });
+    await ui.findByRole("textbox", { name: "Find in page" });
+    shortcutCb?.({ payload: { tabId: 42, action: "focusAddress" } });
+    expect(document.activeElement).toBe(ui.getByLabelText("Browser address"));
+    shortcutCb?.({ payload: { tabId: 42, action: "closeTab" } });
+    await vi.waitFor(() =>
+      expect(mocks.workspaceClosePlan).toHaveBeenCalledWith({
+        kind: "tab",
+        tabId: 42,
+      }),
+    );
+    await vi.waitFor(() => expect(mocks.workspaceClose).toHaveBeenCalled());
   });
 });

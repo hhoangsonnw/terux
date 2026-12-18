@@ -6,6 +6,10 @@ use crate::modules::workspace::WorkspaceRegistry;
 
 const WEB_ARTIFACT_EXTENSIONS: &[&str] = &["html", "htm", "svg", "pdf"];
 
+/// Desktop Safari User-Agent sent on embedded browser webviews so Google Search,
+/// YouTube, and modern web apps render desktop layouts instead of legacy fallbacks.
+pub const SAFARI_MACOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
+
 const RESERVED_HOSTS: &[&str] = &[
     "asset.localhost",
     "tauri.localhost",
@@ -174,6 +178,53 @@ pub fn default_favicon_url(url: &tauri::Url) -> Option<String> {
     }
 }
 
+/// Returns true when a popup/new-window request should open as an attached WKWebView
+/// popup window preserving `window.opener` and `postMessage` (e.g. OAuth/checkout),
+/// rather than being redirected to a standalone Terux tab.
+pub fn should_allow_popup(url: &tauri::Url, has_size: bool) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    if validate_web_url(url.as_str()).is_err() {
+        return false;
+    }
+    if has_size {
+        return true;
+    }
+    let host = url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    let path = url.path().to_ascii_lowercase();
+
+    let auth_host_prefix = ["accounts.", "auth.", "login.", "signin.", "oauth.", "sso.", "id."]
+        .iter()
+        .any(|prefix| host.starts_with(prefix));
+    if auth_host_prefix
+        || host == "appleid.apple.com"
+        || host == "checkout.stripe.com"
+        || (host == "github.com" && (path.starts_with("/login") || path.starts_with("/sessions")))
+        || (host.ends_with(".paypal.com") && (path.contains("/checkout") || path.contains("/signin")))
+    {
+        return true;
+    }
+
+    [
+        "/oauth",
+        "/authorize",
+        "/auth/",
+        "/signin",
+        "/sign-in",
+        "/login",
+        "/sso",
+        "/saml",
+        "/oidc",
+        "/checkout",
+    ]
+    .iter()
+    .any(|needle| path.contains(needle))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -182,8 +233,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        ValidatedTarget, browser_data_store_id, default_favicon_url, is_navigation_allowed,
-        is_web_artifact_path, validate_artifact_path, validate_target, validate_web_url,
+        SAFARI_MACOS_USER_AGENT, ValidatedTarget, browser_data_store_id, default_favicon_url,
+        is_navigation_allowed, is_web_artifact_path, should_allow_popup, validate_artifact_path,
+        validate_target, validate_web_url,
     };
     use crate::modules::workspace::WorkspaceRegistry;
 
@@ -335,5 +387,45 @@ mod tests {
             default_favicon_url(&tauri::Url::parse("file:///tmp/index.html").unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn safari_user_agent_and_popup_policy_handle_oauth_and_blank_tabs() {
+        assert!(SAFARI_MACOS_USER_AGENT.contains("Macintosh"));
+        assert!(SAFARI_MACOS_USER_AGENT.contains("Version/"));
+        assert!(SAFARI_MACOS_USER_AGENT.contains("Safari/"));
+
+        assert!(should_allow_popup(
+            &tauri::Url::parse("about:blank").unwrap(),
+            false
+        ));
+        assert!(should_allow_popup(
+            &tauri::Url::parse("https://example.com/share").unwrap(),
+            true
+        ));
+        assert!(should_allow_popup(
+            &tauri::Url::parse("https://auth.example.com/callback").unwrap(),
+            false
+        ));
+        assert!(should_allow_popup(
+            &tauri::Url::parse("https://github.com/login/oauth/authorize").unwrap(),
+            false
+        ));
+        assert!(should_allow_popup(
+            &tauri::Url::parse("https://checkout.stripe.com/c/pay/cs_test").unwrap(),
+            false
+        ));
+        assert!(!should_allow_popup(
+            &tauri::Url::parse("https://example.com/docs/getting-started").unwrap(),
+            false
+        ));
+        assert!(!should_allow_popup(
+            &tauri::Url::parse("javascript:alert(1)").unwrap(),
+            true
+        ));
+        assert!(!should_allow_popup(
+            &tauri::Url::parse("https://tauri.localhost/internal").unwrap(),
+            true
+        ));
     }
 }

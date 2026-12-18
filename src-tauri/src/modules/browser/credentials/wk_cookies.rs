@@ -15,7 +15,64 @@ pub struct ImportedCookie {
     pub path: String,
     pub expires_unix: Option<i64>,
     pub secure: bool,
+    pub http_only: bool,
     pub same_site: Option<String>,
+}
+
+fn contains_header_control_chars(value: &str) -> bool {
+    value.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0'))
+}
+
+/// Build an RFC 6265 `Set-Cookie` header value so Cocoa's cookie parser preserves
+/// `HttpOnly`, `Secure`, `SameSite`, domain scope, and expiration faithfully.
+pub fn format_set_cookie_header(cookie: &ImportedCookie, now_unix: i64) -> Option<String> {
+    let trimmed_host = cookie.host.trim();
+    if cookie.name.is_empty()
+        || trimmed_host.is_empty()
+        || contains_header_control_chars(&cookie.name)
+        || contains_header_control_chars(&cookie.value)
+        || contains_header_control_chars(trimmed_host)
+        || contains_header_control_chars(&cookie.path)
+    {
+        return None;
+    }
+
+    let path = if cookie.path.is_empty() {
+        "/"
+    } else {
+        cookie.path.as_str()
+    };
+    let mut header = format!("{}={}; Path={path}", cookie.name, cookie.value);
+
+    // Emit Domain only for explicit domain-scoped cookies (e.g. `.example.com` or registrable hosts),
+    // preserving exact leading dot semantics while letting host-only IP cookies bind cleanly.
+    let bare_host = trimmed_host.trim_start_matches('.');
+    if !bare_host.is_empty() && bare_host.parse::<std::net::IpAddr>().is_err() {
+        header.push_str("; Domain=");
+        header.push_str(trimmed_host);
+    }
+
+    if let Some(expires) = cookie.expires_unix {
+        if expires > now_unix {
+            let max_age = expires.saturating_sub(now_unix);
+            header.push_str(&format!("; Max-Age={max_age}"));
+        }
+    }
+    if cookie.secure {
+        header.push_str("; Secure");
+    }
+    if cookie.http_only {
+        header.push_str("; HttpOnly");
+    }
+    if let Some(policy) = cookie.same_site.as_deref() {
+        match policy.to_ascii_lowercase().as_str() {
+            "strict" => header.push_str("; SameSite=Strict"),
+            "lax" => header.push_str("; SameSite=Lax"),
+            "none" if cookie.secure => header.push_str("; SameSite=None"),
+            _ => {}
+        }
+    }
+    Some(header)
 }
 
 /// Format a 16-byte UUID (RFC 4122 big-endian) as lowercase hyphenated ASCII.
@@ -47,6 +104,7 @@ mod imp {
     use std::panic::AssertUnwindSafe;
     use std::ptr::NonNull;
     use std::rc::Rc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use block2::RcBlock;
     use objc2::rc::Retained;
@@ -56,12 +114,14 @@ mod imp {
         NSDate, NSDictionary, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires,
         NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookiePropertyKey, NSHTTPCookieSameSiteLax,
         NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure,
-        NSHTTPCookieValue, NSString, NSUUID,
+        NSHTTPCookieValue, NSString, NSURL, NSUUID,
     };
     use tauri::AppHandle;
     use tokio::sync::oneshot;
 
-    use super::{ImportedCookie, browser_data_store_id, uuid_string_from_bytes};
+    use super::{
+        ImportedCookie, browser_data_store_id, format_set_cookie_header, uuid_string_from_bytes,
+    };
 
     fn as_any_object(obj: &NSString) -> &AnyObject {
         // SAFETY: `NSString` inherits from `NSObject`, whose layout starts with `AnyObject`.
@@ -73,7 +133,7 @@ mod imp {
         unsafe { &*(obj as *const NSDate).cast::<AnyObject>() }
     }
 
-    fn build_ns_cookie(cookie: &ImportedCookie) -> Option<Retained<NSHTTPCookie>> {
+    pub(super) fn build_ns_cookie(cookie: &ImportedCookie) -> Option<Retained<NSHTTPCookie>> {
         if cookie.name.is_empty() || cookie.host.trim().is_empty() {
             return None;
         }
@@ -82,6 +142,34 @@ mod imp {
         } else {
             cookie.path.as_str()
         };
+
+        // Try RFC 6265 `Set-Cookie` parsing first so HttpOnly and SameSite=None are preserved.
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if let Some(header_val) = format_set_cookie_header(cookie, now_unix) {
+            let bare_host = cookie.host.trim().trim_start_matches('.');
+            if !bare_host.is_empty() {
+                let scheme = if cookie.secure { "https" } else { "http" };
+                let norm_path = if path.starts_with('/') {
+                    path.to_string()
+                } else {
+                    format!("/{path}")
+                };
+                let url_str = format!("{scheme}://{bare_host}{norm_path}");
+                let ns_url_str = NSString::from_str(&url_str);
+                if let Some(ns_url) = NSURL::URLWithString(&ns_url_str) {
+                    let ns_key = NSString::from_str("Set-Cookie");
+                    let ns_val = NSString::from_str(&header_val);
+                    let headers = NSDictionary::from_slices(&[&*ns_key], &[&*ns_val]);
+                    let parsed = NSHTTPCookie::cookiesWithResponseHeaderFields_forURL(&headers, &ns_url);
+                    if let Some(first) = parsed.firstObject() {
+                        return Some(first);
+                    }
+                }
+            }
+        }
 
         let ns_name = NSString::from_str(&cookie.name);
         let ns_value = NSString::from_str(&cookie.value);
@@ -276,7 +364,7 @@ pub use imp::inject_cookies;
 
 #[cfg(test)]
 mod tests {
-    use super::uuid_string_from_bytes;
+    use super::{ImportedCookie, format_set_cookie_header, uuid_string_from_bytes};
 
     #[test]
     fn formats_uuid_bytes_in_canonical_lowercase_hyphenated_form() {
@@ -288,5 +376,58 @@ mod tests {
             uuid_string_from_bytes(bytes),
             "01234567-89ab-4cde-8f01-23456789abcd"
         );
+    }
+
+    #[test]
+    fn set_cookie_header_preserves_http_only_secure_and_same_site() {
+        let cookie = ImportedCookie {
+            host: ".google.com".into(),
+            name: "SID".into(),
+            value: "abc123".into(),
+            path: "/".into(),
+            expires_unix: Some(2_000_000_500),
+            secure: true,
+            http_only: true,
+            same_site: Some("none".into()),
+        };
+        let header = format_set_cookie_header(&cookie, 2_000_000_000).expect("header");
+        assert!(header.contains("SID=abc123; Path=/; Domain=.google.com"));
+        assert!(header.contains("; Max-Age=500"));
+        assert!(header.contains("; Secure; HttpOnly; SameSite=None"));
+
+        let insecure_none = ImportedCookie {
+            secure: false,
+            http_only: false,
+            same_site: Some("none".into()),
+            ..cookie.clone()
+        };
+        let header2 = format_set_cookie_header(&insecure_none, 2_000_000_000).expect("header2");
+        assert!(!header2.contains("SameSite=None"));
+
+        let injected = ImportedCookie {
+            value: "bad\r\nSet-Cookie: evil=1".into(),
+            ..cookie
+        };
+        assert!(format_set_cookie_header(&injected, 2_000_000_000).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ns_http_cookie_builder_preserves_http_only_flag() {
+        let cookie = ImportedCookie {
+            host: ".github.com".into(),
+            name: "user_session".into(),
+            value: "secret_tok".into(),
+            path: "/".into(),
+            expires_unix: Some(4_000_000_000),
+            secure: true,
+            http_only: true,
+            same_site: Some("lax".into()),
+        };
+        let built = super::imp::build_ns_cookie(&cookie).expect("built NSHTTPCookie");
+        assert!(built.isHTTPOnly());
+        assert!(built.isSecure());
+        assert_eq!(built.name().to_string(), "user_session");
+        assert_eq!(built.domain().to_string(), ".github.com");
     }
 }

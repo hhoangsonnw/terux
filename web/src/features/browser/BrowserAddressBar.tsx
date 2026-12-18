@@ -91,6 +91,7 @@ export function BrowserAddressBar(props: {
   findOpen: boolean;
   hasTarget: boolean;
   savedLoginCount: number;
+  zoom?: number;
   adblockEnabled: boolean;
   adblockSitePaused: boolean;
   adblockSiteHost: string | null;
@@ -101,6 +102,8 @@ export function BrowserAddressBar(props: {
   onReload(): void;
   onStop(): void;
   onToggleFind(): void;
+  onResetZoom?(): void;
+  onRegisterAddressFocus?(focusFn: () => void): void;
   onToggleDevtools(): void;
   onOpenCredentials(): void;
   onSwitchTab(tabId: number): void;
@@ -166,10 +169,17 @@ export function BrowserAddressBar(props: {
     clearRemoteTimer();
   });
   onSettled(() => {
+    props.onRegisterAddressFocus?.(() => {
+      input.focus();
+      input.select();
+    });
     if (!props.url && props.visible) {
       input.focus();
       input.select();
     }
+    return () => {
+      props.onRegisterAddressFocus?.(() => {});
+    };
   });
 
   const mergedSuggestions = createMemo(() => {
@@ -527,6 +537,19 @@ export function BrowserAddressBar(props: {
             }}
           />
         </div>
+        <Show when={Math.abs((props.zoom ?? 1) - 1) > 0.005}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => props.onResetZoom?.()}
+            title="Reset page zoom (Cmd+0)"
+            aria-label="Reset zoom"
+            class="h-6 shrink-0 rounded bg-muted/70 px-1.5 font-mono text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            {Math.round((props.zoom ?? 1) * 100)}%
+          </Button>
+        </Show>
         <Button
           type="button"
           variant="ghost"
