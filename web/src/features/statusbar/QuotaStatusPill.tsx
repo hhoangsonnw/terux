@@ -299,7 +299,14 @@ export function QuotaStatusPill(props: {
                         )}
                       </Show>
 
-                      <Show when={provider.status !== "ok" && provider.message}>
+                      <Show
+                        when={
+                          provider.status !== "ok" ||
+                          provider.windows.length === 0
+                            ? provider.message
+                            : null
+                        }
+                      >
                         {(msg) => (
                           <div
                             class={`mt-1 text-[10.5px] ${MESSAGE_TONE[provider.status] ?? "text-muted-foreground"}`}

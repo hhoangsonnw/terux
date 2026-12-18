@@ -18,6 +18,12 @@ const MIN_SECRET_LEN: usize = 6;
 const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 #[cfg(target_os = "macos")]
 static KEYCHAIN_DENIED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+const CURSOR_KEYCHAIN_SERVICE: &str = "cursor-access-token";
+#[cfg(target_os = "macos")]
+const CURSOR_KEYCHAIN_ACCOUNT: &str = "cursor-user";
+#[cfg(target_os = "macos")]
+static CURSOR_KEYCHAIN_DENIED: AtomicBool = AtomicBool::new(false);
 
 /// Read-only OAuth credentials loaded for Claude Code.
 #[derive(Clone, PartialEq, Eq)]
@@ -82,6 +88,30 @@ impl CodexCredentials {
 
     pub fn account_id(&self) -> Option<&str> {
         self.account_id.as_deref()
+    }
+}
+
+/// Read-only OAuth credentials loaded for Cursor.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CursorCredentials {
+    access_token: String,
+    pub plan: Option<String>,
+    pub expires_at_ms: Option<i64>,
+}
+
+impl fmt::Debug for CursorCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CursorCredentials")
+            .field("access_token", &"<redacted>")
+            .field("plan", &self.plan)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+impl CursorCredentials {
+    pub fn access_token(&self) -> &str {
+        &self.access_token
     }
 }
 
@@ -404,32 +434,68 @@ pub fn load_claude_credentials_with(
 }
 
 #[cfg(target_os = "macos")]
-fn read_claude_keychain(allow_keychain: bool) -> Result<Option<String>, String> {
-    if !allow_keychain || KEYCHAIN_DENIED.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
-    let account = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let Some(account) = account else {
-        return Ok(None);
-    };
-    let entry = keyring::Entry::new(CLAUDE_KEYCHAIN_SERVICE, &account)
+fn read_keyring_secret(
+    service: &str,
+    account: &str,
+    denied: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let entry = keyring::Entry::new(service, account)
         .map_err(|_| "Keychain access unavailable".to_owned())?;
     match entry.get_password() {
         Ok(secret) => Ok(Some(secret)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => {
-            KEYCHAIN_DENIED.store(true, Ordering::Relaxed);
+            denied.store(true, Ordering::Relaxed);
             Err("Keychain access unavailable".to_owned())
         }
     }
 }
 
+#[cfg(target_os = "macos")]
+fn current_user_account() -> Option<String> {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+fn read_claude_keychain(allow_keychain: bool) -> Result<Option<String>, String> {
+    if !allow_keychain || KEYCHAIN_DENIED.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let Some(account) = current_user_account() else {
+        return Ok(None);
+    };
+    read_keyring_secret(CLAUDE_KEYCHAIN_SERVICE, &account, &KEYCHAIN_DENIED)
+}
+
+#[cfg(target_os = "macos")]
+fn read_cursor_keychain(allow_keychain: bool) -> Result<Option<String>, String> {
+    if !allow_keychain || CURSOR_KEYCHAIN_DENIED.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    if let Some(secret) = read_keyring_secret(
+        CURSOR_KEYCHAIN_SERVICE,
+        CURSOR_KEYCHAIN_ACCOUNT,
+        &CURSOR_KEYCHAIN_DENIED,
+    )? {
+        return Ok(Some(secret));
+    }
+    if let Some(user) = current_user_account().filter(|u| u != CURSOR_KEYCHAIN_ACCOUNT) {
+        return read_keyring_secret(CURSOR_KEYCHAIN_SERVICE, &user, &CURSOR_KEYCHAIN_DENIED);
+    }
+    Ok(None)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn read_claude_keychain(_allow_keychain: bool) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_cursor_keychain(_allow_keychain: bool) -> Result<Option<String>, String> {
     Ok(None)
 }
 
@@ -566,4 +632,159 @@ pub fn load_codex_credentials(now_ms: i64) -> CredentialLoadResult<CodexCredenti
         return CredentialLoadResult::NotLoggedIn;
     };
     load_codex_credentials_from(&codex_dir, now_ms)
+}
+
+fn nested_str(root: &Value, section: &str, keys: &[&str]) -> Option<String> {
+    let obj = root.get(section).and_then(Value::as_object)?;
+    keys.iter().find_map(|key| non_empty_str(obj.get(*key)))
+}
+
+/// Parses Cursor credentials from either JSON auth config (`auth.json`) or a raw Keychain token.
+pub fn parse_cursor_credentials(raw: &str, now_ms: i64) -> CredentialLoadResult<CursorCredentials> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return CredentialLoadResult::NotLoggedIn;
+    }
+
+    let (access_token, plan) = if trimmed.starts_with('{') {
+        let root: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(_) => {
+                return CredentialLoadResult::Error("malformed Cursor credentials JSON".to_owned());
+            }
+        };
+        let token = non_empty_str(root.get("accessToken"))
+            .or_else(|| non_empty_str(root.get("access_token")))
+            .or_else(|| nested_str(&root, "auth", &["accessToken", "access_token"]))
+            .or_else(|| nested_str(&root, "tokens", &["accessToken", "access_token"]));
+        let plan_raw = non_empty_str(root.get("plan"))
+            .or_else(|| non_empty_str(root.get("membershipType")))
+            .or_else(|| non_empty_str(root.get("subscriptionTier")))
+            .or_else(|| nested_str(&root, "auth", &["membershipType", "plan"]));
+        let plan = format_plan_label(plan_raw.as_deref());
+        let Some(token) = token else {
+            return CredentialLoadResult::NotLoggedIn;
+        };
+        (token, plan)
+    } else if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return CredentialLoadResult::Error("malformed Cursor credentials".to_owned());
+    } else {
+        (trimmed.to_owned(), None)
+    };
+
+    if access_token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return CredentialLoadResult::Error("malformed Cursor access token".to_owned());
+    }
+
+    let expires_at_ms = extract_jwt_exp_ms(&access_token);
+    if expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+        return CredentialLoadResult::AuthExpired { plan };
+    }
+
+    CredentialLoadResult::Loaded(CursorCredentials {
+        access_token,
+        plan,
+        expires_at_ms,
+    })
+}
+
+/// Loads Cursor credentials from local config files before invoking the Keychain reader.
+pub fn load_cursor_credentials_with<F>(
+    config_paths: &[PathBuf],
+    has_api_key_env: bool,
+    now_ms: i64,
+    read_keychain: F,
+) -> CredentialLoadResult<CursorCredentials>
+where
+    F: FnOnce() -> Result<Option<String>, String>,
+{
+    let mut file_fallback: Option<CredentialLoadResult<CursorCredentials>> = None;
+    for path in config_paths {
+        let candidate = match read_bounded_file(path, "Cursor credentials file") {
+            Ok(raw) => {
+                let parsed = parse_cursor_credentials(&raw, now_ms);
+                if matches!(parsed, CredentialLoadResult::Loaded(_)) {
+                    return parsed;
+                }
+                parsed
+            }
+            Err(CredentialFileError::NotFound) => continue,
+            Err(CredentialFileError::Read(msg)) => CredentialLoadResult::Error(msg),
+        };
+        match (&file_fallback, &candidate) {
+            (None, _)
+            | (Some(CredentialLoadResult::NotLoggedIn), _)
+            | (
+                Some(CredentialLoadResult::Error(_)),
+                CredentialLoadResult::AuthExpired { .. },
+            ) => file_fallback = Some(candidate),
+            _ => {}
+        }
+    }
+
+    let strong_file_fallback = || {
+        file_fallback
+            .as_ref()
+            .filter(|res| {
+                matches!(
+                    res,
+                    CredentialLoadResult::AuthExpired { .. } | CredentialLoadResult::Error(_)
+                )
+            })
+            .cloned()
+    };
+
+    match read_keychain() {
+        Ok(Some(secret)) if !secret.trim().is_empty() => {
+            let parsed = parse_cursor_credentials(&secret, now_ms);
+            if matches!(
+                parsed,
+                CredentialLoadResult::Loaded(_) | CredentialLoadResult::AuthExpired { .. }
+            ) {
+                return parsed;
+            }
+            strong_file_fallback().unwrap_or(parsed)
+        }
+        Ok(_) => strong_file_fallback().unwrap_or_else(|| {
+            if has_api_key_env {
+                CredentialLoadResult::ApiKeyOnly
+            } else {
+                file_fallback.unwrap_or(CredentialLoadResult::NotLoggedIn)
+            }
+        }),
+        Err(err) => strong_file_fallback().unwrap_or(CredentialLoadResult::Error(err)),
+    }
+}
+
+fn resolve_cursor_config_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = std::env::var_os("CURSOR_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(dir).join("auth.json"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        paths.push(home.join(".config/cursor/auth.json"));
+        paths.push(home.join(".cursor/auth.json"));
+    }
+    paths
+}
+
+/// Loads Cursor credentials strictly read-only from config files, macOS Keychain, or env.
+pub fn load_cursor_credentials(
+    now_ms: i64,
+    allow_keychain: bool,
+    force_retry_keychain: bool,
+) -> CredentialLoadResult<CursorCredentials> {
+    #[cfg(target_os = "macos")]
+    if allow_keychain && force_retry_keychain {
+        CURSOR_KEYCHAIN_DENIED.store(false, Ordering::Relaxed);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = force_retry_keychain;
+
+    let paths = resolve_cursor_config_paths();
+    let has_api_key_env = std::env::var("CURSOR_API_KEY")
+        .is_ok_and(|v| !v.trim().is_empty());
+    load_cursor_credentials_with(&paths, has_api_key_env, now_ms, || {
+        read_cursor_keychain(allow_keychain)
+    })
 }

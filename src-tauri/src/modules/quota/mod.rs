@@ -13,8 +13,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use credentials::{CredentialLoadResult, load_claude_credentials, load_codex_credentials};
-use providers::{CLAUDE_USAGE_URL, CODEX_USAGE_URL, FetchOutcome, build_http_client, fetch_claude_usage, fetch_codex_usage};
+use credentials::{
+    CredentialLoadResult, load_claude_credentials, load_codex_credentials, load_cursor_credentials,
+};
+use providers::{
+    CLAUDE_USAGE_URL, CODEX_USAGE_URL, CURSOR_USAGE_URL, FetchOutcome, build_http_client,
+    fetch_agy_usage, fetch_claude_usage, fetch_codex_usage, fetch_cursor_usage,
+    fetch_opencode_usage,
+};
 
 const MAX_PERCENT: f64 = 999.0;
 pub const CACHE_TTL_MS: i64 = 60_000;
@@ -105,27 +111,27 @@ pub const PROVIDER_SPECS: &[ProviderSpec] = &[
         live_supported: true,
     },
     ProviderSpec {
-        id: "gemini",
-        name: "Gemini",
-        binaries: &["gemini"],
-        live_supported: false,
-    },
-    ProviderSpec {
         id: "agy",
         name: "Antigravity",
         binaries: &["agy", "antigravity"],
-        live_supported: false,
+        live_supported: true,
     },
     ProviderSpec {
         id: "cursor",
         name: "Cursor",
         binaries: &["cursor-agent", "agent"],
-        live_supported: false,
+        live_supported: true,
     },
     ProviderSpec {
         id: "opencode",
         name: "OpenCode",
         binaries: &["opencode"],
+        live_supported: true,
+    },
+    ProviderSpec {
+        id: "gemini",
+        name: "Gemini",
+        binaries: &["gemini"],
         live_supported: false,
     },
     ProviderSpec {
@@ -219,26 +225,44 @@ pub fn find_binary_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     }
 }
 
-/// Detects whether each known provider CLI binary exists in `dirs`.
-pub fn detect_installed_providers_in(dirs: &[PathBuf]) -> Vec<(&'static ProviderSpec, bool)> {
+/// Resolves the first matching executable binary for each known provider CLI inside `dirs`.
+pub fn detect_installed_provider_bins_in(
+    dirs: &[PathBuf],
+) -> Vec<(&'static ProviderSpec, Option<PathBuf>)> {
     PROVIDER_SPECS
         .iter()
         .map(|spec| {
             let found = spec
                 .binaries
                 .iter()
-                .any(|bin| find_binary_in_dirs(bin, dirs).is_some());
+                .find_map(|bin| find_binary_in_dirs(bin, dirs));
             (spec, found)
         })
         .collect()
 }
 
-/// Detects installed provider CLIs on the host machine using PATH plus standard user bins.
-pub fn detect_installed_providers() -> Vec<(&'static ProviderSpec, bool)> {
+/// Detects whether each known provider CLI binary exists in `dirs`.
+pub fn detect_installed_providers_in(dirs: &[PathBuf]) -> Vec<(&'static ProviderSpec, bool)> {
+    detect_installed_provider_bins_in(dirs)
+        .into_iter()
+        .map(|(spec, bin)| (spec, bin.is_some()))
+        .collect()
+}
+
+/// Resolves installed provider CLI binary paths on the host machine.
+pub fn detect_installed_provider_bins() -> Vec<(&'static ProviderSpec, Option<PathBuf>)> {
     let path_env = std::env::var_os("PATH");
     let home = dirs::home_dir();
     let dirs = build_search_dirs(path_env.as_deref(), home.as_deref());
-    detect_installed_providers_in(&dirs)
+    detect_installed_provider_bins_in(&dirs)
+}
+
+/// Detects installed provider CLIs on the host machine using PATH plus standard user bins.
+pub fn detect_installed_providers() -> Vec<(&'static ProviderSpec, bool)> {
+    detect_installed_provider_bins()
+        .into_iter()
+        .map(|(spec, bin)| (spec, bin.is_some()))
+        .collect()
 }
 
 #[derive(Default)]
@@ -327,13 +351,6 @@ fn current_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
-}
-
-fn find_spec(id: &str) -> &'static ProviderSpec {
-    PROVIDER_SPECS
-        .iter()
-        .find(|spec| spec.id == id)
-        .expect("known live provider spec")
 }
 
 fn undetected_live_provider(spec: &ProviderSpec) -> ProviderQuota {
@@ -462,7 +479,8 @@ fn apply_live_resolution(
         LiveResolution::Outcome(FetchOutcome::Error(err)) => {
             preserved_or_empty(cache, spec, ProviderQuotaStatus::Error, &err, now_ms)
         }
-        LiveResolution::NotLoggedIn { message } => {
+        LiveResolution::Outcome(FetchOutcome::NotLoggedIn { message })
+        | LiveResolution::NotLoggedIn { message } => {
             cache.last_good.remove(spec.id);
             cache.cooldown_until_ms.remove(spec.id);
             ProviderQuota {
@@ -497,6 +515,63 @@ fn apply_live_resolution(
             }
         }
     }
+}
+
+fn bin_for(bins: &[(&'static ProviderSpec, Option<PathBuf>)], id: &str) -> Option<PathBuf> {
+    bins.iter()
+        .find_map(|(spec, path)| (spec.id == id).then(|| path.clone()).flatten())
+}
+
+async fn resolve_oauth_provider<T, F, Fut>(
+    auth: Option<CredentialLoadResult<T>>,
+    in_cooldown: bool,
+    expired_message: &str,
+    client_res: Result<&reqwest::Client, String>,
+    fetch: F,
+) -> Option<LiveResolution>
+where
+    F: FnOnce(reqwest::Client, T) -> Fut,
+    Fut: Future<Output = FetchOutcome>,
+{
+    let auth = auth?;
+    if in_cooldown && matches!(auth, CredentialLoadResult::Loaded(_)) {
+        return None;
+    }
+    Some(match auth {
+        CredentialLoadResult::Loaded(creds) => match client_res {
+            Ok(client) => LiveResolution::Outcome(fetch(client.clone(), creds).await),
+            Err(err) => LiveResolution::Outcome(FetchOutcome::Error(err)),
+        },
+        CredentialLoadResult::NotLoggedIn => LiveResolution::NotLoggedIn {
+            message: "Not signed in".to_owned(),
+        },
+        CredentialLoadResult::AuthExpired { plan } => {
+            LiveResolution::Outcome(FetchOutcome::AuthExpired {
+                plan,
+                message: expired_message.to_owned(),
+            })
+        }
+        CredentialLoadResult::ApiKeyOnly => LiveResolution::ApiKeyOnly {
+            message: "API key auth - usage N/A".to_owned(),
+        },
+        CredentialLoadResult::Error(msg) => LiveResolution::Outcome(FetchOutcome::Error(msg)),
+    })
+}
+
+async fn resolve_cli_provider<F, Fut>(
+    bin: Option<PathBuf>,
+    in_cooldown: bool,
+    fetch: F,
+) -> Option<LiveResolution>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: Future<Output = FetchOutcome>,
+{
+    let bin = bin?;
+    if in_cooldown {
+        return None;
+    }
+    Some(LiveResolution::Outcome(fetch(bin).await))
 }
 
 impl QuotaService {
@@ -536,36 +611,25 @@ impl QuotaService {
         &self,
         now_ms: i64,
         detected: &[(&'static ProviderSpec, bool)],
-        claude_res: Option<LiveResolution>,
-        codex_res: Option<LiveResolution>,
+        mut live_resolutions: HashMap<&'static str, LiveResolution>,
     ) -> QuotaSnapshot {
         let detected_map: HashMap<&str, bool> =
             detected.iter().map(|(spec, ok)| (spec.id, *ok)).collect();
-        let claude_detected = detected_map.get("claude").copied().unwrap_or(false);
-        let codex_detected = detected_map.get("codex").copied().unwrap_or(false);
 
-        let mut claude_res = claude_res;
-        let mut codex_res = codex_res;
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         let mut providers = Vec::with_capacity(PROVIDER_SPECS.len());
         for spec in PROVIDER_SPECS {
             let is_detected = detected_map.get(spec.id).copied().unwrap_or(false);
-            let entry = match spec.id {
-                "claude" => apply_live_resolution(
+            let entry = if spec.live_supported {
+                apply_live_resolution(
                     &mut cache,
-                    find_spec("claude"),
-                    claude_detected,
-                    claude_res.take(),
+                    spec,
+                    is_detected,
+                    live_resolutions.remove(spec.id),
                     now_ms,
-                ),
-                "codex" => apply_live_resolution(
-                    &mut cache,
-                    find_spec("codex"),
-                    codex_detected,
-                    codex_res.take(),
-                    now_ms,
-                ),
-                _ => non_live_provider(spec, is_detected),
+                )
+            } else {
+                non_live_provider(spec, is_detected)
             };
             providers.push(entry);
         }
@@ -603,6 +667,9 @@ impl QuotaService {
         let is_detected = |id: &str| detected.iter().any(|(spec, ok)| spec.id == id && *ok);
         let claude_detected = is_detected("claude");
         let codex_detected = is_detected("codex");
+        let agy_detected = is_detected("agy");
+        let cursor_detected = is_detected("cursor");
+        let opencode_detected = is_detected("opencode");
         {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             sync_provider_fingerprint(
@@ -623,30 +690,34 @@ impl QuotaService {
             );
         }
 
-        let claude_cooldown = self.in_cooldown("claude", now_ms);
-        let codex_cooldown = self.in_cooldown("codex", now_ms);
-
-        let claude_fut = async {
-            if !claude_detected || claude_cooldown {
-                None
-            } else {
-                Some(LiveResolution::Outcome(
-                    fetch_live("claude", claude_detected).await,
-                ))
+        let run_one = |id: &'static str, active: bool| {
+            let cooldown = self.in_cooldown(id, now_ms);
+            let fut = &fetch_live;
+            async move {
+                if !active || cooldown {
+                    None
+                } else {
+                    Some((id, LiveResolution::Outcome(fut(id, active).await)))
+                }
             }
         };
-        let codex_fut = async {
-            if !codex_detected || codex_cooldown {
-                None
-            } else {
-                Some(LiveResolution::Outcome(
-                    fetch_live("codex", codex_detected).await,
-                ))
-            }
-        };
-        let (claude_res, codex_res) = tokio::join!(claude_fut, codex_fut);
 
-        self.store_live_snapshot(now_ms, &detected, claude_res, codex_res)
+        let (claude_res, codex_res, agy_res, cursor_res, opencode_res) = tokio::join!(
+            run_one("claude", claude_detected),
+            run_one("codex", codex_detected),
+            run_one("agy", agy_detected),
+            run_one("cursor", cursor_detected),
+            run_one("opencode", opencode_detected),
+        );
+
+        let mut resolutions = HashMap::new();
+        for item in [claude_res, codex_res, agy_res, cursor_res, opencode_res]
+            .into_iter()
+            .flatten()
+        {
+            resolutions.insert(item.0, item.1);
+        }
+        self.store_live_snapshot(now_ms, &detected, resolutions)
     }
 
     pub async fn snapshot_with<F, Fut>(
@@ -670,8 +741,8 @@ impl QuotaService {
         .await
     }
 
-    /// Detects installed CLIs, reads local Claude/Codex credentials read-only,
-    /// and queries live usage APIs with token-scoped caching and backoff.
+    /// Detects installed CLIs, reads local Claude/Codex/Cursor credentials read-only,
+    /// and queries live usage providers concurrently with token-scoped caching and backoff.
     pub async fn snapshot(&self, force: bool) -> QuotaSnapshot {
         let initial_now = current_epoch_ms();
         if let Some(cached) = self.cached_snapshot_if_fresh(force, initial_now) {
@@ -683,33 +754,34 @@ impl QuotaService {
             return cached;
         }
 
-        let (detected, claude_auth, codex_auth) = match tokio::task::spawn_blocking(move || {
-            let detected = detect_installed_providers();
-            let claude_detected = detected.iter().any(|(s, ok)| s.id == "claude" && *ok);
-            let codex_detected = detected.iter().any(|(s, ok)| s.id == "codex" && *ok);
-            let claude_auth = if claude_detected {
-                Some(load_claude_credentials(now_ms, true, force))
-            } else {
-                None
+        let (detected, agy_bin, opencode_bin, claude_auth, codex_auth, cursor_auth) =
+            match tokio::task::spawn_blocking(move || {
+                let bins = detect_installed_provider_bins();
+                let detected: Vec<(&'static ProviderSpec, bool)> =
+                    bins.iter().map(|(s, bin)| (*s, bin.is_some())).collect();
+                let agy_bin = bin_for(&bins, "agy");
+                let opencode_bin = bin_for(&bins, "opencode");
+                let has = |id: &str| detected.iter().any(|(s, ok)| s.id == id && *ok);
+                let claude_auth =
+                    has("claude").then(|| load_claude_credentials(now_ms, true, force));
+                let codex_auth = has("codex").then(|| load_codex_credentials(now_ms));
+                let cursor_auth =
+                    has("cursor").then(|| load_cursor_credentials(now_ms, true, force));
+                (detected, agy_bin, opencode_bin, claude_auth, codex_auth, cursor_auth)
+            })
+            .await
+            {
+                Ok(tuple) => tuple,
+                Err(_) => {
+                    let detected = PROVIDER_SPECS.iter().map(|s| (s, false)).collect::<Vec<_>>();
+                    return self.store_live_snapshot(now_ms, &detected, HashMap::new());
+                }
             };
-            let codex_auth = if codex_detected {
-                Some(load_codex_credentials(now_ms))
-            } else {
-                None
-            };
-            (detected, claude_auth, codex_auth)
-        })
-        .await
-        {
-            Ok(tuple) => tuple,
-            Err(_) => {
-                let detected = PROVIDER_SPECS.iter().map(|s| (s, false)).collect::<Vec<_>>();
-                return self.store_live_snapshot(now_ms, &detected, None, None);
-            }
-        };
 
-        let claude_detected = detected.iter().any(|(s, ok)| s.id == "claude" && *ok);
-        let codex_detected = detected.iter().any(|(s, ok)| s.id == "codex" && *ok);
+        let has = |id: &str| detected.iter().any(|(s, ok)| s.id == id && *ok);
+        let claude_detected = has("claude");
+        let codex_detected = has("codex");
+        let cursor_detected = has("cursor");
         {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             sync_fingerprint_from_auth(
@@ -722,73 +794,68 @@ impl QuotaService {
             sync_fingerprint_from_auth(&mut cache, "codex", codex_detected, codex_auth.as_ref(), |c| {
                 c.access_token()
             });
+            sync_fingerprint_from_auth(
+                &mut cache,
+                "cursor",
+                cursor_detected,
+                cursor_auth.as_ref(),
+                |c| c.access_token(),
+            );
         }
 
-        let claude_cooldown = self.in_cooldown("claude", now_ms);
-        let codex_cooldown = self.in_cooldown("codex", now_ms);
+        let claude_fut = resolve_oauth_provider(
+            claude_auth,
+            self.in_cooldown("claude", now_ms),
+            "Token expired - run claude to refresh",
+            self.http_client(),
+            |client, creds| async move {
+                fetch_claude_usage(&client, CLAUDE_USAGE_URL, &creds, now_ms).await
+            },
+        );
+        let codex_fut = resolve_oauth_provider(
+            codex_auth,
+            self.in_cooldown("codex", now_ms),
+            "Token expired - run codex to refresh",
+            self.http_client(),
+            |client, creds| async move {
+                fetch_codex_usage(&client, CODEX_USAGE_URL, &creds, now_ms).await
+            },
+        );
+        let cursor_fut = resolve_oauth_provider(
+            cursor_auth,
+            self.in_cooldown("cursor", now_ms),
+            "Token expired - run cursor-agent login",
+            self.http_client(),
+            |client, creds| async move {
+                fetch_cursor_usage(&client, CURSOR_USAGE_URL, &creds, now_ms).await
+            },
+        );
+        let agy_fut = resolve_cli_provider(
+            agy_bin,
+            self.in_cooldown("agy", now_ms),
+            |bin| async move { fetch_agy_usage(&bin, now_ms).await },
+        );
+        let opencode_fut = resolve_cli_provider(
+            opencode_bin,
+            self.in_cooldown("opencode", now_ms),
+            |bin| async move { fetch_opencode_usage(&bin, now_ms).await },
+        );
 
-        let claude_fut = async {
-            let auth = claude_auth?;
-            if claude_cooldown && matches!(auth, CredentialLoadResult::Loaded(_)) {
-                return None;
+        let (claude_res, codex_res, agy_res, cursor_res, opencode_res) =
+            tokio::join!(claude_fut, codex_fut, agy_fut, cursor_fut, opencode_fut);
+        let mut resolutions = HashMap::new();
+        for (id, res) in [
+            ("claude", claude_res),
+            ("codex", codex_res),
+            ("agy", agy_res),
+            ("cursor", cursor_res),
+            ("opencode", opencode_res),
+        ] {
+            if let Some(resolved) = res {
+                resolutions.insert(id, resolved);
             }
-            Some(match auth {
-                CredentialLoadResult::Loaded(creds) => match self.http_client() {
-                    Ok(client) => LiveResolution::Outcome(
-                        fetch_claude_usage(client, CLAUDE_USAGE_URL, &creds, now_ms).await,
-                    ),
-                    Err(err) => LiveResolution::Outcome(FetchOutcome::Error(err)),
-                },
-                CredentialLoadResult::NotLoggedIn => LiveResolution::NotLoggedIn {
-                    message: "Not signed in".to_owned(),
-                },
-                CredentialLoadResult::AuthExpired { plan } => {
-                    LiveResolution::Outcome(FetchOutcome::AuthExpired {
-                        plan,
-                        message: "Token expired - run claude to refresh".to_owned(),
-                    })
-                }
-                CredentialLoadResult::ApiKeyOnly => LiveResolution::ApiKeyOnly {
-                    message: "API key auth - usage N/A".to_owned(),
-                },
-                CredentialLoadResult::Error(msg) => {
-                    LiveResolution::Outcome(FetchOutcome::Error(msg))
-                }
-            })
-        };
-
-        let codex_fut = async {
-            let auth = codex_auth?;
-            if codex_cooldown && matches!(auth, CredentialLoadResult::Loaded(_)) {
-                return None;
-            }
-            Some(match auth {
-                CredentialLoadResult::Loaded(creds) => match self.http_client() {
-                    Ok(client) => LiveResolution::Outcome(
-                        fetch_codex_usage(client, CODEX_USAGE_URL, &creds, now_ms).await,
-                    ),
-                    Err(err) => LiveResolution::Outcome(FetchOutcome::Error(err)),
-                },
-                CredentialLoadResult::NotLoggedIn => LiveResolution::NotLoggedIn {
-                    message: "Not signed in".to_owned(),
-                },
-                CredentialLoadResult::AuthExpired { plan } => {
-                    LiveResolution::Outcome(FetchOutcome::AuthExpired {
-                        plan,
-                        message: "Token expired - run codex to refresh".to_owned(),
-                    })
-                }
-                CredentialLoadResult::ApiKeyOnly => LiveResolution::ApiKeyOnly {
-                    message: "API key auth - usage N/A".to_owned(),
-                },
-                CredentialLoadResult::Error(msg) => {
-                    LiveResolution::Outcome(FetchOutcome::Error(msg))
-                }
-            })
-        };
-
-        let (claude_res, codex_res) = tokio::join!(claude_fut, codex_fut);
-        self.store_live_snapshot(now_ms, &detected, claude_res, codex_res)
+        }
+        self.store_live_snapshot(now_ms, &detected, resolutions)
     }
 }
 

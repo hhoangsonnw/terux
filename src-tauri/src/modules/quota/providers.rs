@@ -1,17 +1,25 @@
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
-use super::credentials::{ClaudeCredentials, CodexCredentials, format_plan_label, redact_secrets};
+use super::credentials::{
+    ClaudeCredentials, CodexCredentials, CursorCredentials, format_plan_label, redact_secrets,
+};
 use super::{ProviderQuota, ProviderQuotaStatus, QuotaCredits, QuotaWindow, sanitize_percent};
 
 pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+pub const CURSOR_USAGE_URL: &str =
+    "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
 pub const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 900;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+const AGY_CLI_TIMEOUT: Duration = Duration::from_secs(12);
+const OPENCODE_CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 const MIN_COOLDOWN_SECS: u64 = 10;
 const MAX_COOLDOWN_SECS: u64 = 3600;
@@ -20,6 +28,9 @@ const TIMESTAMP_SECONDS_THRESHOLD: i64 = 100_000_000_000;
 #[derive(Debug, Clone, PartialEq)]
 pub enum FetchOutcome {
     Ok(ProviderQuota),
+    NotLoggedIn {
+        message: String,
+    },
     AuthExpired {
         plan: Option<String>,
         message: String,
@@ -603,4 +614,677 @@ pub async fn fetch_codex_usage(
         Ok(quota) => FetchOutcome::Ok(quota),
         Err(err) => FetchOutcome::Error(redact_secrets(&err, &secrets)),
     }
+}
+
+fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> &'a str {
+    value
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| {
+            value
+                .get(start..)
+                .filter(|tail| tail.eq_ignore_ascii_case(suffix))
+                .map(|_| &value[..start])
+        })
+        .unwrap_or(value)
+}
+
+/// Formats a compact status-bar/popover label for an Antigravity quota bucket.
+pub fn format_agy_bucket_label(
+    group_name: &str,
+    window: Option<&str>,
+    bucket_name: Option<&str>,
+    bucket_id: &str,
+) -> String {
+    let g_trimmed = group_name.trim();
+    let g_lower = g_trimmed.to_ascii_lowercase();
+    let prefix = if g_lower.starts_with("gemini") {
+        "Gemini".to_owned()
+    } else if g_lower.contains("claude") && g_lower.contains("gpt") {
+        "Claude/GPT".to_owned()
+    } else {
+        strip_suffix_ignore_ascii_case(g_trimmed, " models")
+            .trim()
+            .chars()
+            .take(16)
+            .collect()
+    };
+
+    let win_trimmed = window.map(str::trim).filter(|s| !s.is_empty());
+    let suffix = match win_trimmed.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("5h") => "5h".to_owned(),
+        Some("weekly") => "7d".to_owned(),
+        Some("daily") => "1d".to_owned(),
+        Some("monthly") => "30d".to_owned(),
+        Some(_) => win_trimmed.unwrap_or_default().to_owned(),
+        None => bucket_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| strip_suffix_ignore_ascii_case(s, " limit remaining").trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(bucket_id.trim())
+            .to_owned(),
+    };
+
+    match (prefix.is_empty(), suffix.is_empty()) {
+        (false, false) => format!("{prefix} {suffix}"),
+        (false, true) => prefix,
+        (true, false) => suffix,
+        (true, true) => "Usage".to_owned(),
+    }
+}
+
+fn agy_window_rank(window: Option<&str>) -> u8 {
+    match window
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("5h") => 0,
+        Some("daily") => 1,
+        Some("weekly") => 2,
+        Some("monthly") => 3,
+        _ => 4,
+    }
+}
+
+fn parse_json_tolerating_prefix(body: &str, err_msg: &str) -> Result<Value, String> {
+    let trimmed = body.trim();
+    match serde_json::from_str(trimmed) {
+        Ok(val) => Ok(val),
+        Err(_) => {
+            let Some(start) = trimmed.find('{') else {
+                return Err(err_msg.to_owned());
+            };
+            serde_json::from_str(&trimmed[start..]).map_err(|_| err_msg.to_owned())
+        }
+    }
+}
+
+async fn run_bounded_cli(
+    binary: &Path,
+    args: Vec<&'static str>,
+    timeout: Duration,
+    label: &str,
+) -> Result<crate::modules::proc::capture::Captured, String> {
+    let bin = binary.to_path_buf();
+    let capture_res = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::modules::proc::hide_console(&mut cmd);
+        crate::modules::proc::capture::run(
+            &mut cmd,
+            timeout,
+            crate::modules::proc::capture::Limits {
+                stdout: MAX_HTTP_BODY_BYTES,
+                stderr: 64 * 1024,
+                stop_on_stdout_cap: true,
+            },
+        )
+    })
+    .await;
+
+    let cap = match capture_res {
+        Ok(Ok(cap)) => cap,
+        Ok(Err(io_err)) => {
+            return Err(redact_secrets(&format!("{label} command failed: {io_err}"), &[]));
+        }
+        Err(join_err) => {
+            return Err(format!("{label} worker failed: {join_err}"));
+        }
+    };
+
+    if cap.timed_out {
+        return Err(format!("{label} request timed out"));
+    }
+    if cap.stdout_truncated {
+        return Err(format!("{label} output exceeded size limit"));
+    }
+    Ok(cap)
+}
+
+/// Parses `agy usage --json` stdout into a normalized `ProviderQuota`.
+pub fn parse_agy_usage_response(body: &str, now_ms: i64) -> Result<ProviderQuota, String> {
+    let root = parse_json_tolerating_prefix(body, "invalid Antigravity usage payload")?;
+
+    if let Some(status) = root.get("status").and_then(Value::as_str) {
+        if !status.eq_ignore_ascii_case("SUCCESS") {
+            let detail = root
+                .get("error")
+                .or_else(|| root.get("message"))
+                .or_else(|| root.get("response"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(status);
+            return Err(format!("Antigravity usage returned {detail}"));
+        }
+    }
+
+    let groups = root
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .or_else(|| root.get("data").and_then(|d| d.get("groups")))
+        .or_else(|| root.get("groups"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing groups in Antigravity usage payload".to_owned())?;
+
+    let mut windows = Vec::new();
+    for (g_idx, group) in groups.iter().enumerate() {
+        let Some(g_map) = group.as_object() else {
+            continue;
+        };
+        let group_name = g_map
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(buckets) = g_map.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+
+        let mut group_windows: Vec<(u8, usize, QuotaWindow)> = Vec::with_capacity(buckets.len());
+        for (b_idx, bucket) in buckets.iter().enumerate() {
+            let Some(b_map) = bucket.as_object() else {
+                continue;
+            };
+            let used_percent = if let Some(rem) = json_f64(b_map.get("remaining_fraction")) {
+                sanitize_percent((1.0 - rem.clamp(0.0, 1.0)) * 100.0)
+            } else if let Some(pct) = json_f64(b_map.get("used_percent")) {
+                sanitize_percent(pct)
+            } else if let Some(frac) = json_f64(b_map.get("used_fraction")) {
+                sanitize_percent(frac.clamp(0.0, 1.0) * 100.0)
+            } else {
+                continue;
+            };
+
+            let raw_id = b_map
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let id = raw_id
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("agy_{g_idx}_{b_idx}"));
+            let window_raw = b_map.get("window").and_then(Value::as_str);
+            let bucket_name = b_map.get("name").and_then(Value::as_str);
+            let label = format_agy_bucket_label(group_name, window_raw, bucket_name, &id);
+            let resets_at_ms =
+                parse_epoch_or_iso(b_map.get("reset_time").or_else(|| b_map.get("resets_at")));
+
+            group_windows.push((
+                agy_window_rank(window_raw),
+                b_idx,
+                QuotaWindow {
+                    id,
+                    label,
+                    used_percent,
+                    resets_at_ms,
+                },
+            ));
+        }
+
+        group_windows.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+        windows.extend(group_windows.into_iter().map(|(_, _, win)| win));
+    }
+
+    Ok(ProviderQuota {
+        id: "agy".to_owned(),
+        name: "Antigravity".to_owned(),
+        detected: true,
+        live_supported: true,
+        status: ProviderQuotaStatus::Ok,
+        plan: None,
+        windows,
+        credits: None,
+        stale: false,
+        message: None,
+        updated_at_ms: Some(now_ms),
+    })
+}
+
+/// Classifies `agy usage --json` CLI errors into quota auth, rate-limit, or error states.
+pub fn classify_agy_cli_failure(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> FetchOutcome {
+    let raw = match (stderr.trim(), stdout.trim()) {
+        ("", s) | (s, "") => s.to_owned(),
+        (err, out) => format!("{err}\n{out}"),
+    };
+    let redacted = redact_secrets(&raw, &[]);
+    let first_line: String = redacted
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(160)
+        .collect();
+    let lower = redacted.to_ascii_lowercase();
+
+    if lower.contains("please sign in")
+        || lower.contains("not signed in")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+    {
+        return FetchOutcome::NotLoggedIn {
+            message: "Not signed in - run agy to sign in".to_owned(),
+        };
+    }
+    if lower.contains("token expired")
+        || lower.contains("session expired")
+        || lower.contains("re-authenticate")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid_grant")
+    {
+        return FetchOutcome::AuthExpired {
+            plan: None,
+            message: "Session expired - run agy login".to_owned(),
+        };
+    }
+    if lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("429") {
+        return FetchOutcome::RateLimited {
+            retry_after_secs: DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
+        };
+    }
+
+    if first_line.is_empty() {
+        let code_desc = exit_code
+            .map(|c| format!("exit {c}"))
+            .unwrap_or_else(|| "unknown status".to_owned());
+        FetchOutcome::Error(format!("Antigravity usage command failed ({code_desc})"))
+    } else {
+        FetchOutcome::Error(first_line)
+    }
+}
+
+/// Fetches live Antigravity usage windows via `agy usage --json` with a 12s timeout.
+pub async fn fetch_agy_usage(binary: &Path, now_ms: i64) -> FetchOutcome {
+    fetch_agy_usage_with_timeout(binary, now_ms, AGY_CLI_TIMEOUT).await
+}
+
+/// Fetches live Antigravity usage windows with an explicit subprocess timeout.
+pub async fn fetch_agy_usage_with_timeout(
+    binary: &Path,
+    now_ms: i64,
+    timeout: Duration,
+) -> FetchOutcome {
+    let cap = match run_bounded_cli(binary, vec!["usage", "--json"], timeout, "Antigravity usage")
+        .await
+    {
+        Ok(cap) => cap,
+        Err(err) => return FetchOutcome::Error(err),
+    };
+
+    let stdout = String::from_utf8_lossy(&cap.stdout);
+    let stderr = String::from_utf8_lossy(&cap.stderr);
+    if cap.exit_code == Some(0) {
+        match parse_agy_usage_response(&stdout, now_ms) {
+            Ok(quota) => FetchOutcome::Ok(quota),
+            Err(err) => {
+                let classified = classify_agy_cli_failure(Some(0), &stdout, &stderr);
+                if matches!(
+                    classified,
+                    FetchOutcome::NotLoggedIn { .. }
+                        | FetchOutcome::AuthExpired { .. }
+                        | FetchOutcome::RateLimited { .. }
+                ) {
+                    classified
+                } else {
+                    FetchOutcome::Error(redact_secrets(&err, &[]))
+                }
+            }
+        }
+    } else {
+        classify_agy_cli_failure(cap.exit_code, &stdout, &stderr)
+    }
+}
+
+/// Parses Cursor's `GetCurrentPeriodUsage` Connect-RPC JSON response into a `ProviderQuota`.
+pub fn parse_cursor_usage_response(
+    raw: &str,
+    default_plan: Option<String>,
+    now_ms: i64,
+) -> Result<ProviderQuota, String> {
+    let root: Value =
+        serde_json::from_str(raw).map_err(|_| "invalid Cursor usage payload".to_owned())?;
+    let Some(map) = root.as_object() else {
+        return Err("invalid Cursor usage payload".to_owned());
+    };
+
+    let resets_at_ms = parse_epoch_or_iso(map.get("billingCycleEnd"));
+    let mut windows = Vec::new();
+    let mut credits = None;
+
+    if let Some(plan) = map.get("planUsage").and_then(Value::as_object) {
+        let included_spend = json_f64(plan.get("includedSpend"));
+        let limit_cents = json_f64(plan.get("limit"));
+        let total_pct = json_f64(plan.get("totalPercentUsed")).or_else(|| {
+            match (included_spend, limit_cents) {
+                (Some(used), Some(limit)) if limit > 0.0 => Some((used / limit) * 100.0),
+                _ => None,
+            }
+        });
+        if let Some(pct) = total_pct {
+            windows.push(QuotaWindow {
+                id: "plan".to_owned(),
+                label: "Plan".to_owned(),
+                used_percent: sanitize_percent(pct),
+                resets_at_ms,
+            });
+        }
+        if let Some(auto_pct) = json_f64(plan.get("autoPercentUsed")) {
+            windows.push(QuotaWindow {
+                id: "auto".to_owned(),
+                label: "Auto".to_owned(),
+                used_percent: sanitize_percent(auto_pct),
+                resets_at_ms,
+            });
+        }
+        if let Some(api_pct) = json_f64(plan.get("apiPercentUsed")) {
+            windows.push(QuotaWindow {
+                id: "api".to_owned(),
+                label: "API".to_owned(),
+                used_percent: sanitize_percent(api_pct),
+                resets_at_ms,
+            });
+        }
+        if let (Some(used), Some(limit)) = (included_spend, limit_cents) {
+            if limit > 0.0 {
+                credits = Some(QuotaCredits {
+                    used: Some(used / 100.0),
+                    limit: Some(limit / 100.0),
+                    balance: None,
+                    unit: "USD".to_owned(),
+                });
+            }
+        }
+    }
+
+    if let Some(spend) = map.get("spendLimitUsage").and_then(Value::as_object) {
+        if spend.get("enabled").and_then(Value::as_bool) == Some(true) {
+            if let Some(used) = json_f64(spend.get("used")) {
+                credits = Some(QuotaCredits {
+                    used: Some(used / 100.0),
+                    limit: json_f64(spend.get("limit"))
+                        .filter(|v| *v > 0.0)
+                        .map(|v| v / 100.0),
+                    balance: None,
+                    unit: "USD".to_owned(),
+                });
+            }
+        }
+    }
+
+    Ok(ProviderQuota {
+        id: "cursor".to_owned(),
+        name: "Cursor".to_owned(),
+        detected: true,
+        live_supported: true,
+        status: ProviderQuotaStatus::Ok,
+        plan: default_plan,
+        windows,
+        credits,
+        stale: false,
+        message: None,
+        updated_at_ms: Some(now_ms),
+    })
+}
+
+/// Fetches live Cursor usage metrics via Connect-RPC using the local Cursor session token.
+pub async fn fetch_cursor_usage(
+    client: &reqwest::Client,
+    url: &str,
+    creds: &CursorCredentials,
+    now_ms: i64,
+) -> FetchOutcome {
+    let secrets = [creds.access_token()];
+    let resp = match client
+        .post(url)
+        .bearer_auth(creds.access_token())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .body("{}")
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return FetchOutcome::Error(redact_secrets(
+                &format!("Cursor usage request failed: {err}"),
+                &secrets,
+            ));
+        }
+    };
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return FetchOutcome::AuthExpired {
+            plan: creds.plan.clone(),
+            message: "Token expired - run cursor-agent login".to_owned(),
+        };
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return FetchOutcome::RateLimited {
+            retry_after_secs: retry_after_from_headers(resp.headers()),
+        };
+    }
+    if !status.is_success() {
+        return FetchOutcome::Error(format!("Cursor usage API returned HTTP {}", status.as_u16()));
+    }
+
+    let body = match read_bounded_body(resp).await {
+        Ok(body) => body,
+        Err(err) => return FetchOutcome::Error(redact_secrets(&err, &secrets)),
+    };
+    match parse_cursor_usage_response(&body, creds.plan.clone(), now_ms) {
+        Ok(quota) => FetchOutcome::Ok(quota),
+        Err(err) => FetchOutcome::Error(redact_secrets(&err, &secrets)),
+    }
+}
+
+/// Aggregated local usage summary from `opencode stats --json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenCodeStatsSummary {
+    pub sessions: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+}
+
+fn json_u64(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::Number(num)) => num
+            .as_u64()
+            .or_else(|| {
+                num.as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v as u64)
+            })
+            .unwrap_or(0),
+        Some(Value::String(raw)) => raw.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Parses `opencode stats --json` stdout into session count, token sum, and cost.
+pub fn parse_opencode_stats_json(body: &str) -> Result<OpenCodeStatsSummary, String> {
+    let root = parse_json_tolerating_prefix(body, "invalid OpenCode stats payload")?;
+    let Some(map) = root.as_object() else {
+        return Err("invalid OpenCode stats payload".to_owned());
+    };
+
+    let sessions = json_u64(map.get("sessions"));
+    let cost_usd = json_f64(map.get("cost")).map_or(0.0, |c| c.max(0.0));
+    let tokens = map.get("tokens").and_then(Value::as_object);
+    let cache = tokens
+        .and_then(|t| t.get("cache"))
+        .and_then(Value::as_object);
+
+    let total_tokens = tokens
+        .map(|t| {
+            json_u64(t.get("input"))
+                .saturating_add(json_u64(t.get("output")))
+                .saturating_add(json_u64(t.get("reasoning")))
+        })
+        .unwrap_or(0)
+        .saturating_add(cache.map_or(0, |c| {
+            json_u64(c.get("read")).saturating_add(json_u64(c.get("write")))
+        }));
+
+    Ok(OpenCodeStatsSummary {
+        sessions,
+        total_tokens,
+        cost_usd,
+    })
+}
+
+/// Formats token counts compactly (e.g., `2.9M`, `42.5K`, `850`).
+pub fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Builds a live `ProviderQuota` card for OpenCode local usage statistics.
+pub fn build_opencode_quota(
+    week: &OpenCodeStatsSummary,
+    all_time: Option<&OpenCodeStatsSummary>,
+    now_ms: i64,
+) -> ProviderQuota {
+    let plural_sessions = |count: u64| if count == 1 { "session" } else { "sessions" };
+    let cost_suffix = |cost: f64| {
+        if cost > 0.005 {
+            format!(" · ${cost:.2}")
+        } else {
+            String::new()
+        }
+    };
+
+    let message = if week.sessions > 0 || week.total_tokens > 0 {
+        format!(
+            "7d: {} tokens · {} {}{}",
+            format_compact_tokens(week.total_tokens),
+            week.sessions,
+            plural_sessions(week.sessions),
+            cost_suffix(week.cost_usd)
+        )
+    } else if let Some(all) = all_time.filter(|s| s.sessions > 0 || s.total_tokens > 0) {
+        format!(
+            "7d: 0 · All: {} tokens ({} {}){}",
+            format_compact_tokens(all.total_tokens),
+            all.sessions,
+            plural_sessions(all.sessions),
+            cost_suffix(all.cost_usd)
+        )
+    } else {
+        "No local sessions yet".to_owned()
+    };
+
+    ProviderQuota {
+        id: "opencode".to_owned(),
+        name: "OpenCode".to_owned(),
+        detected: true,
+        live_supported: true,
+        status: ProviderQuotaStatus::Ok,
+        plan: Some("Local".to_owned()),
+        windows: Vec::new(),
+        credits: None,
+        stale: false,
+        message: Some(message),
+        updated_at_ms: Some(now_ms),
+    }
+}
+
+fn summarize_cli_failure(prefix: &str, exit_code: Option<i32>, stdout: &str, stderr: &str) -> FetchOutcome {
+    let raw = match (stderr.trim(), stdout.trim()) {
+        ("", s) | (s, "") => s.to_owned(),
+        (err, out) => format!("{err}\n{out}"),
+    };
+    let sanitized = redact_secrets(&raw, &[]);
+    let first_line: String = sanitized
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(160)
+        .collect();
+    if first_line.is_empty() {
+        let code_desc = exit_code
+            .map(|c| format!("exit {c}"))
+            .unwrap_or_else(|| "unknown status".to_owned());
+        FetchOutcome::Error(format!("{prefix} command failed ({code_desc})"))
+    } else {
+        FetchOutcome::Error(first_line)
+    }
+}
+
+/// Fetches local OpenCode usage stats via `opencode stats --json --days 7 --cost`.
+pub async fn fetch_opencode_usage(binary: &Path, now_ms: i64) -> FetchOutcome {
+    fetch_opencode_usage_with_timeout(binary, now_ms, OPENCODE_CLI_TIMEOUT).await
+}
+
+/// Fetches local OpenCode usage stats with an explicit subprocess timeout.
+pub async fn fetch_opencode_usage_with_timeout(
+    binary: &Path,
+    now_ms: i64,
+    timeout: Duration,
+) -> FetchOutcome {
+    let week_cap = match run_bounded_cli(
+        binary,
+        vec!["stats", "--json", "--days", "7", "--cost"],
+        timeout,
+        "OpenCode stats",
+    )
+    .await
+    {
+        Ok(cap) => cap,
+        Err(err) => return FetchOutcome::Error(err),
+    };
+
+    let week_stdout = String::from_utf8_lossy(&week_cap.stdout);
+    let week_stderr = String::from_utf8_lossy(&week_cap.stderr);
+    if week_cap.exit_code != Some(0) {
+        return summarize_cli_failure(
+            "OpenCode stats",
+            week_cap.exit_code,
+            &week_stdout,
+            &week_stderr,
+        );
+    }
+
+    let week = match parse_opencode_stats_json(&week_stdout) {
+        Ok(summary) => summary,
+        Err(err) => return FetchOutcome::Error(redact_secrets(&err, &[])),
+    };
+
+    let all_time = if week.sessions == 0 && week.total_tokens == 0 {
+        match run_bounded_cli(
+            binary,
+            vec!["stats", "--json", "--all", "--cost"],
+            timeout,
+            "OpenCode stats",
+        )
+        .await
+        {
+            Ok(all_cap) if all_cap.exit_code == Some(0) => {
+                let all_stdout = String::from_utf8_lossy(&all_cap.stdout);
+                parse_opencode_stats_json(&all_stdout).ok()
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    FetchOutcome::Ok(build_opencode_quota(&week, all_time.as_ref(), now_ms))
 }

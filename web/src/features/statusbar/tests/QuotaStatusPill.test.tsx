@@ -279,4 +279,129 @@ describe("QuotaStatusPill", () => {
     await Promise.resolve();
     expect(fetchSnapshot).toHaveBeenCalledTimes(3);
   });
+
+  it("renders live Antigravity windows with agy icon and lets them win the status pill", async () => {
+    setFocusState(true, "visible");
+    const now = Date.now();
+    const agySnap = makeSnapshot({ now, claude5h: 20, codex5h: 15 });
+    agySnap.providers.splice(2, 0, {
+      id: "agy",
+      name: "Antigravity",
+      detected: true,
+      liveSupported: true,
+      status: "ok",
+      plan: null,
+      windows: [
+        {
+          id: "gemini-5h",
+          label: "Gemini 5h",
+          usedPercent: 3.3,
+          resetsAtMs: now + 4 * 3_600_000,
+        },
+        {
+          id: "3p-weekly",
+          label: "Claude/GPT 7d",
+          usedPercent: 59.1,
+          resetsAtMs: now + 5 * 86_400_000,
+        },
+      ],
+      credits: null,
+      stale: false,
+      message: null,
+      updatedAtMs: now,
+    });
+
+    const fetchSnapshot = vi
+      .fn<(force: boolean) => Promise<QuotaSnapshot_Serialize>>()
+      .mockResolvedValueOnce(agySnap);
+
+    const ui = render(() => <QuotaStatusPill fetchSnapshot={fetchSnapshot} />);
+    const pill = await ui.findByRole("button", { name: /Claude\/GPT 7d 59%/i });
+    expect(pill.getAttribute("aria-label")).toBe(
+      "Antigravity quota: Claude/GPT 7d 59% used",
+    );
+    expect(pill.querySelector('[data-agent="agy"]')).toBeTruthy();
+
+    fireEvent.click(pill);
+    expect(await screen.findByText("Antigravity")).toBeDefined();
+    expect(await screen.findByText("Gemini 5h")).toBeDefined();
+    expect(await screen.findByText("Claude/GPT 7d")).toBeDefined();
+    expect(
+      document.querySelectorAll('[data-agent="agy"]').length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  it("renders live Cursor windows/credits and OpenCode local summary without OpenCode overriding the % chip", async () => {
+    setFocusState(true, "visible");
+    const now = Date.now();
+    const mixedSnap = makeSnapshot({ now, claude5h: 12, codex5h: 10 });
+    mixedSnap.providers.push(
+      {
+        id: "cursor",
+        name: "Cursor",
+        detected: true,
+        liveSupported: true,
+        status: "ok",
+        plan: "Pro",
+        windows: [
+          {
+            id: "plan",
+            label: "Plan",
+            usedPercent: 25,
+            resetsAtMs: now + 7 * 86_400_000,
+          },
+          {
+            id: "auto",
+            label: "Auto",
+            usedPercent: 8,
+            resetsAtMs: now + 7 * 86_400_000,
+          },
+          {
+            id: "api",
+            label: "API",
+            usedPercent: 12,
+            resetsAtMs: now + 7 * 86_400_000,
+          },
+        ],
+        credits: { used: 5, limit: 20, balance: null, unit: "USD" },
+        stale: false,
+        message: null,
+        updatedAtMs: now,
+      },
+      {
+        id: "opencode",
+        name: "OpenCode",
+        detected: true,
+        liveSupported: true,
+        status: "ok",
+        plan: "Local",
+        windows: [],
+        credits: null,
+        stale: false,
+        message: "7d: 0 · All: 2.9M tokens (8 sessions)",
+        updatedAtMs: now,
+      },
+    );
+
+    const fetchSnapshot = vi
+      .fn<(force: boolean) => Promise<QuotaSnapshot_Serialize>>()
+      .mockResolvedValueOnce(mixedSnap);
+
+    const ui = render(() => <QuotaStatusPill fetchSnapshot={fetchSnapshot} />);
+    const pill = await ui.findByRole("button", { name: /Plan 25%/i });
+    expect(pill.getAttribute("aria-label")).toBe("Cursor quota: Plan 25% used");
+    expect(pill.querySelector('[data-agent="cursor"]')).toBeTruthy();
+
+    fireEvent.click(pill);
+    expect(await screen.findByText("Cursor")).toBeDefined();
+    expect(await screen.findByText("Auto")).toBeDefined();
+    expect(await screen.findByText("API")).toBeDefined();
+    expect(await screen.findByText("Extra: 5.00 / 20.00 USD")).toBeDefined();
+    expect(await screen.findByText("OpenCode")).toBeDefined();
+    expect(await screen.findByText("Local")).toBeDefined();
+    expect(
+      await screen.findByText("7d: 0 · All: 2.9M tokens (8 sessions)"),
+    ).toBeDefined();
+    expect(document.querySelector('[data-agent="opencode"]')).toBeTruthy();
+  });
 });

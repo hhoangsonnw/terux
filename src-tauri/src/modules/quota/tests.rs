@@ -12,17 +12,23 @@ use base64::Engine as _;
 use super::credentials::{
     CredentialLoadResult, claude_plan_label, extract_codex_jwt_claims, extract_jwt_exp_ms,
     format_plan_label, load_claude_credentials_with, load_codex_credentials_from,
-    parse_claude_credentials_json, parse_codex_auth_json, redact_secrets,
+    load_cursor_credentials_with, parse_claude_credentials_json, parse_codex_auth_json,
+    parse_cursor_credentials, redact_secrets,
 };
 use super::providers::{
-    DEFAULT_RATE_LIMIT_COOLDOWN_SECS, FetchOutcome, build_http_client, fetch_claude_usage,
-    fetch_codex_usage, format_window_duration_label, parse_claude_usage_response,
-    parse_codex_usage_response, parse_iso8601_ms, parse_retry_after_secs,
+    DEFAULT_RATE_LIMIT_COOLDOWN_SECS, FetchOutcome, OpenCodeStatsSummary, build_http_client,
+    build_opencode_quota, classify_agy_cli_failure, fetch_agy_usage_with_timeout,
+    fetch_claude_usage, fetch_codex_usage, fetch_cursor_usage, fetch_opencode_usage_with_timeout,
+    format_agy_bucket_label, format_compact_tokens, format_window_duration_label,
+    parse_agy_usage_response, parse_claude_usage_response, parse_codex_usage_response,
+    parse_cursor_usage_response, parse_iso8601_ms, parse_opencode_stats_json,
+    parse_retry_after_secs,
 };
 use super::{
     CACHE_TTL_MS, ERROR_CACHE_TTL_MS, FORCE_MIN_INTERVAL_MS, PROVIDER_SPECS, ProviderQuota,
     ProviderQuotaStatus, QuotaService, QuotaSnapshot, QuotaWindow, build_search_dirs,
-    detect_installed_providers_in, find_binary_in_dirs, sanitize_percent,
+    detect_installed_provider_bins_in, detect_installed_providers_in, find_binary_in_dirs,
+    sanitize_percent,
 };
 
 fn make_jwt(payload_json: &str) -> String {
@@ -784,7 +790,11 @@ fn spawn_mock_http_server(responses: Vec<MockResponseSpec>) -> MockServerHandle 
             }
             let req_text = String::from_utf8_lossy(&raw);
             let mut hdr_map = HashMap::new();
-            for line in req_text.lines().skip(1) {
+            let mut lines = req_text.lines();
+            if let Some(first_line) = lines.next() {
+                hdr_map.insert("_request_line".to_owned(), first_line.trim().to_owned());
+            }
+            for line in lines {
                 if let Some((k, v)) = line.split_once(':') {
                     hdr_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
                 }
@@ -1138,4 +1148,771 @@ async fn regression_5b_retry_after_codex_limits_error_ttl_token_switch_and_json_
     assert!(!logged_out.providers[0].detected);
     assert_eq!(logged_out.providers[0].status, ProviderQuotaStatus::NotLoggedIn);
     assert!(logged_out.providers[0].windows.is_empty());
+}
+
+#[test]
+fn agy_usage_parser_converts_remaining_fractions_orders_windows_and_classifies_errors() {
+    let now_ms = 1_800_000_000_000i64;
+    let payload = r#"{
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.733558714389801,
+                                "reset_time": "2026-12-23T01:52:02Z"
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 0.9667064547538757,
+                                "reset_time": "2026-12-18T22:32:19Z"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.4086613655090332,
+                                "reset_time": "2026-12-24T17:45:26Z"
+                            },
+                            {
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 1
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    }"#;
+
+    let parsed = parse_agy_usage_response(&format!("warning banner\n{payload}"), now_ms).unwrap();
+    assert_eq!(parsed.id, "agy");
+    assert_eq!(parsed.name, "Antigravity");
+    assert!(parsed.detected);
+    assert!(parsed.live_supported);
+    assert_eq!(parsed.status, ProviderQuotaStatus::Ok);
+    assert_eq!(parsed.windows.len(), 4);
+
+    assert_eq!(parsed.windows[0].id, "gemini-5h");
+    assert_eq!(parsed.windows[0].label, "Gemini 5h");
+    assert!((parsed.windows[0].used_percent - 3.3293545246124268).abs() < 1e-6);
+    assert_eq!(
+        parsed.windows[0].resets_at_ms,
+        parse_iso8601_ms("2026-12-18T22:32:19Z")
+    );
+
+    assert_eq!(parsed.windows[1].id, "gemini-weekly");
+    assert_eq!(parsed.windows[1].label, "Gemini 7d");
+    assert!((parsed.windows[1].used_percent - 26.6441285610199).abs() < 1e-6);
+
+    assert_eq!(parsed.windows[2].id, "3p-5h");
+    assert_eq!(parsed.windows[2].label, "Claude/GPT 5h");
+    assert_eq!(parsed.windows[2].used_percent, 0.0);
+    assert_eq!(parsed.windows[2].resets_at_ms, None);
+
+    assert_eq!(parsed.windows[3].id, "3p-weekly");
+    assert_eq!(parsed.windows[3].label, "Claude/GPT 7d");
+    assert!((parsed.windows[3].used_percent - 59.13386344909668).abs() < 1e-6);
+
+    assert_eq!(
+        format_agy_bucket_label("Custom Models", Some("daily"), None, "b1"),
+        "Custom 1d"
+    );
+    assert_eq!(
+        format_agy_bucket_label(
+            "Other Models",
+            None,
+            Some("Burst Limit Remaining"),
+            "b2"
+        ),
+        "Other Burst"
+    );
+
+    let edge_payload = r#"{
+        "status": "SUCCESS",
+        "groups": [
+            {
+                "name": "Custom Models",
+                "buckets": [
+                    { "id": "over", "window": "daily", "remaining_fraction": 1.5 },
+                    { "id": "under", "window": "monthly", "remaining_fraction": -0.2 },
+                    { "id": "pct", "window": "custom", "used_percent": 42.0 }
+                ]
+            }
+        ]
+    }"#;
+    let edge = parse_agy_usage_response(edge_payload, now_ms).unwrap();
+    assert_eq!(edge.windows[0].label, "Custom 1d");
+    assert_eq!(edge.windows[0].used_percent, 0.0);
+    assert_eq!(edge.windows[1].label, "Custom 30d");
+    assert_eq!(edge.windows[1].used_percent, 100.0);
+    assert_eq!(edge.windows[2].label, "Custom custom");
+    assert_eq!(edge.windows[2].used_percent, 42.0);
+
+    assert!(matches!(
+        classify_agy_cli_failure(Some(1), "", "Error: Please sign in to view account usage."),
+        FetchOutcome::NotLoggedIn { .. }
+    ));
+    assert!(matches!(
+        classify_agy_cli_failure(Some(1), "", "Session expired - please re-authenticate"),
+        FetchOutcome::AuthExpired { .. }
+    ));
+    assert_eq!(
+        classify_agy_cli_failure(Some(1), "HTTP 429 too many requests", ""),
+        FetchOutcome::RateLimited {
+            retry_after_secs: DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
+        }
+    );
+    match classify_agy_cli_failure(Some(2), "", "failed with Bearer sk-ant-oat01-secret123") {
+        FetchOutcome::Error(msg) => {
+            assert!(!msg.contains("secret123"));
+            assert!(!msg.contains("sk-ant-"));
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_cli_fetcher_reads_json_handles_logged_out_and_enforces_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_ok = dir.path().join("antigravity");
+    fs::write(
+        &bin_ok,
+        r#"#!/bin/sh
+if [ "$1" != "usage" ] || [ "$2" != "--json" ]; then
+  echo "bad args: $*" >&2
+  exit 2
+fi
+cat <<'EOF'
+{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.25,"reset_time":"2026-12-23T01:52:02Z"}]}]}}}
+EOF
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let resolved = detect_installed_provider_bins_in(&[dir.path().to_path_buf()]);
+    let agy_resolved = resolved
+        .into_iter()
+        .find(|(spec, _)| spec.id == "agy")
+        .and_then(|(_, bin)| bin);
+    assert_eq!(agy_resolved.as_deref(), Some(bin_ok.as_path()));
+
+    let now_ms = 1_800_000_000_000i64;
+    let ok = fetch_agy_usage_with_timeout(&bin_ok, now_ms, std::time::Duration::from_secs(5)).await;
+    match ok {
+        FetchOutcome::Ok(quota) => {
+            assert_eq!(quota.id, "agy");
+            assert_eq!(quota.windows.len(), 1);
+            assert_eq!(quota.windows[0].label, "Gemini 5h");
+            assert!((quota.windows[0].used_percent - 75.0).abs() < 1e-6);
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    let bin_logged_out = dir.path().join("agy-logged-out");
+    fs::write(
+        &bin_logged_out,
+        "#!/bin/sh\necho 'Error: Please sign in to view account usage.' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&bin_logged_out, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = fetch_agy_usage_with_timeout(
+        &bin_logged_out,
+        now_ms,
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert!(matches!(out, FetchOutcome::NotLoggedIn { .. }));
+
+    let bin_slow = dir.path().join("agy-slow");
+    fs::write(&bin_slow, "#!/bin/sh\nsleep 5\n").unwrap();
+    fs::set_permissions(&bin_slow, fs::Permissions::from_mode(0o755)).unwrap();
+    let start = std::time::Instant::now();
+    let timed = fetch_agy_usage_with_timeout(
+        &bin_slow,
+        now_ms,
+        std::time::Duration::from_millis(150),
+    )
+    .await;
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    match timed {
+        FetchOutcome::Error(msg) => assert!(msg.contains("timed out")),
+        other => panic!("expected timeout Error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn quota_service_tracks_agy_live_windows_cooldown_and_logout() {
+    let service = QuotaService::default();
+    let detected: Vec<_> = PROVIDER_SPECS
+        .iter()
+        .map(|spec| (spec, matches!(spec.id, "claude" | "agy")))
+        .collect();
+    let agy_calls = Arc::new(AtomicUsize::new(0));
+    let t0 = 1_800_000_000_000i64;
+
+    let snap = service
+        .snapshot_with(false, t0, detected.clone(), |id, _| {
+            let calls = Arc::clone(&agy_calls);
+            async move {
+                match id {
+                    "claude" => FetchOutcome::Ok(ProviderQuota {
+                        id: "claude".to_owned(),
+                        name: "Claude Code".to_owned(),
+                        detected: true,
+                        live_supported: true,
+                        status: ProviderQuotaStatus::Ok,
+                        plan: Some("Pro".to_owned()),
+                        windows: vec![QuotaWindow {
+                            id: "five_hour".to_owned(),
+                            label: "5h".to_owned(),
+                            used_percent: 20.0,
+                            resets_at_ms: None,
+                        }],
+                        credits: None,
+                        stale: false,
+                        message: None,
+                        updated_at_ms: None,
+                    }),
+                    "agy" => {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        FetchOutcome::Ok(ProviderQuota {
+                            id: "agy".to_owned(),
+                            name: "Antigravity".to_owned(),
+                            detected: true,
+                            live_supported: true,
+                            status: ProviderQuotaStatus::Ok,
+                            plan: None,
+                            windows: vec![QuotaWindow {
+                                id: "3p-weekly".to_owned(),
+                                label: "Claude/GPT 7d".to_owned(),
+                                used_percent: 59.1,
+                                resets_at_ms: None,
+                            }],
+                            credits: None,
+                            stale: false,
+                            message: None,
+                            updated_at_ms: None,
+                        })
+                    }
+                    other => panic!("unexpected live provider {other}"),
+                }
+            }
+        })
+        .await;
+
+    let agy_idx = snap
+        .providers
+        .iter()
+        .position(|p| p.id == "agy")
+        .expect("agy provider present");
+    let codex_idx = snap
+        .providers
+        .iter()
+        .position(|p| p.id == "codex")
+        .expect("codex provider present");
+    assert_eq!(agy_idx, codex_idx + 1);
+    assert!(snap.providers[agy_idx].detected);
+    assert!(snap.providers[agy_idx].live_supported);
+    assert_eq!(snap.providers[agy_idx].status, ProviderQuotaStatus::Ok);
+    assert_eq!(snap.providers[agy_idx].windows[0].label, "Claude/GPT 7d");
+
+    // 429 rate-limit preserves stale last_good for agy and sets 600s cooldown.
+    let snap_429 = service
+        .snapshot_with(
+            true,
+            t0 + FORCE_MIN_INTERVAL_MS + 1000,
+            detected.clone(),
+            |id, _| {
+                let calls = Arc::clone(&agy_calls);
+                async move {
+                    if id == "agy" {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        FetchOutcome::RateLimited {
+                            retry_after_secs: 600,
+                        }
+                    } else {
+                        FetchOutcome::Error("transient".to_owned())
+                    }
+                }
+            },
+        )
+        .await;
+    assert_eq!(snap_429.providers[agy_idx].status, ProviderQuotaStatus::RateLimited);
+    assert!(snap_429.providers[agy_idx].stale);
+    assert_eq!(snap_429.providers[agy_idx].windows[0].used_percent, 59.1);
+    assert_eq!(agy_calls.load(Ordering::SeqCst), 2);
+
+    // Forced call during 600s cooldown does NOT invoke agy again.
+    let snap_during_cooldown = service
+        .snapshot_with(
+            true,
+            t0 + FORCE_MIN_INTERVAL_MS * 3,
+            detected.clone(),
+            |id, _| async move {
+                if id == "agy" {
+                    panic!("agy should be skipped during cooldown");
+                }
+                FetchOutcome::Error("transient".to_owned())
+            },
+        )
+        .await;
+    assert!(snap_during_cooldown.providers[agy_idx].stale);
+
+    // After cooldown, NotLoggedIn clears cached agy windows.
+    let snap_logged_out = service
+        .snapshot_with(
+            true,
+            t0 + 610_000,
+            detected,
+            |id, _| async move {
+                if id == "agy" {
+                    FetchOutcome::NotLoggedIn {
+                        message: "Not signed in - run agy to sign in".to_owned(),
+                    }
+                } else {
+                    FetchOutcome::Error("transient".to_owned())
+                }
+            },
+        )
+        .await;
+    assert_eq!(
+        snap_logged_out.providers[agy_idx].status,
+        ProviderQuotaStatus::NotLoggedIn
+    );
+    assert!(!snap_logged_out.providers[agy_idx].stale);
+    assert!(snap_logged_out.providers[agy_idx].windows.is_empty());
+
+    // Uninstalling binary flips agy to undetected.
+    let undetected: Vec<_> = PROVIDER_SPECS.iter().map(|spec| (spec, false)).collect();
+    let snap_uninstalled = service
+        .snapshot_with(true, t0 + 620_000, undetected, |_, _| async {
+            panic!("should not fetch when agy binary is absent")
+        })
+        .await;
+    assert!(!snap_uninstalled.providers[agy_idx].detected);
+    assert!(snap_uninstalled.providers[agy_idx].live_supported);
+    assert!(snap_uninstalled.providers[agy_idx].windows.is_empty());
+}
+
+#[test]
+fn cursor_credentials_loader_handles_raw_jwt_json_file_first_keychain_and_redaction() {
+    let now_ms = 1_800_000_000_000i64;
+    let valid_jwt = make_jwt(r#"{"exp":1800003600,"sub":"user_123"}"#);
+    let CredentialLoadResult::Loaded(raw_creds) = parse_cursor_credentials(&valid_jwt, now_ms) else {
+        panic!("expected loaded raw JWT");
+    };
+    assert_eq!(raw_creds.access_token(), valid_jwt);
+    assert_eq!(raw_creds.expires_at_ms, Some(1_800_003_600_000));
+    let dbg = format!("{raw_creds:?}");
+    assert!(!dbg.contains(&valid_jwt));
+    assert!(dbg.contains("<redacted>"));
+
+    let expired_jwt = make_jwt(r#"{"exp":1799999000}"#);
+    assert!(matches!(
+        parse_cursor_credentials(&expired_jwt, now_ms),
+        CredentialLoadResult::AuthExpired { .. }
+    ));
+
+    let json_payload = serde_json::json!({
+        "auth": {
+            "accessToken": valid_jwt,
+            "membershipType": "pro"
+        }
+    })
+    .to_string();
+    let CredentialLoadResult::Loaded(json_creds) = parse_cursor_credentials(&json_payload, now_ms)
+    else {
+        panic!("expected loaded JSON creds");
+    };
+    assert_eq!(json_creds.plan.as_deref(), Some("Pro"));
+
+    let CredentialLoadResult::Loaded(opaque_creds) =
+        parse_cursor_credentials("cur-opaque-token-999", now_ms)
+    else {
+        panic!("expected loaded opaque creds");
+    };
+    assert_eq!(opaque_creds.expires_at_ms, None);
+    assert!(matches!(
+        parse_cursor_credentials("token with spaces\nbad", now_ms),
+        CredentialLoadResult::Error(_)
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("auth.json");
+    fs::write(&cfg, &json_payload).unwrap();
+    let keychain_called = AtomicBool::new(false);
+    let file_first = load_cursor_credentials_with(
+        std::slice::from_ref(&cfg),
+        false,
+        now_ms,
+        || {
+            keychain_called.store(true, Ordering::SeqCst);
+            Ok(None)
+        },
+    );
+    assert!(matches!(file_first, CredentialLoadResult::Loaded(_)));
+    assert!(!keychain_called.load(Ordering::SeqCst));
+
+    fs::remove_file(&cfg).unwrap();
+    let from_kc = load_cursor_credentials_with(
+        std::slice::from_ref(&cfg),
+        true,
+        now_ms,
+        || Ok(Some(valid_jwt.clone())),
+    );
+    assert!(matches!(from_kc, CredentialLoadResult::Loaded(_)));
+
+    let api_only =
+        load_cursor_credentials_with(std::slice::from_ref(&cfg), true, now_ms, || Ok(None));
+    assert_eq!(api_only, CredentialLoadResult::ApiKeyOnly);
+
+    let logged_out =
+        load_cursor_credentials_with(std::slice::from_ref(&cfg), false, now_ms, || Ok(None));
+    assert_eq!(logged_out, CredentialLoadResult::NotLoggedIn);
+}
+
+#[tokio::test]
+async fn cursor_usage_parser_and_http_fetcher_handle_200_401_429_and_redaction() {
+    let now_ms = 1_800_000_000_000i64;
+    let payload_with_spend = serde_json::json!({
+        "billingCycleEnd": "1802000000000",
+        "planUsage": {
+            "totalPercentUsed": 45.25,
+            "autoPercentUsed": 12.5,
+            "apiPercentUsed": 8.0,
+            "includedSpend": 1516,
+            "limit": 2000
+        },
+        "spendLimitUsage": {
+            "enabled": true,
+            "used": 450,
+            "limit": 5000
+        }
+    })
+    .to_string();
+
+    let parsed = parse_cursor_usage_response(&payload_with_spend, Some("Pro".to_owned()), now_ms)
+        .unwrap();
+    assert_eq!(parsed.id, "cursor");
+    assert_eq!(parsed.name, "Cursor");
+    assert!(parsed.live_supported);
+    assert_eq!(parsed.plan.as_deref(), Some("Pro"));
+    assert_eq!(parsed.windows.len(), 3);
+    assert_eq!(parsed.windows[0].label, "Plan");
+    assert_eq!(parsed.windows[0].used_percent, 45.25);
+    assert_eq!(parsed.windows[0].resets_at_ms, Some(1_802_000_000_000));
+    assert_eq!(parsed.windows[1].label, "Auto");
+    assert_eq!(parsed.windows[1].used_percent, 12.5);
+    assert_eq!(parsed.windows[2].label, "API");
+    assert_eq!(parsed.windows[2].used_percent, 8.0);
+    assert_eq!(parsed.credits.as_ref().and_then(|c| c.used), Some(4.5));
+    assert_eq!(parsed.credits.as_ref().and_then(|c| c.limit), Some(50.0));
+    assert_eq!(
+        parsed.credits.as_ref().map(|c| c.unit.as_str()),
+        Some("USD")
+    );
+
+    let fallback_payload = serde_json::json!({
+        "planUsage": {
+            "includedSpend": 500,
+            "limit": 2000
+        }
+    })
+    .to_string();
+    let fallback = parse_cursor_usage_response(&fallback_payload, None, now_ms).unwrap();
+    assert_eq!(fallback.windows.len(), 1);
+    assert_eq!(fallback.windows[0].label, "Plan");
+    assert_eq!(fallback.windows[0].used_percent, 25.0);
+    assert_eq!(fallback.credits.as_ref().and_then(|c| c.used), Some(5.0));
+    assert_eq!(fallback.credits.as_ref().and_then(|c| c.limit), Some(20.0));
+
+    let secret_tok = "cur-secret-loopback-token";
+    let CredentialLoadResult::Loaded(creds) = parse_cursor_credentials(secret_tok, now_ms) else {
+        panic!("expected cursor creds");
+    };
+    let client = build_http_client().unwrap();
+    let (url, captured, handle) = spawn_mock_http_server(vec![
+        ("200 OK", vec![], payload_with_spend),
+        ("401 Unauthorized", vec![], r#"{"error":"unauthorized"}"#.to_owned()),
+        (
+            "429 Too Many Requests",
+            vec![("Retry-After", "90")],
+            r#"{"error":"rate_limited"}"#.to_owned(),
+        ),
+        ("200 OK", vec![], "not-json".to_owned()),
+    ]);
+
+    match fetch_cursor_usage(&client, &url, &creds, now_ms).await {
+        FetchOutcome::Ok(q) => assert_eq!(q.windows.len(), 3),
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    assert!(matches!(
+        fetch_cursor_usage(&client, &url, &creds, now_ms).await,
+        FetchOutcome::AuthExpired { .. }
+    ));
+    assert_eq!(
+        fetch_cursor_usage(&client, &url, &creds, now_ms).await,
+        FetchOutcome::RateLimited {
+            retry_after_secs: 90,
+        }
+    );
+    match fetch_cursor_usage(&client, &url, &creds, now_ms).await {
+        FetchOutcome::Error(msg) => assert!(!msg.contains(secret_tok)),
+        other => panic!("expected Error, got {other:?}"),
+    }
+
+    handle.join().unwrap();
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests[0]
+            .get("_request_line")
+            .unwrap()
+            .starts_with("POST ")
+    );
+    assert_eq!(
+        requests[0].get("authorization").map(String::as_str),
+        Some("Bearer cur-secret-loopback-token")
+    );
+    assert_eq!(
+        requests[0].get("connect-protocol-version").map(String::as_str),
+        Some("1")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opencode_stats_parser_and_cli_fetcher_handle_7d_all_fallback_and_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let now_ms = 1_800_000_000_000i64;
+    assert_eq!(format_compact_tokens(850), "850");
+    assert_eq!(format_compact_tokens(42_500), "42.5K");
+    assert_eq!(format_compact_tokens(2_887_562), "2.9M");
+
+    let stats_json = r#"info banner
+    {
+        "sessions": 8,
+        "cost": 1.25,
+        "tokens": {
+            "input": 1584393,
+            "output": 11776,
+            "reasoning": 12321,
+            "cache": { "read": 1279072, "write": 0 }
+        }
+    }"#;
+    let parsed = parse_opencode_stats_json(stats_json).unwrap();
+    assert_eq!(parsed.sessions, 8);
+    assert_eq!(parsed.total_tokens, 2_887_562);
+    assert!((parsed.cost_usd - 1.25).abs() < 1e-6);
+
+    let week_active = OpenCodeStatsSummary {
+        sessions: 2,
+        total_tokens: 12_500,
+        cost_usd: 0.45,
+    };
+    let q_active = build_opencode_quota(&week_active, None, now_ms);
+    assert_eq!(q_active.id, "opencode");
+    assert_eq!(q_active.plan.as_deref(), Some("Local"));
+    assert_eq!(
+        q_active.message.as_deref(),
+        Some("7d: 12.5K tokens \u{00b7} 2 sessions \u{00b7} $0.45")
+    );
+
+    let zero_week = OpenCodeStatsSummary {
+        sessions: 0,
+        total_tokens: 0,
+        cost_usd: 0.0,
+    };
+    let all_hist = OpenCodeStatsSummary {
+        sessions: 8,
+        total_tokens: 2_887_562,
+        cost_usd: 0.0,
+    };
+    let q_fallback = build_opencode_quota(&zero_week, Some(&all_hist), now_ms);
+    assert_eq!(
+        q_fallback.message.as_deref(),
+        Some("7d: 0 \u{00b7} All: 2.9M tokens (8 sessions)")
+    );
+    let q_empty = build_opencode_quota(&zero_week, Some(&zero_week), now_ms);
+    assert_eq!(q_empty.message.as_deref(), Some("No local sessions yet"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin_ok = dir.path().join("opencode");
+    fs::write(
+        &bin_ok,
+        r#"#!/bin/sh
+if [ "$1" = "stats" ] && [ "$2" = "--json" ] && [ "$3" = "--days" ] && [ "$4" = "7" ]; then
+  echo '{"sessions":0,"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}'
+  exit 0
+fi
+if [ "$1" = "stats" ] && [ "$2" = "--json" ] && [ "$3" = "--all" ]; then
+  echo '{"sessions":8,"cost":0,"tokens":{"input":1584393,"output":11776,"reasoning":12321,"cache":{"read":1279072,"write":0}}}'
+  exit 0
+fi
+echo "unexpected args: $*" >&2
+exit 2
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+    match fetch_opencode_usage_with_timeout(&bin_ok, now_ms, std::time::Duration::from_secs(5)).await
+    {
+        FetchOutcome::Ok(q) => {
+            assert_eq!(q.id, "opencode");
+            assert!(q.windows.is_empty());
+            assert_eq!(
+                q.message.as_deref(),
+                Some("7d: 0 \u{00b7} All: 2.9M tokens (8 sessions)")
+            );
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    let bin_slow = dir.path().join("opencode-slow");
+    fs::write(&bin_slow, "#!/bin/sh\nsleep 5\n").unwrap();
+    fs::set_permissions(&bin_slow, fs::Permissions::from_mode(0o755)).unwrap();
+    match fetch_opencode_usage_with_timeout(&bin_slow, now_ms, std::time::Duration::from_millis(150))
+        .await
+    {
+        FetchOutcome::Error(msg) => assert!(msg.contains("timed out")),
+        other => panic!("expected timeout Error, got {other:?}"),
+    }
+
+    let bin_err = dir.path().join("opencode-err");
+    fs::write(&bin_err, "#!/bin/sh\necho 'db locked' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&bin_err, fs::Permissions::from_mode(0o755)).unwrap();
+    match fetch_opencode_usage_with_timeout(&bin_err, now_ms, std::time::Duration::from_secs(5)).await
+    {
+        FetchOutcome::Error(msg) => assert!(msg.contains("db locked")),
+        other => panic!("expected Error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn quota_service_tracks_cursor_and_opencode_live_cooldown_and_logout() {
+    let live_ids: Vec<&str> = PROVIDER_SPECS
+        .iter()
+        .filter(|spec| spec.live_supported)
+        .map(|spec| spec.id)
+        .collect();
+    assert_eq!(live_ids, vec!["claude", "codex", "agy", "cursor", "opencode"]);
+
+    let service = QuotaService::default();
+    let detected: Vec<_> = PROVIDER_SPECS
+        .iter()
+        .map(|spec| (spec, matches!(spec.id, "cursor" | "opencode")))
+        .collect();
+    let t0 = 1_800_000_000_000i64;
+
+    let snap = service
+        .snapshot_with(false, t0, detected.clone(), |id, _| async move {
+            match id {
+                "cursor" => FetchOutcome::Ok(ProviderQuota {
+                    id: "cursor".to_owned(),
+                    name: "Cursor".to_owned(),
+                    detected: true,
+                    live_supported: true,
+                    status: ProviderQuotaStatus::Ok,
+                    plan: Some("Pro".to_owned()),
+                    windows: vec![QuotaWindow {
+                        id: "plan".to_owned(),
+                        label: "Plan".to_owned(),
+                        used_percent: 31.0,
+                        resets_at_ms: None,
+                    }],
+                    credits: None,
+                    stale: false,
+                    message: None,
+                    updated_at_ms: None,
+                }),
+                "opencode" => FetchOutcome::Ok(ProviderQuota {
+                    id: "opencode".to_owned(),
+                    name: "OpenCode".to_owned(),
+                    detected: true,
+                    live_supported: true,
+                    status: ProviderQuotaStatus::Ok,
+                    plan: Some("Local".to_owned()),
+                    windows: Vec::new(),
+                    credits: None,
+                    stale: false,
+                    message: Some("7d: 10.0K tokens \u{00b7} 1 session".to_owned()),
+                    updated_at_ms: None,
+                }),
+                other => panic!("unexpected live provider {other}"),
+            }
+        })
+        .await;
+
+    let cursor_idx = snap.providers.iter().position(|p| p.id == "cursor").unwrap();
+    let opencode_idx = snap.providers.iter().position(|p| p.id == "opencode").unwrap();
+    assert_eq!(snap.providers[cursor_idx].windows[0].used_percent, 31.0);
+    assert_eq!(
+        snap.providers[opencode_idx].message.as_deref(),
+        Some("7d: 10.0K tokens \u{00b7} 1 session")
+    );
+
+    let snap_429 = service
+        .snapshot_with(
+            true,
+            t0 + FORCE_MIN_INTERVAL_MS + 1000,
+            detected.clone(),
+            |id, _| async move {
+                if id == "cursor" {
+                    FetchOutcome::RateLimited {
+                        retry_after_secs: 600,
+                    }
+                } else {
+                    FetchOutcome::Error("transient".to_owned())
+                }
+            },
+        )
+        .await;
+    assert_eq!(
+        snap_429.providers[cursor_idx].status,
+        ProviderQuotaStatus::RateLimited
+    );
+    assert!(snap_429.providers[cursor_idx].stale);
+    assert_eq!(snap_429.providers[cursor_idx].windows[0].used_percent, 31.0);
+
+    let snap_logged_out = service
+        .snapshot_with(true, t0 + 610_000, detected, |id, _| async move {
+            if id == "cursor" {
+                FetchOutcome::NotLoggedIn {
+                    message: "Not signed in".to_owned(),
+                }
+            } else {
+                FetchOutcome::Error("transient".to_owned())
+            }
+        })
+        .await;
+    assert_eq!(
+        snap_logged_out.providers[cursor_idx].status,
+        ProviderQuotaStatus::NotLoggedIn
+    );
+    assert!(!snap_logged_out.providers[cursor_idx].stale);
+    assert!(snap_logged_out.providers[cursor_idx].windows.is_empty());
 }
