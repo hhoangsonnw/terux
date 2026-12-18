@@ -942,3 +942,834 @@ fn loopback_send_request_round_trips_timeout_and_structured_result() {
     assert_eq!(response.id, "loopback-1");
     assert_eq!(response.result.unwrap()["projects"][0]["id"], "p1");
 }
+
+#[test]
+fn orch_parses_run_and_task_subcommands_with_both_aliases() {
+    use terax_control_protocol::{
+        METHOD_ORCH_RUN_CLOSE, METHOD_ORCH_RUN_CREATE, METHOD_ORCH_RUN_LIST,
+        METHOD_ORCH_RUN_SHOW, METHOD_ORCH_TASK_CREATE, METHOD_ORCH_TASK_LIST,
+        METHOD_ORCH_TASK_UPDATE,
+    };
+
+    let run_create =
+        parse_args(args(&["orchestration", "run-create", "--objective", "Ship 4G", "--json"]))
+            .expect("run-create");
+    assert!(run_create.json);
+    assert_eq!(
+        run_create.action,
+        Action::Request {
+            method: METHOD_ORCH_RUN_CREATE,
+            params: json!({ "objective": "Ship 4G" }),
+            timeout_ms: None,
+        }
+    );
+
+    let run_list = parse_args(args(&["orch", "run-list", "--status", "open"])).expect("run-list");
+    assert_eq!(
+        run_list.action,
+        Action::Request {
+            method: METHOD_ORCH_RUN_LIST,
+            params: json!({ "status": "open" }),
+            timeout_ms: None,
+        }
+    );
+
+    let run_show = parse_args(args(&["orch", "run-show", "--run", "run_1"])).expect("run-show");
+    assert_eq!(
+        run_show.action,
+        Action::Request {
+            method: METHOD_ORCH_RUN_SHOW,
+            params: json!({ "runId": "run_1" }),
+            timeout_ms: None,
+        }
+    );
+
+    let run_close = parse_args(args(&["orch", "run-close", "--run", "run_1"])).expect("run-close");
+    assert_eq!(
+        run_close.action,
+        Action::Request {
+            method: METHOD_ORCH_RUN_CLOSE,
+            params: json!({ "runId": "run_1" }),
+            timeout_ms: None,
+        }
+    );
+
+    let task_create = parse_args(args(&[
+        "orch",
+        "task-create",
+        "--run",
+        "run_1",
+        "--title",
+        "Build CLI",
+        "--spec",
+        "Implement orch subcommands",
+        "--deps",
+        "task_1, task_2",
+        "--deps",
+        "task_2,task_3",
+    ]))
+    .expect("task-create");
+    assert_eq!(
+        task_create.action,
+        Action::Request {
+            method: METHOD_ORCH_TASK_CREATE,
+            params: json!({
+                "runId": "run_1",
+                "title": "Build CLI",
+                "spec": "Implement orch subcommands",
+                "deps": ["task_1", "task_2", "task_3"],
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let task_list =
+        parse_args(args(&["orch", "task-list", "--run", "run_1", "--status", "pending"]))
+            .expect("task-list");
+    assert_eq!(
+        task_list.action,
+        Action::Request {
+            method: METHOD_ORCH_TASK_LIST,
+            params: json!({ "runId": "run_1", "status": "pending" }),
+            timeout_ms: None,
+        }
+    );
+
+    let task_update = parse_args(args(&[
+        "orch",
+        "task-update",
+        "--task",
+        "task_1",
+        "--status",
+        "completed",
+        "--note",
+        "done",
+    ]))
+    .expect("task-update");
+    assert_eq!(
+        task_update.action,
+        Action::Request {
+            method: METHOD_ORCH_TASK_UPDATE,
+            params: json!({
+                "taskId": "task_1",
+                "status": "completed",
+                "note": "done",
+            }),
+            timeout_ms: None,
+        }
+    );
+}
+
+#[test]
+fn orch_parses_worker_lifecycle_subcommands_and_timeouts() {
+    use terax_control_protocol::{
+        METHOD_ORCH_WORKER_LIST, METHOD_ORCH_WORKER_READ, METHOD_ORCH_WORKER_RELEASE,
+        METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START, METHOD_ORCH_WORKER_STOP,
+    };
+
+    let start_wt = parse_args(args(&[
+        "orch",
+        "worker-start",
+        "--run",
+        "run_1",
+        "--spec",
+        "Write parser",
+        "--title",
+        "Parser",
+        "--worktree",
+        "new:feat-parser",
+        "--project",
+        "terux",
+        "--base",
+        "main",
+        "--agent",
+        "claude",
+        "--no-focus",
+        "--wait-ready-ms",
+        "5000",
+    ]))
+    .expect("worker-start new worktree");
+    assert_eq!(
+        start_wt.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_START,
+            params: json!({
+                "runId": "run_1",
+                "spec": "Write parser",
+                "taskId": Value::Null,
+                "title": "Parser",
+                "worktree": "new:feat-parser",
+                "project": "terux",
+                "base": "main",
+                "spaceId": Value::Null,
+                "agent": "claude",
+                "command": Value::Null,
+                "focus": false,
+                "waitReadyMs": 5000,
+            }),
+            timeout_ms: Some(65_000),
+        }
+    );
+
+    let start_task = parse_args(args(&[
+        "orch",
+        "worker-start",
+        "--task",
+        "task_1",
+        "--worktree",
+        "current",
+        "--space",
+        "sp-2",
+        "--command",
+        "zsh -lc true",
+    ]))
+    .expect("worker-start task");
+    assert_eq!(
+        start_task.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_START,
+            params: json!({
+                "runId": Value::Null,
+                "spec": Value::Null,
+                "taskId": "task_1",
+                "title": Value::Null,
+                "worktree": "current",
+                "project": Value::Null,
+                "base": Value::Null,
+                "spaceId": "sp-2",
+                "agent": Value::Null,
+                "command": "zsh -lc true",
+                "focus": true,
+                "waitReadyMs": Value::Null,
+            }),
+            timeout_ms: Some(23_000),
+        }
+    );
+
+    let list = parse_args(args(&["orch", "worker-list", "--run", "run_1"])).expect("worker-list");
+    assert_eq!(
+        list.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_LIST,
+            params: json!({ "runId": "run_1" }),
+            timeout_ms: None,
+        }
+    );
+
+    let show =
+        parse_args(args(&["orch", "worker-show", "--dispatch", "dsp_1"])).expect("worker-show");
+    assert_eq!(
+        show.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_SHOW,
+            params: json!({ "dispatchId": "dsp_1" }),
+            timeout_ms: None,
+        }
+    );
+
+    let read = parse_args(args(&[
+        "orch",
+        "worker-read",
+        "--dispatch",
+        "dsp_1",
+        "--lines",
+        "120",
+    ]))
+    .expect("worker-read");
+    assert_eq!(
+        read.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_READ,
+            params: json!({ "dispatchId": "dsp_1", "lines": 120 }),
+            timeout_ms: None,
+        }
+    );
+
+    let stop = parse_args(args(&[
+        "orch",
+        "worker-stop",
+        "--dispatch",
+        "dsp_1",
+        "--reason",
+        "superseded",
+    ]))
+    .expect("worker-stop");
+    assert_eq!(
+        stop.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_STOP,
+            params: json!({ "dispatchId": "dsp_1", "reason": "superseded" }),
+            timeout_ms: Some(15_000),
+        }
+    );
+
+    let release = parse_args(args(&["orch", "worker-release", "--dispatch", "dsp_1"]))
+        .expect("worker-release");
+    assert_eq!(
+        release.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_RELEASE,
+            params: json!({ "dispatchId": "dsp_1" }),
+            timeout_ms: Some(15_000),
+        }
+    );
+}
+
+#[test]
+fn orch_parses_messaging_and_completion_subcommands() {
+    use terax_control_protocol::{
+        METHOD_ORCH_MESSAGE_CHECK, METHOD_ORCH_MESSAGE_REPLY, METHOD_ORCH_MESSAGE_SEND,
+        METHOD_ORCH_WORKER_DONE,
+    };
+
+    let send = parse_args(args(&[
+        "orch",
+        "send",
+        "--run",
+        "run_1",
+        "--to",
+        "dsp_1",
+        "--type",
+        "note",
+        "--body",
+        "Rebase first",
+        "--reply-to",
+        "msg_0",
+    ]))
+    .expect("send");
+    assert_eq!(
+        send.action,
+        Action::Request {
+            method: METHOD_ORCH_MESSAGE_SEND,
+            params: json!({
+                "runId": "run_1",
+                "to": "dsp_1",
+                "type": "note",
+                "body": "Rebase first",
+                "replyTo": "msg_0",
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let check_now = parse_args(args(&[
+        "orch",
+        "check",
+        "--ack",
+        "del_1",
+        "--types",
+        "question,worker_done",
+        "--run",
+        "run_1",
+    ]))
+    .expect("check now");
+    assert_eq!(
+        check_now.action,
+        Action::Request {
+            method: METHOD_ORCH_MESSAGE_CHECK,
+            params: json!({
+                "runId": "run_1",
+                "dispatchId": Value::Null,
+                "ack": "del_1",
+                "types": ["question", "worker_done"],
+                "wait": false,
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let check_wait = parse_args(args(&[
+        "orch",
+        "check",
+        "--wait",
+        "--types",
+        "worker_done",
+        "--timeout-ms",
+        "600000",
+        "--ack",
+        "del_1",
+        "--dispatch",
+        "dsp_1",
+    ]))
+    .expect("check wait");
+    assert_eq!(
+        check_wait.action,
+        Action::OrchWait(orch::OrchWaitAction::Check {
+            run_id: None,
+            dispatch_id: Some("dsp_1".into()),
+            ack: Some("del_1".into()),
+            types: vec!["worker_done".into()],
+            total_timeout_ms: 600_000,
+        })
+    );
+
+    let ask_body = parse_args(args(&[
+        "orch",
+        "ask",
+        "--body",
+        "Keep API backwards-compatible?",
+        "--timeout-ms",
+        "1200000",
+    ]))
+    .expect("ask body");
+    assert_eq!(
+        ask_body.action,
+        Action::OrchWait(orch::OrchWaitAction::Ask {
+            run_id: None,
+            dispatch_id: None,
+            body: Some("Keep API backwards-compatible?".into()),
+            resume_message_id: None,
+            total_timeout_ms: 1_200_000,
+        })
+    );
+
+    let ask_resume = parse_args(args(&[
+        "orch",
+        "ask",
+        "--resume",
+        "msg_q1",
+        "--dispatch",
+        "dsp_1",
+    ]))
+    .expect("ask resume");
+    assert_eq!(
+        ask_resume.action,
+        Action::OrchWait(orch::OrchWaitAction::Ask {
+            run_id: None,
+            dispatch_id: Some("dsp_1".into()),
+            body: None,
+            resume_message_id: Some("msg_q1".into()),
+            total_timeout_ms: 30_000,
+        })
+    );
+
+    let reply = parse_args(args(&[
+        "orch",
+        "reply",
+        "--id",
+        "msg_q1",
+        "--body",
+        "Yes, keep compatibility",
+    ]))
+    .expect("reply");
+    assert_eq!(
+        reply.action,
+        Action::Request {
+            method: METHOD_ORCH_MESSAGE_REPLY,
+            params: json!({
+                "messageId": "msg_q1",
+                "body": "Yes, keep compatibility",
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let done = parse_args(args(&[
+        "orch",
+        "worker-done",
+        "--task",
+        "task_1",
+        "--dispatch",
+        "dsp_1",
+        "--outcome",
+        "succeeded",
+        "--summary",
+        "Added CLI and tests.",
+        "--files-modified",
+        "src/lib.rs, src/orch.rs",
+        "--files-modified",
+        "src/orch.rs",
+        "--report-path",
+        "docs/report.md",
+    ]))
+    .expect("worker-done");
+    assert_eq!(
+        done.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_DONE,
+            params: json!({
+                "taskId": "task_1",
+                "dispatchId": "dsp_1",
+                "outcome": "succeeded",
+                "summary": "Added CLI and tests.",
+                "filesModified": ["src/lib.rs", "src/orch.rs"],
+                "reportPath": "docs/report.md",
+            }),
+            timeout_ms: None,
+        }
+    );
+}
+
+#[test]
+fn orch_rejects_invalid_combinations_and_bounds() {
+    let cases: Vec<(&[&str], &str)> = vec![
+        (&["orch", "nope"], "unsupported_command"),
+        (&["orch", "worker-start", "--agent", "claude"], "usage"),
+        (
+            &["orch", "worker-start", "--spec", "a", "--task", "t1", "--agent", "claude"],
+            "usage",
+        ),
+        (
+            &["orch", "worker-start", "--task", "t1", "--title", "x", "--agent", "claude"],
+            "usage",
+        ),
+        (&["orch", "worker-start", "--spec", "a"], "usage"),
+        (
+            &[
+                "orch",
+                "worker-start",
+                "--spec",
+                "a",
+                "--agent",
+                "claude",
+                "--command",
+                "zsh",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "orch",
+                "worker-start",
+                "--spec",
+                "a",
+                "--agent",
+                "claude",
+                "--worktree",
+                "new:foo",
+                "--space",
+                "sp-1",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "orch",
+                "worker-start",
+                "--spec",
+                "a",
+                "--agent",
+                "claude",
+                "--worktree",
+                "bogus",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "orch",
+                "worker-start",
+                "--spec",
+                "a",
+                "--agent",
+                "claude",
+                "--wait-ready-ms",
+                "30001",
+            ],
+            "usage",
+        ),
+        (&["orch", "check", "--timeout-ms", "1000"], "usage"),
+        (&["orch", "check", "--wait", "--timeout-ms", "0"], "usage"),
+        (&["orch", "check", "--wait", "--timeout-ms", "3600001"], "usage"),
+        (&["orch", "check", "--types", "bad_type"], "usage"),
+        (&["orch", "ask"], "usage"),
+        (&["orch", "ask", "--body", "hi", "--resume", "m1"], "usage"),
+        (&["orch", "ask", "--body", "hi", "--timeout-ms", "3600001"], "usage"),
+        (
+            &[
+                "orch",
+                "worker-done",
+                "--task",
+                "t1",
+                "--dispatch",
+                "d1",
+                "--outcome",
+                "pending",
+                "--summary",
+                "no",
+            ],
+            "usage",
+        ),
+        (&["orch", "worker-read", "--dispatch", "d1", "--lines", "0"], "usage"),
+        (&["orch", "worker-read", "--dispatch", "d1", "--lines", "2001"], "usage"),
+    ];
+
+    for (argv, expected_code) in cases {
+        let err = parse_args(args(argv)).expect_err(&format!("should fail: {argv:?}"));
+        assert_eq!(err.code, expected_code, "argv={argv:?}");
+        assert_eq!(err.exit, EXIT_USAGE, "argv={argv:?}");
+    }
+}
+
+fn spawn_mock_orch_server(
+    responses: Vec<Box<dyn FnOnce(ControlRequest) -> ControlResponse + Send>>,
+) -> (String, thread::JoinHandle<Vec<ControlRequest>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock orch listener");
+    let addr = listener.local_addr().expect("mock local_addr").to_string();
+    let handle = thread::spawn(move || {
+        let mut received = Vec::with_capacity(responses.len());
+        for handler in responses {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .expect("read control request");
+            let req: ControlRequest = serde_json::from_str(&line).expect("parse control request");
+            let resp = handler(req.clone());
+            received.push(req);
+            let mut bytes = serde_json::to_vec(&resp).expect("encode response");
+            bytes.push(b'\n');
+            stream.write_all(&bytes).expect("write response");
+        }
+        received
+    });
+    (addr, handle)
+}
+
+fn mock_descriptor(addr: String) -> ControlDescriptor {
+    ControlDescriptor {
+        protocol: PROTOCOL_VERSION,
+        address: addr,
+        token: "b".repeat(64),
+        pid: std::process::id(),
+        app_version: "test".into(),
+    }
+}
+
+#[test]
+fn orch_check_wait_slices_and_sends_ack_only_once() {
+    use terax_control_protocol::METHOD_ORCH_MESSAGE_CHECK;
+
+    let (addr, server) = spawn_mock_orch_server(vec![
+        Box::new(|req| {
+            assert_eq!(req.method, METHOD_ORCH_MESSAGE_CHECK);
+            assert_eq!(req.caller.pane_id, Some(4));
+            assert_eq!(req.params["ack"], "del_1");
+            assert_eq!(req.params["wait"], true);
+            assert_eq!(req.params["timeoutMs"], 25);
+            ControlResponse::success(
+                req.id,
+                json!({ "deliveryId": Value::Null, "messages": [], "timedOut": true }),
+            )
+        }),
+        Box::new(|req| {
+            assert!(req.params["ack"].is_null());
+            assert_eq!(req.params["wait"], true);
+            assert_eq!(req.params["timeoutMs"], 25);
+            ControlResponse::success(
+                req.id,
+                json!({ "deliveryId": Value::Null, "messages": [], "timedOut": true }),
+            )
+        }),
+        Box::new(|req| {
+            assert!(req.params["ack"].is_null());
+            assert_eq!(req.params["types"], json!(["worker_done"]));
+            ControlResponse::success(
+                req.id,
+                json!({
+                    "deliveryId": "del_2",
+                    "messages": [{ "id": "msg_1", "msgType": "worker_done", "body": "ok" }],
+                    "timedOut": false
+                }),
+            )
+        }),
+    ]);
+
+    let descriptor = mock_descriptor(addr);
+    let action = orch::OrchWaitAction::Check {
+        run_id: Some("run_1".into()),
+        dispatch_id: None,
+        ack: Some("del_1".into()),
+        types: vec!["worker_done".into()],
+        total_timeout_ms: 75,
+    };
+
+    let (_id, method, result) =
+        orch::run_orch_wait(&action, &descriptor, Some(4), 25).expect("sliced check succeeds");
+    let requests = server.join().expect("join mock server");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(method, METHOD_ORCH_MESSAGE_CHECK);
+    assert_eq!(result["deliveryId"], "del_2");
+    assert_eq!(result["messages"][0]["id"], "msg_1");
+}
+
+#[test]
+fn orch_ask_slices_and_preserves_resume_message_id() {
+    use terax_control_protocol::METHOD_ORCH_MESSAGE_ASK;
+
+    let (addr, server) = spawn_mock_orch_server(vec![
+        Box::new(|req| {
+            assert_eq!(req.method, METHOD_ORCH_MESSAGE_ASK);
+            assert_eq!(req.params["body"], "Proceed?");
+            assert!(req.params["resumeMessageId"].is_null());
+            assert_eq!(req.params["timeoutMs"], 25);
+            ControlResponse::success(
+                req.id,
+                json!({ "status": "pending", "messageId": "msg_q1", "reply": Value::Null }),
+            )
+        }),
+        Box::new(|req| {
+            assert!(req.params["body"].is_null());
+            assert_eq!(req.params["resumeMessageId"], "msg_q1");
+            assert_eq!(req.params["timeoutMs"], 25);
+            ControlResponse::success(
+                req.id,
+                json!({ "status": "pending", "messageId": "msg_q1", "reply": Value::Null }),
+            )
+        }),
+        Box::new(|req| {
+            assert!(req.params["body"].is_null());
+            assert_eq!(req.params["resumeMessageId"], "msg_q1");
+            ControlResponse::success(
+                req.id,
+                json!({
+                    "status": "answered",
+                    "messageId": "msg_q1",
+                    "reply": { "id": "msg_r1", "senderRole": "coordinator", "body": "Yes" }
+                }),
+            )
+        }),
+    ]);
+
+    let descriptor = mock_descriptor(addr);
+    let action = orch::OrchWaitAction::Ask {
+        run_id: None,
+        dispatch_id: Some("dsp_1".into()),
+        body: Some("Proceed?".into()),
+        resume_message_id: None,
+        total_timeout_ms: 75,
+    };
+
+    let (_id, method, result) =
+        orch::run_orch_wait(&action, &descriptor, Some(7), 25).expect("sliced ask succeeds");
+    let requests = server.join().expect("join mock server");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(method, METHOD_ORCH_MESSAGE_ASK);
+    assert_eq!(result["status"], "answered");
+    assert_eq!(result["reply"]["body"], "Yes");
+}
+
+#[test]
+fn orch_wait_stops_at_total_timeout_and_propagates_server_errors() {
+    use terax_control_protocol::{METHOD_ORCH_MESSAGE_ASK, METHOD_ORCH_MESSAGE_CHECK};
+
+    let (addr, server) = spawn_mock_orch_server(vec![
+        Box::new(|req| {
+            ControlResponse::success(
+                req.id,
+                json!({ "deliveryId": Value::Null, "messages": [], "timedOut": true }),
+            )
+        }),
+        Box::new(|req| {
+            ControlResponse::success(
+                req.id,
+                json!({ "deliveryId": Value::Null, "messages": [], "timedOut": true }),
+            )
+        }),
+    ]);
+    let descriptor = mock_descriptor(addr);
+    let action = orch::OrchWaitAction::Check {
+        run_id: Some("run_1".into()),
+        dispatch_id: None,
+        ack: None,
+        types: vec![],
+        total_timeout_ms: 50,
+    };
+    let (_id, method, result) =
+        orch::run_orch_wait(&action, &descriptor, None, 25).expect("timeout returns cleanly");
+    assert_eq!(server.join().unwrap().len(), 2);
+    assert_eq!(method, METHOD_ORCH_MESSAGE_CHECK);
+    assert_eq!(result["timedOut"], true);
+
+    let (addr_err, server_err) = spawn_mock_orch_server(vec![Box::new(|req| {
+        ControlResponse::failure(req.id, "too_many_waiters", "waiter limit reached")
+    })]);
+    let descriptor_err = mock_descriptor(addr_err);
+    let ask_action = orch::OrchWaitAction::Ask {
+        run_id: None,
+        dispatch_id: Some("dsp_1".into()),
+        body: Some("blocked?".into()),
+        resume_message_id: None,
+        total_timeout_ms: 75,
+    };
+    let err = orch::run_orch_wait(&ask_action, &descriptor_err, None, 25)
+        .expect_err("server error must abort wait immediately");
+    assert_eq!(server_err.join().unwrap().len(), 1);
+    assert_eq!(err.code, "too_many_waiters");
+    assert_eq!(err.exit, EXIT_REQUEST);
+
+    let (addr_pending, server_pending) = spawn_mock_orch_server(vec![
+        Box::new(|req| {
+            assert_eq!(req.params["body"], "blocked?");
+            assert!(req.params["resumeMessageId"].is_null());
+            ControlResponse::success(
+                req.id,
+                json!({ "status": "pending", "messageId": "msg_q9", "reply": Value::Null }),
+            )
+        }),
+        Box::new(|req| {
+            assert!(req.params["body"].is_null());
+            assert_eq!(req.params["resumeMessageId"], "msg_q9");
+            ControlResponse::success(
+                req.id,
+                json!({ "status": "pending", "messageId": "msg_q9", "reply": Value::Null }),
+            )
+        }),
+    ]);
+    let descriptor_pending = mock_descriptor(addr_pending);
+    let ask_pending_action = orch::OrchWaitAction::Ask {
+        run_id: None,
+        dispatch_id: Some("dsp_1".into()),
+        body: Some("blocked?".into()),
+        resume_message_id: None,
+        total_timeout_ms: 50,
+    };
+    let (_id, method, res_pending) = orch::run_orch_wait(&ask_pending_action, &descriptor_pending, None, 25)
+        .expect("pending returns");
+    assert_eq!(server_pending.join().unwrap().len(), 2);
+    assert_eq!(method, METHOD_ORCH_MESSAGE_ASK);
+    assert_eq!(res_pending["status"], "pending");
+    assert_eq!(res_pending["messageId"], "msg_q9");
+}
+
+#[test]
+fn orch_help_and_human_output_formatters_work() {
+    use terax_control_protocol::*;
+
+    for argv in [
+        &["orch", "--help"][..],
+        &["orchestration", "-h"][..],
+        &["orch", "worker-start", "--help"][..],
+    ] {
+        let cfg = parse_args(args(argv)).expect("parse help");
+        assert_eq!(cfg.action, Action::Help);
+    }
+
+    let orch_methods = [
+        METHOD_ORCH_RUN_CREATE,
+        METHOD_ORCH_RUN_LIST,
+        METHOD_ORCH_RUN_SHOW,
+        METHOD_ORCH_RUN_CLOSE,
+        METHOD_ORCH_TASK_CREATE,
+        METHOD_ORCH_TASK_LIST,
+        METHOD_ORCH_TASK_UPDATE,
+        METHOD_ORCH_WORKER_START,
+        METHOD_ORCH_WORKER_LIST,
+        METHOD_ORCH_WORKER_SHOW,
+        METHOD_ORCH_WORKER_READ,
+        METHOD_ORCH_WORKER_STOP,
+        METHOD_ORCH_WORKER_RELEASE,
+        METHOD_ORCH_MESSAGE_SEND,
+        METHOD_ORCH_MESSAGE_CHECK,
+        METHOD_ORCH_MESSAGE_ASK,
+        METHOD_ORCH_MESSAGE_REPLY,
+        METHOD_ORCH_WORKER_DONE,
+    ];
+    for method in orch_methods {
+        assert!(
+            orch::print_orch_result(method, &json!({})),
+            "expected formatter coverage for {method}"
+        );
+    }
+    assert!(!orch::print_orch_result(METHOD_PING, &json!({})));
+}

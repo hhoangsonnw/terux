@@ -2,10 +2,10 @@
 name: terux-cli
 description: >-
   Operate Terux projects, git worktrees, workspace spaces, interactive terminal panes,
-  and embedded browser tabs or web artifacts via the `terux` CLI. Use inside any
-  agent session running in Terux when listing workspaces, creating or archiving
-  worktrees, automating terminals, driving pages in the Terux browser, or previewing
-  local web artifacts.
+  embedded browser tabs or web artifacts, and multi-agent orchestration runs via the
+  `terux` CLI. Use inside any agent session running in Terux when listing workspaces,
+  creating or archiving worktrees, automating terminals, driving pages in the Terux
+  browser, previewing local web artifacts, or coordinating/executing `terux orch` tasks.
 ---
 
 # Terux CLI (`terux`)
@@ -120,3 +120,82 @@ terux skill uninstall [--agent <name>]... [--all] [--dir <path>] [--dry-run] [--
 ```
 
 Supported `--agent` IDs: `agents`, `claude`, `codex`, `gemini`, `opencode`, `cursor`, `qwen`.
+
+## 6. Multi-Agent Orchestration (`terux orch`)
+
+Primary subcommand is `terux orchestration` with alias `terux orch`. Every command
+supports `--json`. Long waits (`check --wait`, `ask`) accept `--timeout-ms` up to
+`3600000` (1 hour) and slice requests in 240 s chunks automatically on the client.
+
+### Role Classification
+
+- **Coordinator:** The user asks to orchestrate, coordinate, supervise multiple workers,
+  track a task DAG, or collect worker completions/questions. Own the run lifecycle: create
+  tasks, start workers, wait on `check --wait`, reply to questions, ack deliveries, release
+  worker panes, and close the run.
+- **Dispatched Worker:** Your session started with `[TERUX ORCHESTRATION WORKER PREAMBLE]`
+  or has `TERUX_ORCH_DISPATCH_ID` set. Work strictly inside your assigned task spec, ask the
+  coordinator when blocked, check your inbox before finishing, and report completion
+  once with `worker-done`. Do not spawn or close the parent run.
+- **Ordinary Handoff:** A single fire-and-forget task that needs no supervision or DAG
+  tracking. Use `worktree` + `terminal` (Sections 2 and 3) directly instead.
+
+### Canonical Coordinator Loop
+
+1. `terux orch run-create --objective "<goal>" --json`
+2. Create DAG tasks with `task-create` (use `--deps task_a,task_b` when gated).
+3. Spawn workers with `worker-start --task <task_id>` (or inline `--spec`).
+4. Block on incoming messages: `terux orch check --wait --timeout-ms 300000 --json`
+5. Handle each message:
+   - `question`: answer via `terux orch reply --id <message_id> --body "<answer>" --json`
+   - `worker_done`: inspect diff/tests, update task if needed, acknowledge receipt with
+     `terux orch check --ack <delivery_id> --json`, then start downstream unblocked tasks.
+   - `escalation`: decide whether to stop (`worker-stop`) or guide via `send`.
+6. After all tasks settle, release worker panes (`worker-release` preserves the git
+   worktree) and close the run (`run-close`).
+
+### Worker Obligations
+
+- Stay strictly within the assigned task specification; never fake completion.
+- If blocked on an ambiguous requirement or decision, run `terux orch ask --body "<question>" --json`.
+  If `status` is `"pending"`, resume waiting without re-sending via
+  `terux orch ask --resume <message_id> --json`.
+- Before finishing, check for late coordinator messages: `terux orch check --json`
+  (and acknowledge with `--ack <delivery_id>` if any arrived).
+- Settle your dispatch exactly once from inside your assigned Terux pane (`wrong_terminal`
+  otherwise):
+  `terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome succeeded|failed --summary "<concise summary>" [--files-modified a,b] [--report-path <path>] --json`
+
+### Task Specs and Launchers
+
+- Write self-contained specs: objective, exact file paths, constraints, and test commands.
+  Specs larger than 24 KB automatically spill to `<app_data_dir>/orchestration/prompts/<dispatch_id>.md`.
+- Supported `--agent` CLIs: `claude`, `codex`, `gemini`, `opencode`, `qwen`, `cursor-agent`
+  (requires the CLI binary on `PATH` and POSIX `zsh`/`bash`). Pass `--command "<cmd>"` for
+  custom or non-interactive workers.
+
+### Command Reference
+
+```bash
+terux orch run-create --objective <text> [--json]
+terux orch run-list [--status <open|closed>] [--json]
+terux orch run-show [--run <run_id>] [--json]
+terux orch run-close --run <run_id> [--json]
+
+terux orch task-create --title <title> --spec <text> [--deps <id,id>] [--run <run_id>] [--json]
+terux orch task-list [--run <run_id>] [--status <status>] [--json]
+terux orch task-update --task <task_id> --status <status> [--note <text>] [--json]
+
+terux orch worker-start (--spec <text> | --task <task_id>) [--title <title>] [--worktree <new:<name>|current>] [--project <id|name|path>] [--base <ref>] [--space <space_id>] (--agent <name> | --command <cmd>) [--run <run_id>] [--no-focus] [--wait-ready-ms <ms>] [--json]
+terux orch worker-list [--run <run_id>] [--json]
+terux orch worker-show --dispatch <dispatch_id> [--json]
+terux orch worker-read --dispatch <dispatch_id> [--lines <n>] [--json]
+terux orch worker-stop --dispatch <dispatch_id> [--reason <text>] [--json]
+terux orch worker-release --dispatch <dispatch_id> [--json]
+
+terux orch send --to <coordinator|dispatch_id> --type <note|question|reply|escalation|worker_done> --body <text> [--reply-to <message_id>] [--run <run_id>] [--json]
+terux orch check [--wait] [--types <a,b>] [--timeout-ms <n>] [--ack <delivery_id>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]
+terux orch ask (--body <text> | --resume <message_id>) [--timeout-ms <n>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]
+terux orch reply --id <message_id> --body <text> [--json]
+terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome <succeeded|failed> --summary <text> [--files-modified <a,b>] [--report-path <path>] [--json]
+```

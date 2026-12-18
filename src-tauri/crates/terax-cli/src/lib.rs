@@ -22,19 +22,20 @@ use terax_control_protocol::{
 };
 
 pub mod hook;
+mod orch;
 mod skill;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(7);
-const GIT_TIMEOUT_MS: u64 = 60_000;
-const EXIT_USAGE: u8 = 2;
+pub(crate) const GIT_TIMEOUT_MS: u64 = 60_000;
+pub(crate) const EXIT_USAGE: u8 = 2;
 const EXIT_UNAVAILABLE: u8 = 3;
-const EXIT_PROTOCOL: u8 = 4;
-const EXIT_REQUEST: u8 = 5;
+pub(crate) const EXIT_PROTOCOL: u8 = 4;
+pub(crate) const EXIT_REQUEST: u8 = 5;
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, PartialEq)]
-enum Action {
+pub(crate) enum Action {
     Help,
     Version,
     Skill(skill::SkillCommand),
@@ -43,6 +44,7 @@ enum Action {
         params: Value,
         timeout_ms: Option<u64>,
     },
+    OrchWait(orch::OrchWaitAction),
 }
 
 #[derive(Debug, PartialEq)]
@@ -52,7 +54,7 @@ struct Config {
 }
 
 #[derive(Debug)]
-struct CliError {
+pub(crate) struct CliError {
     id: Option<String>,
     code: String,
     message: String,
@@ -76,12 +78,12 @@ impl CliError {
 }
 
 #[derive(Clone, Copy)]
-struct Timeouts {
-    connect: Duration,
-    io: Duration,
+pub(crate) struct Timeouts {
+    pub(crate) connect: Duration,
+    pub(crate) io: Duration,
 }
 
-const DEFAULT_TIMEOUTS: Timeouts = Timeouts {
+pub(crate) const DEFAULT_TIMEOUTS: Timeouts = Timeouts {
     connect: CONNECT_TIMEOUT,
     io: IO_TIMEOUT,
 };
@@ -192,6 +194,20 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
             print_result(&response.id, method, result, config.json);
             Ok(())
         }
+        Action::OrchWait(wait_action) => {
+            let endpoint = load_endpoint()?;
+            let caller = env::var("TERAX_PANE_ID")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok());
+            let (id, method, result) = orch::run_orch_wait(
+                &wait_action,
+                &endpoint,
+                caller,
+                orch::MAX_SERVER_SLICE_MS,
+            )?;
+            print_result(&id, method, result, config.json);
+            Ok(())
+        }
     }
 }
 
@@ -219,6 +235,7 @@ fn parse_args(mut args: Vec<OsString>) -> Result<Config, CliError> {
         Some("terminal") => parse_terminal(args)?,
         Some("browser") => parse_browser(args)?,
         Some("skill") => parse_skill(args)?,
+        Some("orchestration" | "orch") => orch::parse_orch(args)?,
         Some("--") => {
             args.insert(0, command);
             parse_open(args)?
@@ -273,7 +290,7 @@ fn request_without_params(args: Vec<OsString>, method: &'static str) -> Result<A
     )
 }
 
-fn take_flag_value(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, CliError> {
+pub(crate) fn take_flag_value(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, CliError> {
     *index += 1;
     let raw = args
         .get(*index)
@@ -283,7 +300,7 @@ fn take_flag_value(args: &[OsString], index: &mut usize, flag: &str) -> Result<S
     Ok(raw.to_owned())
 }
 
-fn take_subcommand(args: &mut Vec<OsString>, group: &str) -> Result<String, CliError> {
+pub(crate) fn take_subcommand(args: &mut Vec<OsString>, group: &str) -> Result<String, CliError> {
     if args.is_empty() || matches!(args[0].to_str(), Some("help" | "--help" | "-h")) {
         return Ok("--help".to_owned());
     }
@@ -1558,7 +1575,7 @@ fn parse_open(args: Vec<OsString>) -> Result<Action, CliError> {
     })
 }
 
-fn usage_error(message: impl Into<String>) -> CliError {
+pub(crate) fn usage_error(message: impl Into<String>) -> CliError {
     CliError::new("usage", message, EXIT_USAGE)
 }
 
@@ -1681,7 +1698,7 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
-fn send_request(
+pub(crate) fn send_request(
     address: &str,
     request: &ControlRequest,
     timeouts: Timeouts,
@@ -1783,7 +1800,7 @@ fn io_error(error: std::io::Error) -> CliError {
     )
 }
 
-fn request_id() -> String {
+pub(crate) fn request_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1792,7 +1809,7 @@ fn request_id() -> String {
     format!("{}-{nanos}-{sequence}", std::process::id())
 }
 
-fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
+pub(crate) fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
@@ -2245,7 +2262,11 @@ fn print_result(id: &str, method: &str, result: Value, as_json: bool) {
                 );
             }
         }
-        _ => println!("{result}"),
+        other => {
+            if !orch::print_orch_result(other, &result) {
+                println!("{result}");
+            }
+        }
     }
 }
 
@@ -2283,6 +2304,24 @@ Usage:\n\
   {bin} browser wait --for <load|selector|text|url> [--selector <css>] [--text <substr>] [--url <substr>] [--timeout-ms <ms>] [--tab <id>] [--subtab <id>] [--json]\n\
   {bin} browser screenshot [--out <path>] [--format <png|jpeg>] [--max-width <px>] [--base64] [--tab <id>] [--subtab <id>] [--json]\n\
   {bin} browser close [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} orch run-create --objective <text> [--json]\n\
+  {bin} orch run-list [--status <open|closed>] [--json]\n\
+  {bin} orch run-show [--run <run_id>] [--json]\n\
+  {bin} orch run-close --run <run_id> [--json]\n\
+  {bin} orch task-create --title <title> --spec <text> [--deps <id,id>] [--run <run_id>] [--json]\n\
+  {bin} orch task-list [--run <run_id>] [--status <status>] [--json]\n\
+  {bin} orch task-update --task <task_id> --status <status> [--note <text>] [--json]\n\
+  {bin} orch worker-start (--spec <text> | --task <task_id>) [--title <title>] [--worktree <new:<name>|current>] [--project <id|name|path>] [--base <ref>] [--space <space_id>] (--agent <name> | --command <cmd>) [--run <run_id>] [--no-focus] [--wait-ready-ms <ms>] [--json]\n\
+  {bin} orch worker-list [--run <run_id>] [--json]\n\
+  {bin} orch worker-show --dispatch <dispatch_id> [--json]\n\
+  {bin} orch worker-read --dispatch <dispatch_id> [--lines <n>] [--json]\n\
+  {bin} orch worker-stop --dispatch <dispatch_id> [--reason <text>] [--json]\n\
+  {bin} orch worker-release --dispatch <dispatch_id> [--json]\n\
+  {bin} orch send --to <coordinator|dispatch_id> --type <type> --body <text> [--reply-to <message_id>] [--run <run_id>] [--json]\n\
+  {bin} orch check [--wait] [--types <a,b>] [--timeout-ms <n>] [--ack <delivery_id>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]\n\
+  {bin} orch ask (--body <text> | --resume <message_id>) [--timeout-ms <n>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]\n\
+  {bin} orch reply --id <message_id> --body <text> [--json]\n\
+  {bin} orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome <succeeded|failed> --summary <text> [--files-modified <a,b>] [--report-path <path>] [--json]\n\
   {bin} skill show [--json]\n\
   {bin} skill status [--agent <name>]... [--json]\n\
   {bin} skill install [--agent <name>]... [--all] [--dir <path>] [--dry-run] [--force] [--json]\n\
