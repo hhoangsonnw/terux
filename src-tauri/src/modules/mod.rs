@@ -9,6 +9,7 @@ pub mod ai_sessions;
 pub mod app_menu;
 #[cfg(feature = "bench")]
 pub mod bench;
+pub mod browser;
 pub mod control;
 pub mod explorer;
 pub mod fs;

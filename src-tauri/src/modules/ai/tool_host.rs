@@ -701,7 +701,7 @@ impl ToolHost for NativeToolHost {
                 HostRequest::TerminalOutput => self.terminal_tail(None).await,
                 HostRequest::Preview { url } => {
                     match self
-                        .open_tab(OpenTab::Preview { url: url.clone() }, cancel)
+                        .open_tab(OpenTab::Browser { url: url.clone() }, cancel)
                         .await
                     {
                         Ok(_) => Ok(json!({"ok":true,"url":url})),

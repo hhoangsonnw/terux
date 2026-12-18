@@ -51,6 +51,26 @@ fn legacy_fixtures_restore_without_format_loss() {
                 space[key] = json!(space[key].as_f64().unwrap());
             }
         }
+        let ids: Vec<String> = expected["spaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str().map(str::to_owned))
+            .collect();
+        for id in ids {
+            let state_key = format!("state:{id}");
+            if let Some(tabs) = expected
+                .get_mut(&state_key)
+                .and_then(|s| s.get_mut("tabs"))
+                .and_then(Value::as_array_mut)
+            {
+                for tab in tabs {
+                    if tab.get("kind").and_then(Value::as_str) == Some("preview") {
+                        tab["kind"] = json!("browser");
+                    }
+                }
+            }
+        }
         assert_eq!(disk_value(&workspace), expected);
         boot_workspace(&mut workspace, BootOptions::default()).unwrap();
         for space in &workspace.spaces {
@@ -521,5 +541,22 @@ fn project_id_round_trips_through_persistence() {
     assert_eq!(
         restored.spaces[0].meta.project_id.as_deref(),
         Some("p-1234abcd")
+    );
+}
+
+#[test]
+fn legacy_preview_tab_migrates_to_browser_tab_and_saves_as_browser() {
+    let workspace = load_workspace(V090).unwrap();
+    let migrated = &workspace.spaces[0].tabs[3];
+    assert_eq!(migrated.title, "localhost:5173");
+    assert!(matches!(
+        &migrated.kind,
+        TabKind::Browser { url } if url == "http://localhost:5173/docs"
+    ));
+    let disk = disk_value(&workspace);
+    assert_eq!(disk["state:default"]["tabs"][3]["kind"], "browser");
+    assert_eq!(
+        disk["state:default"]["tabs"][3]["url"],
+        "http://localhost:5173/docs"
     );
 }

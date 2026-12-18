@@ -490,6 +490,14 @@ pub(crate) async fn workspace_switch_environment(
                     .state::<workspace::WorkspaceRegistry>()
                     .authorize(workspace::resolve_path(&home, &env));
             }
+            let live_tabs: std::collections::HashSet<TabId> = s
+                .model
+                .spaces()
+                .iter()
+                .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
+                .collect();
+            app.state::<crate::modules::browser::BrowserState>()
+                .retain_tabs(&app, &live_tabs);
             let ids = s
                 .model
                 .spaces()
@@ -585,7 +593,18 @@ pub(crate) async fn workspace_close(
                     ptys.pane_has_process("main", leaf)
                 })
                 .map_err(|e| format!("{e:?}"))?;
-            if !result.close_window {
+            if result.close_window {
+                app.state::<crate::modules::browser::BrowserState>()
+                    .close_all(&app);
+            } else {
+                let live_tabs: std::collections::HashSet<TabId> = s
+                    .model
+                    .spaces()
+                    .iter()
+                    .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
+                    .collect();
+                app.state::<crate::modules::browser::BrowserState>()
+                    .retain_tabs(&app, &live_tabs);
                 s.publish(&app.state::<StateStream>(), &result.affected_space_ids);
                 service.changed(s);
             }

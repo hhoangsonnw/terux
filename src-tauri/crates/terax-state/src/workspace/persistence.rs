@@ -59,6 +59,10 @@ enum DiskTab {
     Editor {
         path: String,
     },
+    Browser {
+        url: String,
+    },
+    // Legacy v0.9 preview tabs migrate to `Browser` on load.
     Preview {
         url: String,
     },
@@ -337,7 +341,9 @@ fn hydrate_tab(workspace: &mut Workspace, tab: DiskTab) -> Result<Tab, Workspace
                 override_language: None,
             },
         ),
-        DiskTab::Preview { url } => (super::title_from_url(&url), TabKind::Preview { url }),
+        DiskTab::Browser { url } | DiskTab::Preview { url } => {
+            (super::title_from_url(&url), TabKind::Browser { url })
+        }
         DiskTab::Markdown { path } => (
             super::basename(&path).to_owned(),
             TabKind::Markdown {
@@ -357,7 +363,7 @@ fn hydrate_tab(workspace: &mut Workspace, tab: DiskTab) -> Result<Tab, Workspace
 fn is_persisted(tab: &Tab) -> bool {
     match &tab.kind {
         TabKind::Terminal(terminal) => !terminal.private,
-        TabKind::Editor { .. } | TabKind::Preview { .. } | TabKind::Markdown { .. } => true,
+        TabKind::Editor { .. } | TabKind::Browser { .. } | TabKind::Markdown { .. } => true,
         _ => false,
     }
 }
@@ -370,7 +376,7 @@ fn write_tab(tab: &Tab) -> Option<DiskTab> {
             custom_title: terminal.custom_title.clone(),
         }),
         TabKind::Editor { path, .. } => Some(DiskTab::Editor { path: path.clone() }),
-        TabKind::Preview { url } => Some(DiskTab::Preview { url: url.clone() }),
+        TabKind::Browser { url } => Some(DiskTab::Browser { url: url.clone() }),
         TabKind::Markdown { path, .. } => Some(DiskTab::Markdown { path: path.clone() }),
         _ => None,
     }

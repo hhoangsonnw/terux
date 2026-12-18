@@ -477,7 +477,7 @@ fn preview_rename_and_terminal_titles_follow_explicit_commands() {
     let tab_id = open(
         &mut ws,
         &space,
-        OpenTab::Preview {
+        OpenTab::Browser {
             url: "http://localhost:8080/docs".to_owned(),
         },
         true,
@@ -485,12 +485,31 @@ fn preview_rename_and_terminal_titles_follow_explicit_commands() {
     assert_eq!(tab(&ws, tab_id).title, "localhost:8080");
     apply(
         &mut ws,
-        WorkspaceCommand::SetPreviewUrl {
+        WorkspaceCommand::SetBrowserState {
             tab_id,
-            url: String::new(),
+            url: "http://localhost:8080/guide".to_owned(),
+            title: Some("  Docs Guide  ".to_owned()),
         },
     );
-    assert_eq!(tab(&ws, tab_id).title, "preview");
+    assert_eq!(tab(&ws, tab_id).title, "Docs Guide");
+    apply(
+        &mut ws,
+        WorkspaceCommand::SetBrowserState {
+            tab_id,
+            url: String::new(),
+            title: None,
+        },
+    );
+    assert_eq!(tab(&ws, tab_id).title, "Browser");
+    let artifact_id = open(
+        &mut ws,
+        &space,
+        OpenTab::Browser {
+            url: "file:///tmp/my%20report.html".to_owned(),
+        },
+        true,
+    );
+    assert_eq!(tab(&ws, artifact_id).title, "my report.html");
 }
 
 #[test]

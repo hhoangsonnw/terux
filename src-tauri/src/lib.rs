@@ -434,6 +434,18 @@ command_group!(
         modules::ssh::ssh_list_hosts,
         modules::ssh::ssh_save_host,
         modules::ssh::ssh_delete_host,
+        modules::browser::browser_navigate,
+        modules::browser::browser_open_artifact,
+        modules::browser::browser_set_bounds,
+        modules::browser::browser_back,
+        modules::browser::browser_forward,
+        modules::browser::browser_reload,
+        modules::browser::browser_stop,
+        modules::browser::browser_find,
+        modules::browser::browser_find_clear,
+        modules::browser::browser_toggle_devtools,
+        modules::browser::browser_close,
+        modules::browser::browser_state,
     ]
 );
 
@@ -678,6 +690,7 @@ pub fn run() {
         }))
         .manage(modules::workspace_state::WorkspaceService::default())
         .manage(modules::projects::ProjectsState::default())
+        .manage(modules::browser::BrowserState::default())
         .invoke_handler(move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
             if invoke.message.webview().label().starts_with("browser-") {
                 invoke
@@ -751,10 +764,18 @@ pub fn run() {
                     if let Some(state) = app.try_state::<pty::PtyState>() {
                         state.destroy_webview(&label);
                     }
+                    if label == "main" {
+                        if let Some(browser) = app.try_state::<modules::browser::BrowserState>() {
+                            browser.close_all(app);
+                        }
+                    }
                 }
                 // Servers exit on stdin EOF, but destructors are not guaranteed
                 // on process exit; kill explicitly.
                 tauri::RunEvent::Exit => {
+                    if let Some(browser) = app.try_state::<modules::browser::BrowserState>() {
+                        browser.close_all(app);
+                    }
                     #[cfg(target_os = "macos")]
                     modules::quick_terminal::macos_hotkey::uninstall();
                     if let Some(state) = app.try_state::<modules::ai::mcp::McpState>() {

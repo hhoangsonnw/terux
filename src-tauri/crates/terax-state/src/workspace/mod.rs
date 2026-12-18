@@ -94,7 +94,7 @@ pub enum TabKind {
         preview: bool,
         override_language: Option<String>,
     },
-    Preview {
+    Browser {
         url: String,
     },
     Markdown {
@@ -171,7 +171,7 @@ pub enum OpenTab {
     Markdown {
         path: String,
     },
-    Preview {
+    Browser {
         url: String,
     },
     AiDiff {
@@ -325,9 +325,11 @@ pub enum WorkspaceCommand {
         tab_id: TabId,
         rendered: bool,
     },
-    SetPreviewUrl {
+    SetBrowserState {
         tab_id: TabId,
         url: String,
+        #[serde(default)]
+        title: Option<String>,
     },
     SetAiDiffStatus {
         approval_id: String,
@@ -990,8 +992,8 @@ impl Workspace {
                     },
                 )?
             }
-            OpenTab::Preview { url } => {
-                self.make_tab(title_from_url(&url), TabKind::Preview { url })?
+            OpenTab::Browser { url } => {
+                self.make_tab(title_from_url(&url), TabKind::Browser { url })?
             }
             OpenTab::AiDiff {
                 path,
@@ -1384,7 +1386,7 @@ impl Workspace {
             }
             FocusTab { tab_id } | ReorderTabByGap { tab_id, .. } | RenameTab { tab_id, .. } |
             PinTab { tab_id } | SetEditorDirty { tab_id, .. } | SetOverrideLanguage { tab_id, .. } |
-            SetMarkdownView { tab_id, .. } | SetPreviewUrl { tab_id, .. } | UngroupTab { tab_id } =>
+            SetMarkdownView { tab_id, .. } | SetBrowserState { tab_id, .. } | UngroupTab { tab_id } =>
                 self.tab_location(*tab_id).map(id_of).into_iter().collect(),
             GroupTabs { tab_id, target_tab_id } => {
                 let mut affected: Vec<_> = self.tab_location(*tab_id).map(id_of).into_iter().collect();
@@ -1643,15 +1645,19 @@ impl Workspace {
             SetMarkdownView { tab_id, rendered } => {
                 self.tab_mut(tab_id)?.set_markdown_view(rendered)?
             }
-            SetPreviewUrl { tab_id, url } => {
+            SetBrowserState { tab_id, url, title } => {
                 let tab = self.tab_mut(tab_id)?;
-                let TabKind::Preview { url: current } = &mut tab.kind else {
+                let TabKind::Browser { url: current } = &mut tab.kind else {
                     return Err(WorkspaceError::WrongTabKind);
                 };
-                if *current != url {
-                    tab.title = title_from_url(&url);
-                    *current = url;
-                }
+                let next_title = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| title_from_url(&url));
+                tab.title = next_title;
+                *current = url;
             }
             SetAiDiffStatus {
                 approval_id,
@@ -1863,10 +1869,25 @@ pub(crate) fn basename(path: &str) -> &str {
 
 pub(crate) fn title_from_url(url: &str) -> String {
     if url.is_empty() {
-        return "preview".to_owned();
+        return "Browser".to_owned();
     }
     if let Ok(parsed) = url::Url::parse(url) {
-        if let Some(host) = parsed.host_str() {
+        if parsed.scheme() == "file" {
+            let name = parsed
+                .to_file_path()
+                .ok()
+                .and_then(|path| {
+                    path.file_name()
+                        .map(|part| part.to_string_lossy().into_owned())
+                })
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| basename(parsed.path()).to_owned());
+            if !name.is_empty() {
+                return name;
+            }
+            return "File".to_owned();
+        }
+        if let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) {
             return match parsed.port() {
                 Some(port) => format!("{host}:{port}"),
                 None => host.to_owned(),
