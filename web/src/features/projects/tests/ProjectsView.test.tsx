@@ -17,6 +17,7 @@ import {
   screen,
   within,
 } from "@solidjs/testing-library";
+import { flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { mockAgentsSignal } = vi.hoisted(() => ({
@@ -563,5 +564,209 @@ describe("ProjectsView", () => {
     expect(
       ui.queryByText("Install agent hooks for live questions and subagents"),
     ).toBeNull();
+  });
+
+  it("creates a manual worktree from the project New worktree action", async () => {
+    localStorage.setItem(
+      "terax.projects.expanded",
+      JSON.stringify([sampleProject.id]),
+    );
+    vi.spyOn(commands, "projectList").mockResolvedValue({
+      projects: [sampleProject],
+      cloneDir: "/Users/dev/Terux/Projects",
+    });
+    vi.spyOn(commands, "gitWorktreeList")
+      .mockResolvedValueOnce([mainWorktree])
+      .mockResolvedValueOnce([mainWorktree, featWorktree]);
+    vi.spyOn(commands, "taskWorktreeList")
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([activeTask]);
+    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([]);
+    vi.spyOn(commands, "orchestrationAgentTree").mockResolvedValue({
+      panes: [],
+      workers: [],
+    });
+
+    const createSpy = vi
+      .spyOn(commands, "taskWorktreeCreate")
+      .mockResolvedValue({
+        task: activeTask,
+        env: {},
+        setupScript: "",
+        copied: [],
+        shared: [],
+        skipped: [],
+        includeTruncated: false,
+      });
+
+    const ui = render(() => (
+      <ProjectsView
+        visible={true}
+        spaces={[]}
+        activeSpaceId={null}
+        onCloseSpace={vi.fn()}
+      />
+    ));
+
+    const newButton = await ui.findByRole("button", { name: "New worktree" });
+    fireEvent.click(newButton);
+    flush();
+
+    const nameInput = await ui.findByLabelText("New worktree name");
+    const baseInput = ui.getByLabelText("Base branch (optional)");
+    fireEvent.input(nameInput, { target: { value: "feat-x" } });
+    fireEvent.input(baseInput, { target: { value: "main" } });
+    flush();
+    await vi.waitFor(() => {
+      expect(
+        (ui.getByRole("button", { name: "Create" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+    });
+    fireEvent.submit(nameInput.closest("form") as HTMLFormElement);
+
+    await vi.waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        "/repos/terux",
+        { name: "feat-x", base: { kind: "branch", name: "main" } },
+        null,
+      );
+      expect(workspaceAction).toHaveBeenCalledWith({
+        kind: "createSpace",
+        name: "feat-x",
+        root: "/worktrees/feat-x",
+        env: { kind: "local" },
+        projectId: "p-1234",
+      });
+    });
+  });
+
+  it("right-clicking a worktree allows deleting non-main worktrees and never main", async () => {
+    localStorage.setItem(
+      "terax.projects.expanded",
+      JSON.stringify([sampleProject.id]),
+    );
+    vi.spyOn(commands, "projectList").mockResolvedValue({
+      projects: [sampleProject],
+      cloneDir: "/Users/dev/Terux/Projects",
+    });
+    vi.spyOn(commands, "gitWorktreeList")
+      .mockResolvedValueOnce([mainWorktree, featWorktree])
+      .mockResolvedValueOnce([mainWorktree]);
+    vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([activeTask]);
+    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([]);
+    vi.spyOn(commands, "orchestrationAgentTree").mockResolvedValue({
+      panes: [],
+      workers: [],
+    });
+
+    const removeSpy = vi
+      .spyOn(commands, "gitWorktreeRemove")
+      .mockResolvedValueOnce({
+        removed: false,
+        path: featWorktree.path,
+        branch: featWorktree.branch,
+        dirtyTotal: 1,
+        dirtyFiles: [],
+        untrackedCount: 0,
+        unmergedCommits: 0,
+        blockers: ["dirty"],
+        ignoredFiles: [],
+        ignoredTotal: 0,
+        ignoredRegenerable: 0,
+        ignoredIdentical: 0,
+        inconclusive: [],
+        lockReason: null,
+      })
+      .mockResolvedValueOnce({
+        removed: true,
+        path: featWorktree.path,
+        branch: featWorktree.branch,
+        dirtyTotal: 0,
+        dirtyFiles: [],
+        untrackedCount: 0,
+        unmergedCommits: 0,
+        blockers: [],
+        ignoredFiles: [],
+        ignoredTotal: 0,
+        ignoredRegenerable: 0,
+        ignoredIdentical: 0,
+        inconclusive: [],
+        lockReason: null,
+      });
+
+    const onCloseSpace = vi.fn();
+    const ui = render(() => (
+      <ProjectsView
+        visible={true}
+        spaces={[makeSpace("sp-feat", "/worktrees/feat-x")]}
+        activeSpaceId={null}
+        onCloseSpace={onCloseSpace}
+      />
+    ));
+
+    const mainBtn = await ui.findByRole("button", { name: /main/ });
+    fireEvent.contextMenu(mainBtn.closest(".group\\/wt") as HTMLElement);
+    flush();
+
+    const mainMenu = await screen.findByRole("menu", {
+      name: "Worktree actions for main",
+    });
+    expect(
+      within(mainMenu).getByRole("menuitem", { name: "New worktree" }),
+    ).toBeTruthy();
+    expect(
+      within(mainMenu).queryByRole("menuitem", { name: "Delete worktree" }),
+    ).toBeNull();
+    expect(
+      within(mainMenu).queryByRole("menuitem", { name: "Archive worktree" }),
+    ).toBeNull();
+
+    fireEvent.keyDown(mainMenu, { key: "Escape" });
+    flush();
+
+    const featBtn = ui.getByRole("button", { name: /task\/feat-x/ });
+    fireEvent.contextMenu(featBtn.closest(".group\\/wt") as HTMLElement);
+    flush();
+
+    const featMenu = await screen.findByRole("menu", {
+      name: "Worktree actions for feat-x",
+    });
+    fireEvent.click(
+      within(featMenu).getByRole("menuitem", { name: "Delete worktree" }),
+    );
+    flush();
+
+    const confirmDialog = await screen.findByRole("alertdialog", {
+      name: "Delete worktree feat-x?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Delete worktree" }),
+    );
+
+    const forceDialog = await screen.findByRole("alertdialog", {
+      name: /Force remove task\/feat-x\?/,
+    });
+    fireEvent.click(
+      within(forceDialog).getByRole("button", { name: "Force remove" }),
+    );
+
+    await vi.waitFor(() => {
+      expect(removeSpy).toHaveBeenNthCalledWith(
+        1,
+        "/repos/terux",
+        "/worktrees/feat-x",
+        false,
+        null,
+      );
+      expect(removeSpy).toHaveBeenNthCalledWith(
+        2,
+        "/repos/terux",
+        "/worktrees/feat-x",
+        true,
+        null,
+      );
+      expect(onCloseSpace).toHaveBeenCalledWith("sp-feat");
+    });
   });
 });

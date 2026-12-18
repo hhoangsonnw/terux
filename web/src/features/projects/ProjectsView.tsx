@@ -3,6 +3,7 @@ import {
   type OrchestrationAgentTree_Serialize,
   type ProjectView,
   type SpaceMeta_Serialize,
+  type TaskBase,
   type TaskRecord_Serialize,
   type WorktreeChangeStats_Serialize,
 } from "@/core/commands";
@@ -19,7 +20,7 @@ import { Icon } from "@/ui/Icon";
 import { InlineRename } from "@/ui/InlineRename";
 import { Input } from "@/ui/input";
 import { MenuItem } from "@/ui/menu-items";
-import { DropdownMenu } from "@/ui/menu-popup";
+import { DropdownMenu, type MenuAnchor, MenuPopup } from "@/ui/menu-popup";
 import { Spinner } from "@/ui/spinner";
 import {
   ArrowDown01Icon,
@@ -40,9 +41,11 @@ import {
   For,
   Loading,
   lazy,
+  Match,
   onCleanup,
   onSettled,
   Show,
+  Switch,
   untrack,
 } from "solid-js";
 import { AgentTreeRows } from "./AgentTreeRows";
@@ -84,6 +87,65 @@ type ForcePrompt =
       row: WorktreeRow;
       message: string;
     };
+
+type SidebarContextTarget =
+  | { kind: "project"; project: ProjectView }
+  | { kind: "worktree"; project: ProjectView; row: WorktreeRow };
+
+function contextMenuLabel(target: SidebarContextTarget | null): string {
+  if (!target) return "Actions";
+  return target.kind === "worktree"
+    ? `Worktree actions for ${target.row.task?.name ?? target.row.label}`
+    : `Project actions for ${target.project.name}`;
+}
+
+function ProjectMenuItems(props: {
+  project: ProjectView;
+  onNewWorktree(): void;
+  onRename(): void;
+  onReveal(): void;
+  onManageWorktrees(): void;
+  onRemove(): void;
+}) {
+  return (
+    <>
+      <MenuItem
+        class="rounded-xl px-2.5 py-1.5 text-xs"
+        disabled={!props.project.exists}
+        onSelect={props.onNewWorktree}
+      >
+        New worktree
+      </MenuItem>
+      <MenuItem
+        class="rounded-xl px-2.5 py-1.5 text-xs"
+        onSelect={props.onRename}
+      >
+        Rename
+      </MenuItem>
+      <MenuItem
+        class="rounded-xl px-2.5 py-1.5 text-xs"
+        disabled={!props.project.exists}
+        onSelect={props.onReveal}
+      >
+        Reveal in Finder
+      </MenuItem>
+      <MenuItem
+        class="rounded-xl px-2.5 py-1.5 text-xs"
+        disabled={!props.project.exists}
+        onSelect={props.onManageWorktrees}
+      >
+        Manage worktrees
+      </MenuItem>
+      <MenuItem
+        destructive
+        class="rounded-xl px-2.5 py-1.5 text-xs"
+        onSelect={props.onRemove}
+      >
+        Remove from Terux
+      </MenuItem>
+    </>
+  );
+}
 
 export type Props = {
   visible: boolean;
@@ -148,6 +210,11 @@ export function ProjectsView(props: Props) {
     string | null
   >(null);
   const [newWorktreeName, setNewWorktreeName] = createSignal("");
+  const [newWorktreeBase, setNewWorktreeBase] = createSignal("");
+  const [menuAnchor, setMenuAnchor] = createSignal<MenuAnchor>();
+  const [menuTarget, setMenuTarget] = createSignal<SidebarContextTarget | null>(
+    null,
+  );
   const [busyKey, setBusyKey] = createSignal<string | null>(null);
   const [cloneOpen, setCloneOpen] = createSignal(false);
   const [worktreesDialogProject, setWorktreesDialogProject] =
@@ -155,6 +222,10 @@ export function ProjectsView(props: Props) {
   const [removeConfirm, setRemoveConfirm] = createSignal<ProjectView | null>(
     null,
   );
+  const [deleteWorktreeConfirm, setDeleteWorktreeConfirm] = createSignal<{
+    project: ProjectView;
+    row: WorktreeRow;
+  } | null>(null);
   const [forcePrompt, setForcePrompt] = createSignal<ForcePrompt | null>(null);
 
   const activeRoot = createMemo(() => {
@@ -404,6 +475,42 @@ export function ProjectsView(props: Props) {
     }
   }
 
+  function parseWorktreeBase(raw: string): TaskBase {
+    const trimmed = raw.trim();
+    if (!trimmed) return { kind: "current" };
+    if (trimmed.startsWith("origin/") && trimmed.length > "origin/".length) {
+      return { kind: "origin", branch: trimmed.slice("origin/".length) };
+    }
+    return { kind: "branch", name: trimmed };
+  }
+
+  function openNewWorktreeForm(project: ProjectView) {
+    if (!project.exists) return;
+    setProjectExpanded(project.id, true);
+    if (!untrack(worktreesByProject).has(project.id)) {
+      void loadProjectWorktrees(project);
+    }
+    setNewWorktreeName("");
+    setNewWorktreeBase("");
+    setNewWorktreeProjectId(project.id);
+  }
+
+  function openSidebarContextMenu(
+    event: MouseEvent,
+    trigger: HTMLElement,
+    target: SidebarContextTarget,
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    const bounds = trigger.getBoundingClientRect();
+    const usePointer = event.clientX !== 0 || event.clientY !== 0;
+    setMenuTarget(target);
+    setMenuAnchor({
+      x: usePointer ? event.clientX : bounds.left,
+      y: usePointer ? event.clientY : bounds.bottom,
+    });
+  }
+
   async function handleCreateWorktree(project: ProjectView) {
     const trimmed = newWorktreeName().trim();
     if (!trimmed) return;
@@ -413,12 +520,13 @@ export function ProjectsView(props: Props) {
     try {
       const created = await commands.taskWorktreeCreate(
         project.root,
-        { name: trimmed, base: { kind: "current" } },
+        { name: trimmed, base: parseWorktreeBase(newWorktreeBase()) },
         null,
       );
       if (!mounted) return;
       setNewWorktreeProjectId(null);
       setNewWorktreeName("");
+      setNewWorktreeBase("");
       notifyRepositoryChanged(project.root, null);
       setProjectExpanded(project.id, true);
       await loadProjectWorktrees(project);
@@ -691,8 +799,15 @@ export function ProjectsView(props: Props) {
 
                   return (
                     <div class="flex flex-col gap-0.5">
+                      {/* biome-ignore lint/a11y/noStaticElementInteractions: Context menu covers the full project header row without nesting interactive controls. */}
                       <div
                         title={project().root}
+                        onContextMenu={(event) =>
+                          openSidebarContextMenu(event, event.currentTarget, {
+                            kind: "project",
+                            project: project(),
+                          })
+                        }
                         class={[
                           "group flex h-7 items-center gap-1 rounded-md px-1 text-xs transition-colors hover:bg-foreground/[0.045]",
                           !project().exists && "opacity-60",
@@ -756,20 +871,20 @@ export function ProjectsView(props: Props) {
                           </button>
                         </Show>
 
-                        <div class="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
+                        <div class="flex shrink-0 items-center gap-0.5">
                           <Show when={project().exists}>
                             <button
                               type="button"
                               aria-label={`New worktree in ${project().name}`}
                               title="New worktree"
                               onClick={() => {
-                                setProjectExpanded(project().id, true);
-                                setNewWorktreeName("");
-                                setNewWorktreeProjectId((curr) =>
-                                  curr === project().id ? null : project().id,
-                                );
+                                if (newWorktreeProjectId() === project().id) {
+                                  setNewWorktreeProjectId(null);
+                                } else {
+                                  openNewWorktreeForm(project());
+                                }
                               }}
-                              class="flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                              class="flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground opacity-70 transition-opacity hover:bg-accent hover:text-foreground hover:opacity-100 group-hover:opacity-100"
                             >
                               <Icon
                                 icon={PlusSignIcon}
@@ -798,7 +913,7 @@ export function ProjectsView(props: Props) {
                                 }
                                 onClick={triggerProps.toggle}
                                 onKeyDown={triggerProps.onKeyDown}
-                                class="flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                                class="flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
                               >
                                 <Icon
                                   icon={MoreHorizontalIcon}
@@ -809,41 +924,22 @@ export function ProjectsView(props: Props) {
                             )}
                           >
                             {() => (
-                              <>
-                                <MenuItem
-                                  class="rounded-xl px-2.5 py-1.5 text-xs"
-                                  onSelect={() => setRenamingId(project().id)}
-                                >
-                                  Rename
-                                </MenuItem>
-                                <MenuItem
-                                  class="rounded-xl px-2.5 py-1.5 text-xs"
-                                  disabled={!project().exists}
-                                  onSelect={() =>
-                                    void revealItemInDir(project().root).catch(
-                                      report,
-                                    )
-                                  }
-                                >
-                                  Reveal in Finder
-                                </MenuItem>
-                                <MenuItem
-                                  class="rounded-xl px-2.5 py-1.5 text-xs"
-                                  disabled={!project().exists}
-                                  onSelect={() =>
-                                    setWorktreesDialogProject(project())
-                                  }
-                                >
-                                  Manage worktrees
-                                </MenuItem>
-                                <MenuItem
-                                  destructive
-                                  class="rounded-xl px-2.5 py-1.5 text-xs"
-                                  onSelect={() => setRemoveConfirm(project())}
-                                >
-                                  Remove from Terux
-                                </MenuItem>
-                              </>
+                              <ProjectMenuItems
+                                project={project()}
+                                onNewWorktree={() =>
+                                  openNewWorktreeForm(project())
+                                }
+                                onRename={() => setRenamingId(project().id)}
+                                onReveal={() =>
+                                  void revealItemInDir(project().root).catch(
+                                    report,
+                                  )
+                                }
+                                onManageWorktrees={() =>
+                                  setWorktreesDialogProject(project())
+                                }
+                                onRemove={() => setRemoveConfirm(project())}
+                              />
                             )}
                           </DropdownMenu>
                         </div>
@@ -853,7 +949,7 @@ export function ProjectsView(props: Props) {
                         <div class="ml-1.5 flex flex-col gap-1.5 pl-1.5 pt-0.5">
                           <Show when={newWorktreeProjectId() === project().id}>
                             <form
-                              class="flex items-center gap-1 py-0.5"
+                              class="flex flex-col gap-1.5 rounded-xl border border-border/75 bg-foreground/[0.03] p-2"
                               onSubmit={(event) => {
                                 event.preventDefault();
                                 void handleCreateWorktree(project());
@@ -874,19 +970,46 @@ export function ProjectsView(props: Props) {
                                     setNewWorktreeProjectId(null);
                                   }
                                 }}
-                                class="h-6 flex-1 rounded-md px-2 text-xs"
+                                class="h-6.5 w-full rounded-md px-2 text-xs"
                               />
-                              <Button
-                                type="submit"
-                                size="sm"
-                                disabled={
-                                  !newWorktreeName().trim() ||
-                                  busyKey() === `create:${project().id}`
+                              <Input
+                                type="text"
+                                value={newWorktreeBase()}
+                                placeholder="Base branch (optional, default: current)"
+                                aria-label="Base branch (optional)"
+                                onInput={(e) =>
+                                  setNewWorktreeBase(e.currentTarget.value)
                                 }
-                                class="h-6 px-2 text-[11px]"
-                              >
-                                Create
-                              </Button>
+                                onKeyDown={(e) => {
+                                  if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setNewWorktreeProjectId(null);
+                                  }
+                                }}
+                                class="h-6.5 w-full rounded-md px-2 text-[11px]"
+                              />
+                              <div class="flex items-center justify-end gap-1.5">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => setNewWorktreeProjectId(null)}
+                                  class="h-6 px-2 text-[11px]"
+                                >
+                                  Cancel
+                                </Button>
+                                <Button
+                                  type="submit"
+                                  size="sm"
+                                  disabled={
+                                    !newWorktreeName().trim() ||
+                                    busyKey() === `create:${project().id}`
+                                  }
+                                  class="h-6 px-2 text-[11px]"
+                                >
+                                  Create
+                                </Button>
+                              </div>
                             </form>
                           </Show>
 
@@ -939,7 +1062,19 @@ export function ProjectsView(props: Props) {
                                   row().task?.name ?? row().label;
 
                                 return (
+                                  /* biome-ignore lint/a11y/noStaticElementInteractions: Context menu covers the full worktree card alongside its child buttons. */
                                   <div
+                                    onContextMenu={(event) =>
+                                      openSidebarContextMenu(
+                                        event,
+                                        event.currentTarget,
+                                        {
+                                          kind: "worktree",
+                                          project: project(),
+                                          row: row(),
+                                        },
+                                      )
+                                    }
                                     class={[
                                       "group/wt flex flex-col gap-1 rounded-xl border px-2.5 py-2 transition-colors",
                                       isActive()
@@ -1109,6 +1244,23 @@ export function ProjectsView(props: Props) {
                             </For>
 
                             <Show
+                              when={newWorktreeProjectId() !== project().id}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => openNewWorktreeForm(project())}
+                                class="flex h-6.5 w-full cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-foreground/[0.04] hover:text-foreground"
+                              >
+                                <Icon
+                                  icon={PlusSignIcon}
+                                  size={12}
+                                  strokeWidth={1.75}
+                                />
+                                <span>New worktree</span>
+                              </button>
+                            </Show>
+
+                            <Show
                               when={(worktreeState()?.archived.length ?? 0) > 0}
                             >
                               <div class="mt-1 flex flex-col gap-0.5 pt-1">
@@ -1161,6 +1313,154 @@ export function ProjectsView(props: Props) {
             </Show>
           </div>
         </Show>
+      </Show>
+
+      <MenuPopup
+        anchor={menuAnchor()}
+        label={contextMenuLabel(menuTarget())}
+        class="[--menu-content-min-width:11.5rem] rounded-2xl p-1"
+        onClose={() => setMenuAnchor(undefined)}
+        onExit={() => setMenuTarget(null)}
+      >
+        {() => (
+          <Switch>
+            <Match
+              when={(() => {
+                const target = menuTarget();
+                return target?.kind === "project" ? target : null;
+              })()}
+            >
+              {(target) => (
+                <ProjectMenuItems
+                  project={target().project}
+                  onNewWorktree={() => openNewWorktreeForm(target().project)}
+                  onRename={() => setRenamingId(target().project.id)}
+                  onReveal={() =>
+                    void revealItemInDir(target().project.root).catch(report)
+                  }
+                  onManageWorktrees={() =>
+                    setWorktreesDialogProject(target().project)
+                  }
+                  onRemove={() => setRemoveConfirm(target().project)}
+                />
+              )}
+            </Match>
+            <Match
+              when={(() => {
+                const target = menuTarget();
+                return target?.kind === "worktree" ? target : null;
+              })()}
+            >
+              {(target) => {
+                const title = () =>
+                  target().row.task?.name ?? target().row.label;
+                return (
+                  <>
+                    <MenuItem
+                      class="rounded-xl px-2.5 py-1.5 text-xs"
+                      onSelect={() =>
+                        void openWorktreeSpace(
+                          target().project.id,
+                          title(),
+                          target().row.path,
+                        ).catch(report)
+                      }
+                    >
+                      Open
+                    </MenuItem>
+                    <Show when={target().row.isMain}>
+                      <MenuItem
+                        class="rounded-xl px-2.5 py-1.5 text-xs"
+                        onSelect={() => openNewWorktreeForm(target().project)}
+                      >
+                        New worktree
+                      </MenuItem>
+                    </Show>
+                    <MenuItem
+                      class="rounded-xl px-2.5 py-1.5 text-xs"
+                      onSelect={() =>
+                        void revealItemInDir(target().row.path).catch(report)
+                      }
+                    >
+                      Reveal in Finder
+                    </MenuItem>
+                    <Show when={!target().row.isMain && target().row.task}>
+                      {(task) => (
+                        <MenuItem
+                          class="rounded-xl px-2.5 py-1.5 text-xs"
+                          onSelect={() =>
+                            void handleArchiveTask(
+                              target().project,
+                              { ...target().row, task: task() },
+                              false,
+                            )
+                          }
+                        >
+                          Archive worktree
+                        </MenuItem>
+                      )}
+                    </Show>
+                    <Show when={!target().row.isMain}>
+                      <MenuItem
+                        destructive
+                        class="rounded-xl px-2.5 py-1.5 text-xs"
+                        onSelect={() =>
+                          setDeleteWorktreeConfirm({
+                            project: target().project,
+                            row: target().row,
+                          })
+                        }
+                      >
+                        Delete worktree
+                      </MenuItem>
+                    </Show>
+                  </>
+                );
+              }}
+            </Match>
+          </Switch>
+        )}
+      </MenuPopup>
+
+      <Show when={deleteWorktreeConfirm()}>
+        {(target) => {
+          const title = () => target().row.task?.name ?? target().row.label;
+          return (
+            <AlertDialog
+              title={`Delete worktree ${title()}?`}
+              description="Removes the worktree directory from disk. Branch history is kept in Git."
+              onDismiss={() => setDeleteWorktreeConfirm(null)}
+            >
+              <div class="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-dialog-initial-focus
+                  onClick={() => setDeleteWorktreeConfirm(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  onClick={() => {
+                    const current = target();
+                    setDeleteWorktreeConfirm(null);
+                    void handleRemoveWorktree(
+                      current.project,
+                      current.row,
+                      false,
+                    );
+                  }}
+                >
+                  Delete worktree
+                </Button>
+              </div>
+            </AlertDialog>
+          );
+        }}
       </Show>
 
       <Show when={cloneOpen()}>
