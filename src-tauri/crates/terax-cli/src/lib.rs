@@ -10,8 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use terax_control_protocol::{
     CallerContext, ControlDescriptor, ControlRequest, ControlResponse, MAX_RESPONSE_BYTES,
-    METHOD_CAPABILITIES, METHOD_IDENTIFY, METHOD_OPEN, METHOD_PING, METHOD_PROJECT_LIST,
-    METHOD_SPACE_FOCUS, METHOD_SPACE_LIST, METHOD_WORKTREE_ARCHIVE, METHOD_WORKTREE_CREATE,
+    MAX_TIMEOUT_MS, METHOD_CAPABILITIES, METHOD_IDENTIFY, METHOD_OPEN, METHOD_PING,
+    METHOD_PROJECT_LIST, METHOD_SPACE_FOCUS, METHOD_SPACE_LIST, METHOD_TERMINAL_CLOSE,
+    METHOD_TERMINAL_CREATE, METHOD_TERMINAL_LIST, METHOD_TERMINAL_READ, METHOD_TERMINAL_SEND,
+    METHOD_TERMINAL_SPLIT, METHOD_TERMINAL_WAIT, METHOD_WORKTREE_ARCHIVE, METHOD_WORKTREE_CREATE,
     METHOD_WORKTREE_LIST, METHOD_WORKTREE_OPEN, OpenParams, PROTOCOL_VERSION, SERVER_RESPONSE_ID,
 };
 
@@ -196,11 +198,12 @@ fn parse_args(mut args: Vec<OsString>) -> Result<Config, CliError> {
         Some("project") => parse_project(args)?,
         Some("worktree") => parse_worktree(args)?,
         Some("space") => parse_space(args)?,
-        Some(group @ ("terminal" | "browser" | "skill")) => {
+        Some("terminal") => parse_terminal(args)?,
+        Some(group @ ("browser" | "skill")) => {
             return Err(CliError::new(
                 "unsupported_command",
                 format!(
-                    "'{group}' commands are not enabled yet in this build; supported commands: ping, capabilities, identify, open, project, worktree, space, hook"
+                    "'{group}' commands are not enabled yet in this build; supported commands: ping, capabilities, identify, open, project, worktree, space, terminal, hook"
                 ),
                 EXIT_USAGE,
             ));
@@ -456,6 +459,343 @@ fn parse_space(mut args: Vec<OsString>) -> Result<Action, CliError> {
             EXIT_USAGE,
         )),
     }
+}
+
+fn parse_pane_id(raw: &str) -> Result<u32, CliError> {
+    raw.parse::<u32>()
+        .ok()
+        .ok_or_else(|| usage_error(format!("invalid pane id '{raw}'; expected an unsigned integer")))
+}
+
+fn parse_u64_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<u64, CliError> {
+    let raw = take_flag_value(args, index, flag)?;
+    raw.parse::<u64>()
+        .ok()
+        .ok_or_else(|| usage_error(format!("{flag} requires a non-negative integer")))
+}
+
+fn parse_terminal(mut args: Vec<OsString>) -> Result<Action, CliError> {
+    match take_subcommand(&mut args, "terminal")?.as_str() {
+        "--help" => Ok(Action::Help),
+        "list" => parse_terminal_list(args),
+        "create" => parse_terminal_create(args),
+        "split" => parse_terminal_split(args),
+        "read" => parse_terminal_read(args),
+        "send" => parse_terminal_send(args),
+        "wait" => parse_terminal_wait(args),
+        "close" => parse_terminal_close(args),
+        other => Err(CliError::new(
+            "unsupported_command",
+            format!(
+                "unsupported terminal subcommand '{other}'; expected: list, create, split, read, send, wait, close"
+            ),
+            EXIT_USAGE,
+        )),
+    }
+}
+
+fn parse_terminal_list(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut space_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--space") => space_id = Some(take_flag_value(&args, &mut i, "--space")?),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => {
+                return Err(usage_error(format!(
+                    "unknown terminal list option '{other}'"
+                )));
+            }
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    Ok(Action::Request {
+        method: METHOD_TERMINAL_LIST,
+        params: json!({ "spaceId": space_id }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_terminal_create(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut space_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut command: Option<String> = None;
+    let mut focus = true;
+    let mut wait_ready_ms: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--space") => space_id = Some(take_flag_value(&args, &mut i, "--space")?),
+            Some("--cwd") => cwd = Some(take_flag_value(&args, &mut i, "--cwd")?),
+            Some("--title") => title = Some(take_flag_value(&args, &mut i, "--title")?),
+            Some("--command" | "-c") => command = Some(take_flag_value(&args, &mut i, "--command")?),
+            Some("--no-focus") => focus = false,
+            Some("--wait-ready-ms") => {
+                wait_ready_ms = Some(parse_u64_flag(&args, &mut i, "--wait-ready-ms")?)
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => {
+                return Err(usage_error(format!(
+                    "unknown terminal create option '{other}'"
+                )));
+            }
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let timeout_ms = if command.is_some() || wait_ready_ms.is_some() {
+        let base_wait = wait_ready_ms.unwrap_or(5_000).min(30_000);
+        Some((base_wait.saturating_add(10_000)).min(MAX_TIMEOUT_MS))
+    } else {
+        None
+    };
+    Ok(Action::Request {
+        method: METHOD_TERMINAL_CREATE,
+        params: json!({
+            "spaceId": space_id,
+            "cwd": cwd,
+            "title": title,
+            "command": command,
+            "focus": focus,
+            "waitReadyMs": wait_ready_ms,
+        }),
+        timeout_ms,
+    })
+}
+
+fn parse_terminal_split(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut pane_id: Option<u32> = None;
+    let mut direction: Option<String> = None;
+    let mut wait_ready_ms: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--direction" | "-d") => {
+                direction = Some(take_flag_value(&args, &mut i, "--direction")?);
+            }
+            Some("--wait-ready-ms") => {
+                wait_ready_ms = Some(parse_u64_flag(&args, &mut i, "--wait-ready-ms")?)
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) if other.starts_with('-') => {
+                return Err(usage_error(format!(
+                    "unknown terminal split option '{other}'"
+                )));
+            }
+            Some(other) if pane_id.is_none() => pane_id = Some(parse_pane_id(other)?),
+            Some(_) => return Err(usage_error("terminal split accepts at most one <pane_id>")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let timeout_ms = wait_ready_ms.map(|ms| (ms.min(30_000).saturating_add(5_000)).min(MAX_TIMEOUT_MS));
+    Ok(Action::Request {
+        method: METHOD_TERMINAL_SPLIT,
+        params: json!({
+            "paneId": pane_id,
+            "direction": direction,
+            "waitReadyMs": wait_ready_ms,
+        }),
+        timeout_ms,
+    })
+}
+
+fn parse_terminal_read(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut pane_id: Option<u32> = None;
+    let mut lines: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--lines" | "-n") => {
+                let raw = take_flag_value(&args, &mut i, "--lines")?;
+                let parsed = raw
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| usage_error("--lines requires a positive integer"))?;
+                lines = Some(parsed);
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) if other.starts_with('-') => {
+                return Err(usage_error(format!(
+                    "unknown terminal read option '{other}'"
+                )));
+            }
+            Some(other) if pane_id.is_none() => pane_id = Some(parse_pane_id(other)?),
+            Some(_) => return Err(usage_error("terminal read accepts exactly one <pane_id>")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let pane_id = pane_id.ok_or_else(|| usage_error("terminal read requires <pane_id>"))?;
+    Ok(Action::Request {
+        method: METHOD_TERMINAL_READ,
+        params: json!({
+            "paneId": pane_id,
+            "lines": lines,
+        }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_terminal_send(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut pane_id: Option<u32> = None;
+    let mut positional_text: Option<String> = None;
+    let mut flag_text: Option<String> = None;
+    let mut keys: Option<String> = None;
+    let mut enter = false;
+    let mut options = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--") if options => options = false,
+            Some("--help" | "-h") if options => return Ok(Action::Help),
+            Some("--text") if options => {
+                flag_text = Some(take_flag_value(&args, &mut i, "--text")?);
+            }
+            Some("--keys") if options => keys = Some(take_flag_value(&args, &mut i, "--keys")?),
+            Some("--enter") if options => enter = true,
+            Some(other) if options && other.starts_with('-') => {
+                return Err(usage_error(format!(
+                    "unknown terminal send option '{other}'"
+                )));
+            }
+            Some(other) if pane_id.is_none() => pane_id = Some(parse_pane_id(other)?),
+            Some(other) if positional_text.is_none() => positional_text = Some(other.to_owned()),
+            Some(_) => return Err(usage_error("terminal send accepts at most one text argument")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let pane_id = pane_id.ok_or_else(|| usage_error("terminal send requires <pane_id>"))?;
+    if positional_text.is_some() && flag_text.is_some() {
+        return Err(usage_error("pass text either positionally or via --text, not both"));
+    }
+    let text = flag_text.or(positional_text);
+    if text.is_some() && keys.is_some() {
+        return Err(usage_error("pass either text or --keys, not both"));
+    }
+    if text.is_none() && keys.is_none() && !enter {
+        return Err(usage_error(
+            "terminal send requires <text>, --text <text>, --keys <key>, or --enter",
+        ));
+    }
+    Ok(Action::Request {
+        method: METHOD_TERMINAL_SEND,
+        params: json!({
+            "paneId": pane_id,
+            "text": text,
+            "keys": keys,
+            "enter": enter,
+        }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_terminal_wait(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut pane_id: Option<u32> = None;
+    let mut condition: Option<String> = None;
+    let mut pattern: Option<String> = None;
+    let mut idle_ms: Option<u64> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut lines: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--for") => condition = Some(take_flag_value(&args, &mut i, "--for")?),
+            Some("--pattern" | "-p") => {
+                pattern = Some(take_flag_value(&args, &mut i, "--pattern")?);
+            }
+            Some("--idle-ms") => idle_ms = Some(parse_u64_flag(&args, &mut i, "--idle-ms")?),
+            Some("--timeout-ms") => {
+                timeout_ms = Some(parse_u64_flag(&args, &mut i, "--timeout-ms")?)
+            }
+            Some("--lines" | "-n") => {
+                let raw = take_flag_value(&args, &mut i, "--lines")?;
+                let parsed = raw
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| usage_error("--lines requires a positive integer"))?;
+                lines = Some(parsed);
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) if other.starts_with('-') => {
+                return Err(usage_error(format!(
+                    "unknown terminal wait option '{other}'"
+                )));
+            }
+            Some(other) if pane_id.is_none() => pane_id = Some(parse_pane_id(other)?),
+            Some(_) => return Err(usage_error("terminal wait accepts exactly one <pane_id>")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let pane_id = pane_id.ok_or_else(|| usage_error("terminal wait requires <pane_id>"))?;
+    let condition = condition
+        .ok_or_else(|| usage_error("terminal wait requires --for <pattern|idle|tui-idle|exit>"))?;
+    if !matches!(
+        condition.as_str(),
+        "pattern" | "idle" | "tui-idle" | "exit"
+    ) {
+        return Err(usage_error(format!(
+            "invalid --for condition '{condition}'; expected: pattern, idle, tui-idle, exit"
+        )));
+    }
+    if condition == "pattern" && pattern.is_none() {
+        return Err(usage_error(
+            "terminal wait --for pattern requires --pattern <regex>",
+        ));
+    }
+    if condition != "pattern" && pattern.is_some() {
+        return Err(usage_error("--pattern is only valid with --for pattern"));
+    }
+    let effective_wait = timeout_ms.unwrap_or(30_000);
+    let request_timeout_ms = (effective_wait.saturating_add(5_000)).min(MAX_TIMEOUT_MS);
+    Ok(Action::Request {
+        method: METHOD_TERMINAL_WAIT,
+        params: json!({
+            "paneId": pane_id,
+            "for": condition,
+            "pattern": pattern,
+            "idleMs": idle_ms,
+            "timeoutMs": timeout_ms,
+            "lines": lines,
+        }),
+        timeout_ms: Some(request_timeout_ms),
+    })
+}
+
+fn parse_terminal_close(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut pane_id: Option<u32> = None;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--force") => force = true,
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) if other.starts_with('-') => {
+                return Err(usage_error(format!(
+                    "unknown terminal close option '{other}'"
+                )));
+            }
+            Some(other) if pane_id.is_none() => pane_id = Some(parse_pane_id(other)?),
+            Some(_) => return Err(usage_error("terminal close accepts exactly one <pane_id>")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let pane_id = pane_id.ok_or_else(|| usage_error("terminal close requires <pane_id>"))?;
+    Ok(Action::Request {
+        method: METHOD_TERMINAL_CLOSE,
+        params: json!({
+            "paneId": pane_id,
+            "force": force,
+        }),
+        timeout_ms: None,
+    })
 }
 
 fn parse_open(args: Vec<OsString>) -> Result<Action, CliError> {
@@ -930,6 +1270,109 @@ fn print_result(id: &str, method: &str, result: Value, as_json: bool) {
                 str_field(space, "name"),
             );
         }
+        METHOD_TERMINAL_LIST => {
+            let items = result
+                .get("terminals")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if items.is_empty() {
+                println!("No open terminal panes");
+                return;
+            }
+            for item in items {
+                let active = item.get("activeSpace").and_then(Value::as_bool) == Some(true)
+                    && item.get("activePane").and_then(Value::as_bool) == Some(true);
+                let marker = if active { "*" } else { " " };
+                let pane = item.get("paneId").and_then(Value::as_u64).unwrap_or(0);
+                let tab = item.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+                let pty = item
+                    .get("ptyId")
+                    .and_then(Value::as_u64)
+                    .map_or_else(|| "-".to_owned(), |id| id.to_string());
+                let cwd = item.get("cwd").and_then(Value::as_str).unwrap_or("-");
+                let agent = item
+                    .get("agent")
+                    .filter(|v| !v.is_null())
+                    .map(|v| format!("  agent={}:{}", str_field(v, "agent"), str_field(v, "state")))
+                    .unwrap_or_default();
+                println!(
+                    "{marker} pane={pane}  tab={tab}  pty={pty}  space={}  title={:?}  cwd={cwd}{agent}",
+                    str_field(item, "spaceId"),
+                    str_field(item, "title"),
+                );
+            }
+        }
+        METHOD_TERMINAL_CREATE => {
+            let term = &result["terminal"];
+            let pane = term.get("paneId").and_then(Value::as_u64).unwrap_or(0);
+            let tab = term.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+            let pty = result
+                .get("ptyId")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "pending".to_owned(), |id| id.to_string());
+            let ready = result.get("ready").and_then(Value::as_bool) == Some(true);
+            println!(
+                "Created terminal pane {pane} in space {} (tab {tab}, pty={pty}, ready={ready})",
+                str_field(term, "spaceId"),
+            );
+            if result.get("commandSent").and_then(Value::as_bool) == Some(true) {
+                println!("Sent startup command");
+            }
+        }
+        METHOD_TERMINAL_SPLIT => {
+            let term = &result["terminal"];
+            let pane = term.get("paneId").and_then(Value::as_u64).unwrap_or(0);
+            let tab = term.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+            let pty = result
+                .get("ptyId")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "pending".to_owned(), |id| id.to_string());
+            let ready = result.get("ready").and_then(Value::as_bool) == Some(true);
+            println!(
+                "Split terminal into pane {pane} ({}, tab {tab}, pty={pty}, ready={ready})",
+                str_field(&result, "direction"),
+            );
+        }
+        METHOD_TERMINAL_READ => {
+            let text = str_field(&result, "text");
+            if !text.is_empty() {
+                if text.ends_with('\n') {
+                    print!("{text}");
+                } else {
+                    println!("{text}");
+                }
+            }
+        }
+        METHOD_TERMINAL_SEND => {
+            let pane = result.get("paneId").and_then(Value::as_u64).unwrap_or(0);
+            let pty = result.get("ptyId").and_then(Value::as_u64).unwrap_or(0);
+            let bytes = result
+                .get("bytesWritten")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            println!("Sent {bytes} byte(s) to pane {pane} (pty {pty})");
+        }
+        METHOD_TERMINAL_WAIT => {
+            let pane = result.get("paneId").and_then(Value::as_u64).unwrap_or(0);
+            let elapsed = result.get("elapsedMs").and_then(Value::as_u64).unwrap_or(0);
+            let reason = result
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("matched");
+            println!(
+                "Matched '{}' on pane {pane} in {elapsed} ms ({reason})",
+                str_field(&result, "condition"),
+            );
+        }
+        METHOD_TERMINAL_CLOSE => {
+            let pane = result.get("paneId").and_then(Value::as_u64).unwrap_or(0);
+            let tab = result.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+            println!(
+                "Closed terminal pane {pane} (tab {tab}, space {})",
+                str_field(&result, "spaceId"),
+            );
+        }
         _ => println!("{result}"),
     }
 }
@@ -947,6 +1390,13 @@ Usage:\n\
   {bin} worktree archive <target> [--project <id|name|path>] [--force] [--json]\n\
   {bin} space list [--json]\n\
   {bin} space focus <space_id> [--json]\n\
+  {bin} terminal list [--space <space_id>] [--json]\n\
+  {bin} terminal create [--space <space_id>] [--cwd <path>] [--title <title>] [--command <cmd>] [--no-focus] [--wait-ready-ms <ms>] [--json]\n\
+  {bin} terminal split [<pane_id>] [--direction <right|down|horizontal|vertical|row|col>] [--wait-ready-ms <ms>] [--json]\n\
+  {bin} terminal read <pane_id> [--lines <n>] [--json]\n\
+  {bin} terminal send <pane_id> [<text>] [--text <text>] [--keys <key>] [--enter] [--json]\n\
+  {bin} terminal wait <pane_id> --for <pattern|idle|tui-idle|exit> [--pattern <regex>] [--idle-ms <ms>] [--timeout-ms <ms>] [--lines <n>] [--json]\n\
+  {bin} terminal close <pane_id> [--force] [--json]\n\
   {bin} ping [--json]\n\
   {bin} capabilities [--json]\n\
   {bin} identify [--json]\n\

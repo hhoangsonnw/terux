@@ -182,11 +182,204 @@ fn rejects_missing_flags_and_reserved_subcommand_groups() {
     let bad_sub = parse_args(args(&["project", "delete"])).expect_err("bad subcommand");
     assert_eq!(bad_sub.code, "unsupported_command");
 
-    for reserved in ["terminal", "browser", "skill"] {
+    for reserved in ["browser", "skill"] {
         let err = parse_args(args(&[reserved, "list"])).expect_err("reserved command");
         assert_eq!(err.code, "unsupported_command");
         assert_eq!(err.exit, EXIT_USAGE);
     }
+}
+
+#[test]
+fn parses_terminal_subcommands_and_timeout_headroom() {
+    let list = parse_args(args(&["terminal", "list", "--space", "sp-1", "--json"]))
+        .expect("terminal list");
+    assert!(list.json);
+    assert_eq!(
+        list.action,
+        Action::Request {
+            method: METHOD_TERMINAL_LIST,
+            params: json!({ "spaceId": "sp-1" }),
+            timeout_ms: None,
+        }
+    );
+
+    let create = parse_args(args(&[
+        "terminal",
+        "create",
+        "--space",
+        "sp-1",
+        "--cwd",
+        "/tmp",
+        "--title",
+        "worker-1",
+        "--command",
+        "claude",
+        "--no-focus",
+        "--wait-ready-ms",
+        "4000",
+    ]))
+    .expect("terminal create");
+    assert_eq!(
+        create.action,
+        Action::Request {
+            method: METHOD_TERMINAL_CREATE,
+            params: json!({
+                "spaceId": "sp-1",
+                "cwd": "/tmp",
+                "title": "worker-1",
+                "command": "claude",
+                "focus": false,
+                "waitReadyMs": 4000,
+            }),
+            timeout_ms: Some(14_000),
+        }
+    );
+
+    let split = parse_args(args(&["terminal", "split", "3", "--direction", "down"]))
+        .expect("terminal split");
+    assert_eq!(
+        split.action,
+        Action::Request {
+            method: METHOD_TERMINAL_SPLIT,
+            params: json!({
+                "paneId": 3,
+                "direction": "down",
+                "waitReadyMs": null,
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let read = parse_args(args(&["terminal", "read", "5", "--lines", "400"])).expect("read");
+    assert_eq!(
+        read.action,
+        Action::Request {
+            method: METHOD_TERMINAL_READ,
+            params: json!({ "paneId": 5, "lines": 400 }),
+            timeout_ms: None,
+        }
+    );
+
+    let send_pos = parse_args(args(&["terminal", "send", "5", "--enter", "--", "-la"]))
+        .expect("send with option separator");
+    assert_eq!(
+        send_pos.action,
+        Action::Request {
+            method: METHOD_TERMINAL_SEND,
+            params: json!({
+                "paneId": 5,
+                "text": "-la",
+                "keys": null,
+                "enter": true,
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let send_keys =
+        parse_args(args(&["terminal", "send", "5", "--keys", "ctrl-c"])).expect("send keys");
+    assert_eq!(
+        send_keys.action,
+        Action::Request {
+            method: METHOD_TERMINAL_SEND,
+            params: json!({
+                "paneId": 5,
+                "text": null,
+                "keys": "ctrl-c",
+                "enter": false,
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let wait_pat = parse_args(args(&[
+        "terminal",
+        "wait",
+        "5",
+        "--for",
+        "pattern",
+        "--pattern",
+        "READY",
+        "--timeout-ms",
+        "12000",
+        "--lines",
+        "80",
+    ]))
+    .expect("wait pattern");
+    assert_eq!(
+        wait_pat.action,
+        Action::Request {
+            method: METHOD_TERMINAL_WAIT,
+            params: json!({
+                "paneId": 5,
+                "for": "pattern",
+                "pattern": "READY",
+                "idleMs": null,
+                "timeoutMs": 12000,
+                "lines": 80,
+            }),
+            timeout_ms: Some(17_000),
+        }
+    );
+
+    let wait_tui = parse_args(args(&[
+        "terminal",
+        "wait",
+        "5",
+        "--for",
+        "tui-idle",
+        "--idle-ms",
+        "2000",
+    ]))
+    .expect("wait tui-idle");
+    assert_eq!(
+        wait_tui.action,
+        Action::Request {
+            method: METHOD_TERMINAL_WAIT,
+            params: json!({
+                "paneId": 5,
+                "for": "tui-idle",
+                "pattern": null,
+                "idleMs": 2000,
+                "timeoutMs": null,
+                "lines": null,
+            }),
+            timeout_ms: Some(35_000),
+        }
+    );
+
+    let close =
+        parse_args(args(&["terminal", "close", "5", "--force"])).expect("terminal close");
+    assert_eq!(
+        close.action,
+        Action::Request {
+            method: METHOD_TERMINAL_CLOSE,
+            params: json!({ "paneId": 5, "force": true }),
+            timeout_ms: None,
+        }
+    );
+}
+
+#[test]
+fn rejects_invalid_terminal_arguments() {
+    for bad in [
+        &["terminal", "read", "abc"][..],
+        &["terminal", "read", "1", "--lines", "0"],
+        &["terminal", "send", "1"],
+        &["terminal", "send", "1", "hi", "--text", "there"],
+        &["terminal", "send", "1", "--text", "hi", "--keys", "ctrl-c"],
+        &["terminal", "wait", "1"],
+        &["terminal", "wait", "1", "--for", "pattern"],
+        &["terminal", "wait", "1", "--for", "idle", "--pattern", "x"],
+        &["terminal", "wait", "1", "--for", "bogus"],
+        &["terminal", "list", "--unknown"],
+    ] {
+        let err = parse_args(args(bad)).expect_err("expected usage error");
+        assert_eq!(err.code, "usage", "unexpected error code for {bad:?}");
+        assert_eq!(err.exit, EXIT_USAGE);
+    }
+    let bad_sub = parse_args(args(&["terminal", "nuke"])).expect_err("bad terminal subcommand");
+    assert_eq!(bad_sub.code, "unsupported_command");
 }
 
 #[test]

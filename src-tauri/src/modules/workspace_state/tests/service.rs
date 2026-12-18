@@ -302,3 +302,64 @@ fn control_caller_stays_in_its_inactive_space() {
     assert_eq!(fallback.space_id, other);
     assert_eq!(fallback.source, "active");
 }
+
+#[test]
+fn collect_terminal_panes_reports_metadata_and_filters_by_space() {
+    let mut session = session("unused".into());
+    let first_space = session.model.spaces()[0].meta.id.clone();
+    session
+        .model
+        .apply(
+            WorkspaceCommand::CreateSpace {
+                name: "Second".into(),
+                root: Some("/second".into()),
+                env: WorkspaceEnv::Local,
+                project_id: None,
+            },
+            2.0,
+        )
+        .unwrap();
+    let second_space = session
+        .model
+        .spaces()
+        .iter()
+        .find(|space| space.meta.id != first_space)
+        .unwrap()
+        .meta
+        .id
+        .clone();
+    let second_tab = session
+        .model
+        .apply(
+            WorkspaceCommand::OpenTab {
+                space_id: second_space.clone(),
+                tab: OpenTab::Terminal {
+                    cwd: None,
+                    blocks: false,
+                    private: true,
+                },
+                activate: true,
+            },
+            3.0,
+        )
+        .unwrap()
+        .unwrap();
+
+    let all = collect_terminal_panes(&session.model, None).unwrap();
+    assert!(all.len() >= 2);
+    let second_record = all.iter().find(|r| r.tab_id == second_tab).unwrap();
+    assert_eq!(second_record.space_id, second_space);
+    assert_eq!(second_record.cwd.as_deref(), Some("/second"));
+    assert!(second_record.private);
+    assert!(second_record.active_space);
+    assert!(second_record.active_tab);
+    assert!(second_record.active_pane);
+
+    let filtered = collect_terminal_panes(&session.model, Some(&first_space)).unwrap();
+    assert!(filtered.iter().all(|r| r.space_id == first_space));
+    assert!(filtered.iter().all(|r| !r.active_space));
+    assert_eq!(
+        collect_terminal_panes(&session.model, Some("nonexistent")).unwrap_err(),
+        "UnknownSpace"
+    );
+}

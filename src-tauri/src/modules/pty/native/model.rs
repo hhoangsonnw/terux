@@ -371,8 +371,8 @@ impl NativeModel {
                     .map_err(NativeFailure::fault)?;
                 let (cols, rows) = self.size;
                 let end = (history + usize::from(rows)) as u32;
-                let count = lines.min(300).min((1024 * 1024) / u32::from(cols));
-                if count == 0 {
+                let count = lines.min(2_000).min((512 * 1024) / u32::from(cols.max(1)));
+                if count == 0 || cols == 0 || end == 0 {
                     return Ok(Some(String::new()));
                 }
                 let text = self.read_text(

@@ -229,3 +229,19 @@ fn broadcast_group_normalizes_peers_and_cleans_up_closed_sessions() {
         reap(3, taken, "test cleanup");
     }
 }
+
+#[test]
+fn recent_exits_records_codes_and_caps_at_limit() {
+    let state = PtyState::default();
+    for id in 1..=(MAX_RECENT_EXITS as u32 + 5) {
+        state.record_exit(id, (id % 3) as i32);
+    }
+    assert_eq!(state.recent_exits.lock().unwrap().len(), MAX_RECENT_EXITS);
+    assert_eq!(state.recent_exit_code(1), None);
+    assert_eq!(state.recent_exit_code(5), None);
+    assert_eq!(state.recent_exit_code(6), Some(0));
+    assert_eq!(
+        state.recent_exit_code(MAX_RECENT_EXITS as u32 + 5),
+        Some(((MAX_RECENT_EXITS as u32 + 5) % 3) as i32)
+    );
+}

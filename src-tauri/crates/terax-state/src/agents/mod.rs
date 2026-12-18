@@ -105,6 +105,13 @@ impl WindowAgents {
         self.terminals.contains_key(&pty_id)
     }
 
+    pub fn pty_agent_info(&self, pty_id: u32) -> Option<(&str, AgentState, Activity)> {
+        let terminal = self.terminals.get(&pty_id)?;
+        let agent = terminal.live()?;
+        let activity = terminal.activity().unwrap_or(Activity::Idle);
+        Some((agent.agent.as_str(), agent.state, activity))
+    }
+
     fn pty_for_leaf(&self, leaf_id: u32) -> Option<u32> {
         self.terminals
             .iter()

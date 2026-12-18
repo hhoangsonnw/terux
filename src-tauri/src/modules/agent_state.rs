@@ -163,6 +163,26 @@ pub fn update_window<T>(
     result
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PtyAgentSummary {
+    pub agent: String,
+    pub state: terax_state::agents::reducer::AgentState,
+    pub activity: terax_state::agents::Activity,
+}
+
+pub(crate) fn pty_summary(app: &AppHandle, label: &str, pty_id: u32) -> Option<PtyAgentSummary> {
+    let service = app.try_state::<AgentService>()?;
+    let registry = service.lock();
+    let owner = registry.windows.get(label)?;
+    let (agent, state, activity) = owner.agents.pty_agent_info(pty_id)?;
+    Some(PtyAgentSummary {
+        agent: agent.to_owned(),
+        state,
+        activity,
+    })
+}
+
 pub(super) fn pty_opened(
     app: &AppHandle,
     id: u32,

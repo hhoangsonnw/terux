@@ -20,6 +20,13 @@ pub const METHOD_WORKTREE_OPEN: &str = "worktree.open";
 pub const METHOD_WORKTREE_ARCHIVE: &str = "worktree.archive";
 pub const METHOD_SPACE_LIST: &str = "space.list";
 pub const METHOD_SPACE_FOCUS: &str = "space.focus";
+pub const METHOD_TERMINAL_LIST: &str = "terminal.list";
+pub const METHOD_TERMINAL_CREATE: &str = "terminal.create";
+pub const METHOD_TERMINAL_SPLIT: &str = "terminal.split";
+pub const METHOD_TERMINAL_READ: &str = "terminal.read";
+pub const METHOD_TERMINAL_SEND: &str = "terminal.send";
+pub const METHOD_TERMINAL_WAIT: &str = "terminal.wait";
+pub const METHOD_TERMINAL_CLOSE: &str = "terminal.close";
 pub const SERVER_RESPONSE_ID: &str = "server";
 pub const METHODS: &[&str] = &[
     METHOD_PING,
@@ -34,6 +41,13 @@ pub const METHODS: &[&str] = &[
     METHOD_WORKTREE_ARCHIVE,
     METHOD_SPACE_LIST,
     METHOD_SPACE_FOCUS,
+    METHOD_TERMINAL_LIST,
+    METHOD_TERMINAL_CREATE,
+    METHOD_TERMINAL_SPLIT,
+    METHOD_TERMINAL_READ,
+    METHOD_TERMINAL_SEND,
+    METHOD_TERMINAL_WAIT,
+    METHOD_TERMINAL_CLOSE,
 ];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -216,6 +230,13 @@ mod tests {
                 "worktree.archive",
                 "space.list",
                 "space.focus",
+                "terminal.list",
+                "terminal.create",
+                "terminal.split",
+                "terminal.read",
+                "terminal.send",
+                "terminal.wait",
+                "terminal.close",
             ]
         );
         let unique: std::collections::HashSet<&str> = METHODS.iter().copied().collect();

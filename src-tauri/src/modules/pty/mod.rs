@@ -19,10 +19,11 @@ mod unix_reader;
 mod wake;
 mod wire;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
+use std::time::Duration;
 
 use portable_pty::PtySize;
 use tauri::Manager;
@@ -38,6 +39,7 @@ use terminal_colors::TerminalColors;
 /// Largest `pty_set_presentation` batch accepted; a window never has more
 /// terminals than this, so anything larger is a malformed request.
 const MAX_PRESENTATION_BATCH: usize = 4096;
+const MAX_RECENT_EXITS: usize = 64;
 
 /// A live terminal resolved from a frontend pane id.
 #[derive(Clone)]
@@ -47,10 +49,26 @@ pub struct PaneTarget {
     pub link: Arc<agent_detect::AgentLink>,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PtyPaneMeta {
+    pub pty_id: u32,
+    pub shell_pid: u32,
+    pub shell_program: String,
+    pub alive: bool,
+    pub has_foreground_process: bool,
+    pub has_foreground_job: bool,
+    pub agent_armed: bool,
+    pub agent_waiting: bool,
+    pub output_seq: u64,
+    pub last_output_ms_ago: u64,
+}
+
 pub struct PtyState {
     sessions: RwLock<HashMap<u32, Arc<Session>>>,
     pending_opens: Mutex<HashMap<u32, PendingOpen>>,
     broadcast_group: RwLock<Vec<u32>>,
+    recent_exits: Mutex<VecDeque<(u32, i32)>>,
     // Starts at 1 so freshly-handed-out ids are never 0, which the frontend
     // sometimes treats as "unset". Increments monotonically; never reused.
     next_id: AtomicU32,
@@ -70,6 +88,7 @@ impl Default for PtyState {
             sessions: RwLock::new(HashMap::new()),
             pending_opens: Mutex::new(HashMap::new()),
             broadcast_group: RwLock::new(Vec::new()),
+            recent_exits: Mutex::new(VecDeque::new()),
             next_id: AtomicU32::new(1),
             hub: Hub::new(),
             origins: OnceLock::new(),
@@ -78,14 +97,35 @@ impl Default for PtyState {
 }
 
 impl PtyState {
+    fn record_exit(&self, id: u32, code: i32) {
+        let mut exits = self.recent_exits.lock().unwrap();
+        exits.push_back((id, code));
+        while exits.len() > MAX_RECENT_EXITS {
+            exits.pop_front();
+        }
+    }
+
+    pub(crate) fn recent_exit_code(&self, pty_id: u32) -> Option<i32> {
+        self.recent_exits
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == pty_id)
+            .map(|(_, code)| *code)
+    }
+
     /// Removes a session from the registry and from the hub's delivery set.
     pub(super) fn take(&self, id: u32) -> Option<Arc<Session>> {
         let session = self.sessions.write().unwrap().remove(&id);
-        if session.is_some() {
+        if let Some(ref s) = session {
             self.broadcast_group
                 .write()
                 .unwrap()
                 .retain(|&peer| peer != id);
+            if let Some(code) = s.exit_code() {
+                self.record_exit(id, code);
+            }
             self.hub.submit(Command::Unregister { id });
         }
         session
@@ -202,16 +242,49 @@ impl PtyState {
         Self::latest_pane(&self.sessions.read().unwrap(), pane_id, Some(owner)).map(|(id, _)| id)
     }
 
+    pub(crate) fn pane_meta(&self, owner: &str, pane_id: u32) -> Option<PtyPaneMeta> {
+        let (pty_id, session) = {
+            let sessions = self.sessions.read().unwrap();
+            let (id, session) = Self::latest_pane(&sessions, pane_id, Some(owner))?;
+            (id, Arc::clone(session))
+        };
+        Some(meta_from_session(pty_id, &session))
+    }
+
+    pub(crate) fn pty_meta_by_id(&self, owner: &str, pty_id: u32) -> Option<PtyPaneMeta> {
+        let session = {
+            let sessions = self.sessions.read().unwrap();
+            sessions
+                .get(&pty_id)
+                .filter(|session| session.owner.as_ref() == owner)
+                .cloned()?
+        };
+        Some(meta_from_session(pty_id, &session))
+    }
+
     pub(crate) fn owned_tail(
         &self,
         owner: &str,
         pane_id: u32,
         expected: Option<u32>,
     ) -> Result<Option<String>, String> {
-        let sessions = self.sessions.read().unwrap();
-        let terminal = Self::latest_pane(&sessions, pane_id, Some(owner))
-            .filter(|(id, _)| expected.is_none_or(|expected| *id == expected));
-        let Some((_, session)) = terminal else {
+        self.owned_tail_lines(owner, pane_id, expected, 300)
+    }
+
+    pub(crate) fn owned_tail_lines(
+        &self,
+        owner: &str,
+        pane_id: u32,
+        expected: Option<u32>,
+        lines: u32,
+    ) -> Result<Option<String>, String> {
+        let session = {
+            let sessions = self.sessions.read().unwrap();
+            Self::latest_pane(&sessions, pane_id, Some(owner))
+                .filter(|(id, _)| expected.is_none_or(|expected| *id == expected))
+                .map(|(_, session)| Arc::clone(session))
+        };
+        let Some(session) = session else {
             return if expected.is_some() {
                 Err("agent terminal is no longer available".into())
             } else {
@@ -221,7 +294,7 @@ impl PtyState {
         #[cfg(feature = "native-vt")]
         {
             session
-                .native_intent(native::NativeIntent::Tail { lines: 300 })
+                .native_intent(native::NativeIntent::Tail { lines })
                 .map_err(|error| {
                     if error == "PTY uses the webview terminal" {
                         "Terminal scrollback is unavailable in the adapted terminal".into()
@@ -232,8 +305,29 @@ impl PtyState {
         }
         #[cfg(not(feature = "native-vt"))]
         {
-            let _ = session;
+            let _ = (session, lines);
             Err("Terminal scrollback requires native terminal support".into())
+        }
+    }
+
+    pub(crate) fn write_pane_blocking(
+        &self,
+        owner: &str,
+        pane_id: u32,
+        expected_pty: Option<u32>,
+        bytes: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<u32, String> {
+        let (pty_id, session) = {
+            let sessions = self.sessions.read().unwrap();
+            let (id, session) = Self::latest_pane(&sessions, pane_id, Some(owner))
+                .filter(|(id, _)| expected_pty.is_none_or(|expected| *id == expected))
+                .ok_or_else(|| "terminal is not ready".to_string())?;
+            (id, Arc::clone(session))
+        };
+        match tauri::async_runtime::block_on(tokio::time::timeout(timeout, session.write(bytes))) {
+            Ok(result) => result.map(|()| pty_id),
+            Err(_) => Err("timed out writing to terminal".into()),
         }
     }
 
@@ -321,6 +415,43 @@ impl PtyState {
             label: Arc::from(label),
             hidden,
         });
+    }
+}
+
+fn session_has_foreground_job(session: &Session) -> bool {
+    let shell_pid = session.shell_pid;
+    if shell_pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let leader = session
+            .master
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|master| master.process_group_leader());
+        matches!(leader, Some(pid) if pid > 0 && pid as u32 != shell_pid)
+    }
+    #[cfg(windows)]
+    {
+        foreground::shell_has_children(shell_pid)
+    }
+}
+
+fn meta_from_session(pty_id: u32, session: &Session) -> PtyPaneMeta {
+    PtyPaneMeta {
+        pty_id,
+        shell_pid: session.shell_pid,
+        shell_program: session.shell_program.clone(),
+        alive: !session.finished.load(Ordering::Acquire),
+        has_foreground_process: session.shell_pid != 0
+            && foreground::shell_has_children(session.shell_pid),
+        has_foreground_job: session_has_foreground_job(session),
+        agent_armed: session.link.is_armed(),
+        agent_waiting: session.link.is_waiting(),
+        output_seq: session.output_seq(),
+        last_output_ms_ago: session.last_output_ms_ago(),
     }
 }
 
@@ -746,29 +877,17 @@ pub fn pty_has_foreground_process(state: tauri::State<PtyState>, id: u32) -> Res
 #[tauri::command]
 #[specta::specta]
 pub fn pty_has_foreground_job(state: tauri::State<PtyState>, id: u32) -> Result<bool, String> {
-    let sessions = state.sessions.read().unwrap();
-    let session = sessions.get(&id).ok_or_else(|| {
-        log::warn!("pty_has_foreground_job: unknown session id={id}");
-        "no session".to_string()
-    })?;
-    let shell_pid = session.shell_pid;
-    if shell_pid == 0 {
-        return Ok(false);
-    }
-    #[cfg(unix)]
-    {
-        let leader = session
-            .master
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|master| master.process_group_leader());
-        Ok(matches!(leader, Some(pid) if pid > 0 && pid as u32 != shell_pid))
-    }
-    #[cfg(windows)]
-    {
-        Ok(foreground::shell_has_children(shell_pid))
-    }
+    let session = {
+        let sessions = state.sessions.read().unwrap();
+        sessions
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| {
+                log::warn!("pty_has_foreground_job: unknown session id={id}");
+                "no session".to_string()
+            })?
+    };
+    Ok(session_has_foreground_job(&session))
 }
 
 // A fresh webview load orphans the previous frontend's sessions in this still

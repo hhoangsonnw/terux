@@ -365,6 +365,13 @@ mod hook_end_to_end {
             terax_control_protocol::METHOD_WORKTREE_ARCHIVE,
             terax_control_protocol::METHOD_SPACE_LIST,
             terax_control_protocol::METHOD_SPACE_FOCUS,
+            terax_control_protocol::METHOD_TERMINAL_LIST,
+            terax_control_protocol::METHOD_TERMINAL_CREATE,
+            terax_control_protocol::METHOD_TERMINAL_SPLIT,
+            terax_control_protocol::METHOD_TERMINAL_READ,
+            terax_control_protocol::METHOD_TERMINAL_SEND,
+            terax_control_protocol::METHOD_TERMINAL_WAIT,
+            terax_control_protocol::METHOD_TERMINAL_CLOSE,
         ] {
             request.method = method.into();
             assert!(authenticate(&request, &server.state, server.host.as_ref()).is_ok());

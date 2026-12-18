@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, Webview};
 use terax_state::settings_store::SettingsStore;
 use terax_state::workspace::close::{CloseOutcome, ClosePlan, ClosePolicy, CloseTarget};
-use terax_state::workspace::pane::PaneAction;
+use terax_state::workspace::pane::{PaneAction, SplitDir};
 use terax_state::workspace::persistence::{self, BootOptions, WORKSPACE_STORE_NAME};
 use terax_state::workspace::{OpenTab, TabId, TabKind, Workspace, WorkspaceCommand, WorkspaceEnv};
 
@@ -411,6 +411,282 @@ pub(crate) fn open_worktree_space(
             .ok_or_else(|| "UnknownSpace".to_owned())?;
         Ok((summary, created))
     })
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalPaneRecord {
+    pub space_id: String,
+    pub space_name: String,
+    pub tab_id: TabId,
+    pub pane_id: u32,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub active_space: bool,
+    pub active_tab: bool,
+    pub active_pane: bool,
+    pub private: bool,
+    pub blocks: bool,
+}
+
+fn collect_terminal_panes(
+    model: &Workspace,
+    space_filter: Option<&str>,
+) -> Result<Vec<TerminalPaneRecord>, String> {
+    if let Some(filter) = space_filter {
+        if !model.spaces().iter().any(|space| space.meta.id == filter) {
+            return Err("UnknownSpace".to_owned());
+        }
+    }
+    let active_space_id = model.active_id();
+    let mut records = Vec::new();
+    for space in model.spaces() {
+        if space_filter.is_some_and(|filter| space.meta.id != filter) {
+            continue;
+        }
+        let active_space = active_space_id == Some(space.meta.id.as_str());
+        for tab in &space.tabs {
+            let TabKind::Terminal(terminal) = &tab.kind else {
+                continue;
+            };
+            let active_tab = space.active_tab_id == Some(tab.id);
+            let title = terminal
+                .custom_title
+                .clone()
+                .unwrap_or_else(|| tab.title.clone());
+            for leaf_id in terminal.tree.leaf_ids() {
+                let cwd = terminal
+                    .tree
+                    .leaf_cwd(leaf_id)
+                    .map(str::to_owned)
+                    .or_else(|| terminal.cwd.clone())
+                    .or_else(|| space.meta.root.clone());
+                records.push(TerminalPaneRecord {
+                    space_id: space.meta.id.clone(),
+                    space_name: space.meta.name.clone(),
+                    tab_id: tab.id,
+                    pane_id: leaf_id,
+                    title: title.clone(),
+                    cwd,
+                    active_space,
+                    active_tab,
+                    active_pane: terminal.active_leaf_id == leaf_id,
+                    private: terminal.private,
+                    blocks: terminal.blocks,
+                });
+            }
+        }
+    }
+    Ok(records)
+}
+
+pub(crate) fn list_terminal_panes(
+    app: &AppHandle,
+    space_filter: Option<&str>,
+) -> Result<Vec<TerminalPaneRecord>, String> {
+    app.state::<WorkspaceService>()
+        .with_session(|s| collect_terminal_panes(&s.model, space_filter))
+}
+
+pub(crate) fn find_terminal_pane(
+    app: &AppHandle,
+    pane_id: u32,
+) -> Result<Option<TerminalPaneRecord>, String> {
+    app.state::<WorkspaceService>().with_session(|s| {
+        Ok(collect_terminal_panes(&s.model, None)?
+            .into_iter()
+            .find(|record| record.pane_id == pane_id))
+    })
+}
+
+pub(crate) fn active_terminal_pane_id(app: &AppHandle) -> Result<Option<u32>, String> {
+    app.state::<WorkspaceService>().with_session(|s| {
+        Ok(collect_terminal_panes(&s.model, None)?
+            .into_iter()
+            .find(|record| record.active_space && record.active_tab && record.active_pane)
+            .map(|record| record.pane_id))
+    })
+}
+
+pub(crate) fn read_terminal_pane_tail(
+    app: &AppHandle,
+    pane_id: u32,
+    lines: u32,
+) -> Result<(TerminalPaneRecord, Option<u32>, Option<String>), String> {
+    let ptys = app.state::<PtyState>();
+    app.state::<WorkspaceService>().with_session(|s| {
+        let record = collect_terminal_panes(&s.model, None)?
+            .into_iter()
+            .find(|record| record.pane_id == pane_id)
+            .ok_or_else(|| "UnknownPane".to_owned())?;
+        if record.private {
+            return Err("PrivateTerminal".to_owned());
+        }
+        let pty_id = ptys.pane_pty("main", pane_id);
+        let text = match pty_id {
+            Some(id) => ptys.owned_tail_lines("main", pane_id, Some(id), lines)?,
+            None => None,
+        };
+        Ok((record, pty_id, text))
+    })
+}
+
+pub(crate) fn create_terminal_tab(
+    app: &AppHandle,
+    space_id: Option<&str>,
+    cwd: Option<String>,
+    title: Option<String>,
+    activate: bool,
+) -> Result<TerminalPaneRecord, String> {
+    let authorized_cwd = if let Some(raw) = cwd {
+        let canonical = std::fs::canonicalize(&raw)
+            .map_err(|e| format!("could not resolve cwd {raw}: {e}"))?;
+        if !canonical.is_dir() {
+            return Err(format!(
+                "cwd is not a directory: {}",
+                fs::to_canon(&canonical)
+            ));
+        }
+        let authorized = app
+            .state::<workspace::WorkspaceRegistry>()
+            .authorize(&canonical)
+            .map_err(|e| e.to_string())?;
+        Some(fs::to_canon(&authorized))
+    } else {
+        None
+    };
+
+    let service = app.state::<WorkspaceService>();
+    service.with_session(|s| {
+        let target_space = match space_id {
+            Some(id) => {
+                if !s.model.spaces().iter().any(|space| space.meta.id == id) {
+                    return Err("UnknownSpace".to_owned());
+                }
+                id.to_owned()
+            }
+            None => s
+                .model
+                .active_id()
+                .ok_or_else(|| "workspace has no active space".to_owned())?
+                .to_owned(),
+        };
+        let space_root = s
+            .model
+            .spaces()
+            .iter()
+            .find(|space| space.meta.id == target_space)
+            .and_then(|space| space.meta.root.clone());
+        let resolved_cwd = authorized_cwd.or(space_root);
+        let tab_id = s
+            .model
+            .apply(
+                WorkspaceCommand::OpenTab {
+                    space_id: target_space.clone(),
+                    tab: OpenTab::Terminal {
+                        cwd: resolved_cwd,
+                        blocks: false,
+                        private: false,
+                    },
+                    activate,
+                },
+                now(),
+            )
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| "could not create terminal tab".to_owned())?;
+        if let Some(clean_title) = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
+            let _ = s.model.apply(
+                WorkspaceCommand::RenameTab {
+                    tab_id,
+                    title: clean_title,
+                },
+                now(),
+            );
+        }
+        if s.publish(&app.state::<StateStream>(), &[target_space]) {
+            service.changed(s);
+        }
+        collect_terminal_panes(&s.model, None)?
+            .into_iter()
+            .find(|record| record.tab_id == tab_id)
+            .ok_or_else(|| "created terminal pane not found".to_owned())
+    })
+}
+
+pub(crate) fn split_terminal_pane(
+    app: &AppHandle,
+    pane_id: u32,
+    direction: SplitDir,
+) -> Result<TerminalPaneRecord, String> {
+    let service = app.state::<WorkspaceService>();
+    service.with_session(|s| {
+        let target = collect_terminal_panes(&s.model, None)?
+            .into_iter()
+            .find(|record| record.pane_id == pane_id)
+            .ok_or_else(|| "UnknownPane".to_owned())?;
+        s.model
+            .apply_pane(target.tab_id, PaneAction::Focus { leaf_id: pane_id })
+            .map_err(|e| format!("{e:?}"))?;
+        let new_leaf_id = s
+            .model
+            .apply_pane(target.tab_id, PaneAction::Split { direction })
+            .map_err(|err| {
+                let code = format!("{err:?}");
+                if code == "InvalidValue" {
+                    "SplitNotAllowed".to_owned()
+                } else {
+                    code
+                }
+            })?
+            .ok_or_else(|| "SplitNotAllowed".to_owned())?;
+        if s.publish(&app.state::<StateStream>(), &[target.space_id]) {
+            service.changed(s);
+        }
+        collect_terminal_panes(&s.model, None)?
+            .into_iter()
+            .find(|record| record.pane_id == new_leaf_id)
+            .ok_or_else(|| "split terminal pane not found".to_owned())
+    })
+}
+
+pub(crate) fn close_terminal_pane(
+    app: &AppHandle,
+    pane_id: u32,
+    force: bool,
+) -> Result<TerminalPaneRecord, String> {
+    let service = app.state::<WorkspaceService>();
+    let ptys = app.state::<PtyState>();
+    let record = service.with_session(|s| {
+        let record = collect_terminal_panes(&s.model, None)?
+            .into_iter()
+            .find(|record| record.pane_id == pane_id)
+            .ok_or_else(|| "UnknownPane".to_owned())?;
+        let policy = ClosePolicy {
+            confirm_running_terminal: !force,
+        };
+        let plan = s
+            .model
+            .close_plan(CloseTarget::Leaf { leaf_id: pane_id }, policy, |leaf| {
+                ptys.pane_has_process("main", leaf)
+            })
+            .map_err(|e| format!("{e:?}"))?;
+        if plan.close_window {
+            return Err("LastTab".to_owned());
+        }
+        if plan.requires_confirmation() && !force {
+            return Err("RunningProcess".to_owned());
+        }
+        let outcome = s
+            .model
+            .apply_close(plan, policy, |leaf| ptys.pane_has_process("main", leaf))
+            .map_err(|e| format!("{e:?}"))?;
+        if s.publish(&app.state::<StateStream>(), &outcome.affected_space_ids) {
+            service.changed(s);
+        }
+        Ok(record)
+    })?;
+    ptys.close_owned_pane("main", pane_id);
+    Ok(record)
 }
 
 fn close_policy(app: &AppHandle) -> ClosePolicy {

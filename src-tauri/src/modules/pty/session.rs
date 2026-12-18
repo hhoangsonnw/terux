@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,11 @@ const MAX_WRITE_BYTES: usize = 64 * 1024;
 const READER_STACK: usize = 256 * 1024;
 const WRITER_STACK: usize = 128 * 1024;
 const WAITER_STACK: usize = 256 * 1024;
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 #[cfg(all(test, unix))]
 #[path = "tests/agent_inputs.rs"]
@@ -132,6 +137,8 @@ pub struct Session {
     native: Option<Arc<NativePane>>,
     // Set only after output drains, so registration cannot reap a live queue.
     pub(super) finished: Arc<AtomicBool>,
+    last_output_ms: Arc<AtomicU64>,
+    output_seq: Arc<AtomicU64>,
 }
 
 #[cfg(feature = "native-vt")]
@@ -214,6 +221,18 @@ impl Session {
             shell_pid: self.shell_pid,
             queue: self.output.diagnostics(),
         }
+    }
+
+    pub(super) fn last_output_ms_ago(&self) -> u64 {
+        monotonic_ms().saturating_sub(self.last_output_ms.load(Ordering::Acquire))
+    }
+
+    pub(super) fn output_seq(&self) -> u64 {
+        self.output_seq.load(Ordering::Acquire)
+    }
+
+    pub(super) fn exit_code(&self) -> Option<i32> {
+        self.output.summary().final_exit_code()
     }
 
     #[cfg(all(test, unix))]
@@ -658,6 +677,8 @@ pub(super) fn spawn_with(
     };
 
     let finished = Arc::new(AtomicBool::new(false));
+    let last_output_ms = Arc::new(AtomicU64::new(monotonic_ms()));
+    let output_seq = Arc::new(AtomicU64::new(0));
     let output = Arc::new(OutputQueue::new(Some(hub.wake())));
     let killer = Arc::new(Mutex::new(killer));
     #[cfg(feature = "native-vt")]
@@ -708,6 +729,8 @@ pub(super) fn spawn_with(
         #[cfg(feature = "native-vt")]
         native: native.clone(),
         finished: finished.clone(),
+        last_output_ms: last_output_ms.clone(),
+        output_seq: output_seq.clone(),
     });
 
     // The writer thread owns the PTY input: one ordered queue for keystrokes,
@@ -735,6 +758,8 @@ pub(super) fn spawn_with(
 
     let spawn_at = Instant::now();
     let output_r = output.clone();
+    let last_output_ms_r = last_output_ms.clone();
+    let output_seq_r = output_seq.clone();
     let (start_reader, reader_start) = std::sync::mpsc::channel();
     let reader_thread = thread::Builder::new()
         .name("terax-pty-reader".into())
@@ -754,6 +779,8 @@ pub(super) fn spawn_with(
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        last_output_ms_r.store(monotonic_ms(), Ordering::Release);
+                        output_seq_r.fetch_add(1, Ordering::Release);
                         if output_r.is_closed() {
                             #[cfg(windows)]
                             continue;

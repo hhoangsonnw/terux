@@ -225,6 +225,10 @@ impl AgentLink {
         self.hooked.load(Ordering::Acquire)
     }
 
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::Acquire)
+    }
+
     fn arm(&self) -> bool {
         self.arm_run(&mut self.run.lock().unwrap())
     }
