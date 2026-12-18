@@ -1,6 +1,11 @@
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 
 use base64::Engine as _;
 
@@ -9,9 +14,15 @@ use super::credentials::{
     format_plan_label, load_claude_credentials_with, load_codex_credentials_from,
     parse_claude_credentials_json, parse_codex_auth_json, redact_secrets,
 };
+use super::providers::{
+    DEFAULT_RATE_LIMIT_COOLDOWN_SECS, FetchOutcome, build_http_client, fetch_claude_usage,
+    fetch_codex_usage, format_window_duration_label, parse_claude_usage_response,
+    parse_codex_usage_response, parse_iso8601_ms, parse_retry_after_secs,
+};
 use super::{
-    PROVIDER_SPECS, build_search_dirs, detect_installed_providers_in, find_binary_in_dirs,
-    sanitize_percent,
+    CACHE_TTL_MS, FORCE_MIN_INTERVAL_MS, PROVIDER_SPECS, ProviderQuota, ProviderQuotaStatus,
+    QuotaService, QuotaWindow, build_search_dirs, detect_installed_providers_in,
+    find_binary_in_dirs, sanitize_percent,
 };
 
 fn make_jwt(payload_json: &str) -> String {
@@ -443,4 +454,463 @@ fn regression_keychain_error_unmasked_bounded_files_codex_claims_and_prefix_reda
         scrubbed,
         "failed with [redacted] and Authorization: Bearer [redacted];"
     );
+}
+
+#[test]
+fn iso8601_and_duration_helpers_handle_offsets_leap_days_and_retry_after() {
+    assert_eq!(parse_iso8601_ms("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(
+        parse_iso8601_ms("2024-02-29T12:00:00.5Z"),
+        Some(1_709_208_000_500)
+    );
+    assert_eq!(
+        parse_iso8601_ms("2026-03-10T04:59:59.771647+00:00"),
+        parse_iso8601_ms("2026-03-10T06:59:59.771+02:00")
+    );
+    assert_eq!(
+        parse_iso8601_ms("2026-03-10T00:00:00-07:00"),
+        parse_iso8601_ms("2026-03-10T07:00:00Z")
+    );
+    assert_eq!(
+        parse_iso8601_ms("2026-03-10T05:30:00+0530"),
+        parse_iso8601_ms("2026-03-10T00:00:00Z")
+    );
+
+    assert_eq!(parse_iso8601_ms("2025-02-29T00:00:00Z"), None);
+    assert_eq!(parse_iso8601_ms("2026-13-01T00:00:00Z"), None);
+    assert_eq!(parse_iso8601_ms("2026-03-10T00:00:00"), None);
+
+    assert_eq!(format_window_duration_label(18_000), "5h");
+    assert_eq!(format_window_duration_label(604_800), "7d");
+    assert_eq!(format_window_duration_label(86_400), "1d");
+    assert_eq!(format_window_duration_label(7_200), "2h");
+    assert_eq!(format_window_duration_label(900), "15m");
+    assert_eq!(format_window_duration_label(45), "45s");
+
+    assert_eq!(parse_retry_after_secs(None), DEFAULT_RATE_LIMIT_COOLDOWN_SECS);
+    assert_eq!(parse_retry_after_secs(Some("5")), 10);
+    assert_eq!(parse_retry_after_secs(Some("120")), 120);
+    assert_eq!(parse_retry_after_secs(Some("99999")), 3600);
+}
+
+#[test]
+fn claude_usage_parser_handles_standard_and_enterprise_accounts() {
+    let now_ms = 1_800_000_000_000;
+    let standard = serde_json::json!({
+        "five_hour": {
+            "utilization": 37.5,
+            "resets_at": "2026-03-10T04:59:59.000000+00:00"
+        },
+        "seven_day": {
+            "utilization": 26.0,
+            "resets_at": "2026-03-15T14:59:59.771647+00:00"
+        },
+        "seven_day_opus": null,
+        "seven_day_sonnet": {
+            "utilization": 1.0,
+            "resets_at": "2026-03-16T20:59:59Z"
+        },
+        "extra_usage": {
+            "is_enabled": true,
+            "monthly_limit": 200.0,
+            "used_credits": 14.5,
+            "utilization": 7.25
+        }
+    })
+    .to_string();
+
+    let parsed = parse_claude_usage_response(&standard, Some("Pro".to_owned()), now_ms).unwrap();
+    assert_eq!(parsed.status, ProviderQuotaStatus::Ok);
+    assert_eq!(parsed.plan.as_deref(), Some("Pro"));
+    assert_eq!(parsed.windows.len(), 3);
+    assert_eq!(parsed.windows[0].label, "5h");
+    assert_eq!(parsed.windows[0].used_percent, 37.5);
+    assert!(parsed.windows[0].resets_at_ms.is_some());
+    assert_eq!(parsed.windows[1].label, "7d");
+    assert_eq!(parsed.windows[2].label, "7d Sonnet");
+    assert_eq!(
+        parsed.credits.as_ref().and_then(|c| c.used),
+        Some(14.5)
+    );
+    assert_eq!(
+        parsed.credits.as_ref().and_then(|c| c.limit),
+        Some(200.0)
+    );
+
+    let enterprise = serde_json::json!({
+        "five_hour": null,
+        "seven_day": null,
+        "extra_usage": {
+            "is_enabled": true,
+            "monthly_limit": 500.0,
+            "used_credits": 312.5,
+            "utilization": 62.5
+        }
+    })
+    .to_string();
+    let ent =
+        parse_claude_usage_response(&enterprise, Some("Enterprise".to_owned()), now_ms).unwrap();
+    assert_eq!(ent.windows.len(), 1);
+    assert_eq!(ent.windows[0].id, "extra_usage");
+    assert_eq!(ent.windows[0].label, "Monthly");
+    assert_eq!(ent.windows[0].used_percent, 62.5);
+}
+
+#[test]
+fn codex_usage_parser_handles_windows_additional_limits_and_credits() {
+    let now_ms = 1_800_000_000_000;
+    let payload = serde_json::json!({
+        "plan_type": "plus",
+        "rate_limit": {
+            "primary_window": {
+                "used_percent": 15,
+                "limit_window_seconds": 18000,
+                "reset_at": 1_800_010_000
+            },
+            "secondary_window": {
+                "used_percent": 42.5,
+                "limit_window_seconds": 604800,
+                "reset_after_seconds": 312000
+            }
+        },
+        "additional_rate_limits": [
+            {
+                "limit_name": "Code_Review",
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 12.5,
+                        "limit_window_seconds": 86400,
+                        "reset_after_seconds": 3600
+                    }
+                }
+            }
+        ],
+        "credits": {
+            "has_credits": true,
+            "balance": "14.25"
+        }
+    })
+    .to_string();
+
+    let parsed = parse_codex_usage_response(&payload, Some("Free".to_owned()), now_ms).unwrap();
+    assert_eq!(parsed.status, ProviderQuotaStatus::Ok);
+    assert_eq!(parsed.plan.as_deref(), Some("Plus"));
+    assert_eq!(parsed.windows.len(), 3);
+    assert_eq!(parsed.windows[0].label, "5h");
+    assert_eq!(parsed.windows[0].used_percent, 15.0);
+    assert_eq!(parsed.windows[0].resets_at_ms, Some(1_800_010_000_000));
+    assert_eq!(parsed.windows[1].label, "7d");
+    assert_eq!(
+        parsed.windows[1].resets_at_ms,
+        Some(now_ms + 312_000 * 1000)
+    );
+    assert_eq!(parsed.windows[2].label, "Code Review");
+    assert_eq!(parsed.windows[2].used_percent, 12.5);
+    assert_eq!(
+        parsed.credits.as_ref().and_then(|c| c.balance),
+        Some(14.25)
+    );
+}
+
+#[tokio::test]
+async fn quota_service_coalesces_concurrent_calls_caches_and_handles_cooldown_and_expiry() {
+    let service = QuotaService::default();
+    let detected: Vec<_> = PROVIDER_SPECS
+        .iter()
+        .map(|spec| (spec, matches!(spec.id, "claude" | "gemini")))
+        .collect();
+
+    let claude_calls = Arc::new(AtomicUsize::new(0));
+    let t0 = 1_800_000_000_000_i64;
+
+    let make_ok_quota = |used: f64, ts: i64| ProviderQuota {
+        id: "claude".to_owned(),
+        name: "Claude Code".to_owned(),
+        detected: true,
+        live_supported: true,
+        status: ProviderQuotaStatus::Ok,
+        plan: Some("Pro".to_owned()),
+        windows: vec![QuotaWindow {
+            id: "five_hour".to_owned(),
+            label: "5h".to_owned(),
+            used_percent: used,
+            resets_at_ms: Some(ts + 3_600_000),
+        }],
+        credits: None,
+        stale: false,
+        message: None,
+        updated_at_ms: Some(ts),
+    };
+
+    // Concurrent requests coalesce under singleflight lock.
+    let (s1, s2) = tokio::join!(
+        service.snapshot_with(false, t0, detected.clone(), |id, _| {
+            let counter = Arc::clone(&claude_calls);
+            async move {
+                assert_eq!(id, "claude");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                FetchOutcome::Ok(make_ok_quota(33.0, t0))
+            }
+        }),
+        service.snapshot_with(false, t0, detected.clone(), |id, _| {
+            let counter = Arc::clone(&claude_calls);
+            async move {
+                assert_eq!(id, "claude");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                FetchOutcome::Ok(make_ok_quota(33.0, t0))
+            }
+        })
+    );
+    assert_eq!(claude_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s1.providers.len(), PROVIDER_SPECS.len());
+    assert_eq!(s2, s1);
+
+    let gemini = s1.providers.iter().find(|p| p.id == "gemini").unwrap();
+    assert!(gemini.detected);
+    assert!(!gemini.live_supported);
+    assert_eq!(gemini.status, ProviderQuotaStatus::DetectedNoApi);
+    assert_eq!(gemini.message.as_deref(), Some("Detected · Usage N/A"));
+
+    let codex = s1.providers.iter().find(|p| p.id == "codex").unwrap();
+    assert!(!codex.detected);
+    assert_eq!(codex.status, ProviderQuotaStatus::NotLoggedIn);
+
+    // Within CACHE_TTL_MS without force: uses cache.
+    let cached = service
+        .snapshot_with(false, t0 + CACHE_TTL_MS - 1, detected.clone(), |_, _| async {
+            panic!("should serve cached snapshot inside TTL");
+        })
+        .await;
+    assert_eq!(cached.fetched_at_ms, t0);
+
+    // Within FORCE_MIN_INTERVAL_MS even with force: throttled to cached snapshot.
+    let forced_too_soon = service
+        .snapshot_with(
+            true,
+            t0 + FORCE_MIN_INTERVAL_MS - 1,
+            detected.clone(),
+            |_, _| async { panic!("force throttle should serve cache") },
+        )
+        .await;
+    assert_eq!(forced_too_soon.fetched_at_ms, t0);
+
+    // After FORCE_MIN_INTERVAL_MS with force: 429 enters 120s cooldown preserving last_good as stale.
+    let limited = service
+        .snapshot_with(
+            true,
+            t0 + FORCE_MIN_INTERVAL_MS + 1000,
+            detected.clone(),
+            |_, _| async { FetchOutcome::RateLimited { retry_after_secs: 120 } },
+        )
+        .await;
+    let claude_limited = limited.providers.iter().find(|p| p.id == "claude").unwrap();
+    assert_eq!(claude_limited.status, ProviderQuotaStatus::RateLimited);
+    assert!(claude_limited.stale);
+    assert_eq!(claude_limited.windows.len(), 1);
+    assert_eq!(claude_limited.windows[0].used_percent, 33.0);
+
+    // During active 429 cooldown, even forced refresh skips fetch_live and keeps stale data.
+    let still_limited = service
+        .snapshot_with(
+            true,
+            t0 + FORCE_MIN_INTERVAL_MS + 20_000,
+            detected.clone(),
+            |_, _| async { panic!("should not fetch while rate-limited") },
+        )
+        .await;
+    let claude_cooldown = still_limited
+        .providers
+        .iter()
+        .find(|p| p.id == "claude")
+        .unwrap();
+    assert_eq!(claude_cooldown.status, ProviderQuotaStatus::RateLimited);
+    assert!(claude_cooldown.stale);
+    assert_eq!(claude_cooldown.windows[0].used_percent, 33.0);
+
+    // After cooldown expires: Error preserves stale windows, then AuthExpired clears them.
+    let errored = service
+        .snapshot_with(true, t0 + 200_000, detected.clone(), |_, _| async {
+            FetchOutcome::Error("upstream 502".to_owned())
+        })
+        .await;
+    let claude_err = errored.providers.iter().find(|p| p.id == "claude").unwrap();
+    assert_eq!(claude_err.status, ProviderQuotaStatus::Error);
+    assert!(claude_err.stale);
+    assert_eq!(claude_err.windows.len(), 1);
+
+    let expired = service
+        .snapshot_with(true, t0 + 210_000, detected, |_, _| async {
+            FetchOutcome::AuthExpired {
+                plan: Some("Pro".to_owned()),
+                message: "Token expired - run claude to refresh".to_owned(),
+            }
+        })
+        .await;
+    let claude_exp = expired.providers.iter().find(|p| p.id == "claude").unwrap();
+    assert_eq!(claude_exp.status, ProviderQuotaStatus::AuthExpired);
+    assert!(!claude_exp.stale);
+    assert!(claude_exp.windows.is_empty());
+}
+
+type MockResponseSpec = (&'static str, Vec<(&'static str, &'static str)>, String);
+type MockServerHandle = (
+    String,
+    Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
+    thread::JoinHandle<()>,
+);
+
+fn spawn_mock_http_server(responses: Vec<MockResponseSpec>) -> MockServerHandle {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+
+    let handle = thread::spawn(move || {
+        for (status_line, extra_headers, body) in responses {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).expect("read req");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&raw);
+            let mut hdr_map = HashMap::new();
+            for line in req_text.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    hdr_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                }
+            }
+            captured_clone.lock().unwrap().push(hdr_map);
+
+            let mut resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (hk, hv) in extra_headers {
+                resp.push_str(&format!("{hk}: {hv}\r\n"));
+            }
+            resp.push_str("\r\n");
+            resp.push_str(&body);
+            stream.write_all(resp.as_bytes()).expect("write resp");
+        }
+    });
+
+    (format!("http://{addr}/usage"), captured, handle)
+}
+
+#[tokio::test]
+async fn http_fetchers_send_expected_headers_and_handle_200_401_429_and_redaction() {
+    let now_ms = 1_800_000_000_000_i64;
+    let client = build_http_client().unwrap();
+
+    let claude_json = serde_json::json!({
+        "claudeAiOauth": {
+            "accessToken": "sk-ant-secret-loopback-token",
+            "expiresAt": now_ms + 3_600_000,
+            "subscriptionType": "pro"
+        }
+    })
+    .to_string();
+    let CredentialLoadResult::Loaded(claude_creds) =
+        parse_claude_credentials_json(&claude_json, now_ms)
+    else {
+        panic!("expected claude creds");
+    };
+
+    let codex_jwt = make_jwt(
+        r#"{"exp":1800003600,"https://api.openai.com/auth":{"chatgpt_account_id":"acct-loopback-xyz","chatgpt_plan_type":"plus"}}"#,
+    );
+    let codex_json = serde_json::json!({
+        "tokens": { "access_token": codex_jwt }
+    })
+    .to_string();
+    let CredentialLoadResult::Loaded(codex_creds) = parse_codex_auth_json(&codex_json, now_ms)
+    else {
+        panic!("expected codex creds");
+    };
+
+    let (url, captured, handle) = spawn_mock_http_server(vec![
+        (
+            "200 OK",
+            vec![],
+            r#"{"five_hour":{"utilization":22.0,"resets_at":"2026-03-10T05:00:00Z"},"seven_day":null}"#.to_owned(),
+        ),
+        ("401 Unauthorized", vec![], r#"{"error":"expired"}"#.to_owned()),
+        (
+            "200 OK",
+            vec![],
+            r#"{"plan_type":"team","rate_limit":{"primary_window":{"used_percent":44,"limit_window_seconds":18000,"reset_after_seconds":600}}}"#.to_owned(),
+        ),
+        (
+            "429 Too Many Requests",
+            vec![("Retry-After", "120")],
+            r#"{"error":"slow down"}"#.to_owned(),
+        ),
+    ]);
+
+    let c_ok = fetch_claude_usage(&client, &url, &claude_creds, now_ms).await;
+    let FetchOutcome::Ok(c_quota) = c_ok else {
+        panic!("expected claude 200 ok, got {c_ok:?}");
+    };
+    assert_eq!(c_quota.windows[0].used_percent, 22.0);
+
+    let c_401 = fetch_claude_usage(&client, &url, &claude_creds, now_ms).await;
+    assert!(matches!(c_401, FetchOutcome::AuthExpired { .. }));
+
+    let o_ok = fetch_codex_usage(&client, &url, &codex_creds, now_ms).await;
+    let FetchOutcome::Ok(o_quota) = o_ok else {
+        panic!("expected codex 200 ok, got {o_ok:?}");
+    };
+    assert_eq!(o_quota.plan.as_deref(), Some("Team"));
+    assert_eq!(o_quota.windows[0].used_percent, 44.0);
+
+    let o_429 = fetch_codex_usage(&client, &url, &codex_creds, now_ms).await;
+    assert_eq!(o_429, FetchOutcome::RateLimited { retry_after_secs: 120 });
+
+    handle.join().unwrap();
+
+    {
+        let headers = captured.lock().unwrap();
+        assert_eq!(headers.len(), 4);
+        assert_eq!(
+            headers[0].get("authorization").map(String::as_str),
+            Some("Bearer sk-ant-secret-loopback-token")
+        );
+        assert_eq!(
+            headers[0].get("anthropic-beta").map(String::as_str),
+            Some("oauth-2025-04-20")
+        );
+        assert_eq!(
+            headers[2].get("authorization").map(String::as_str),
+            Some(format!("Bearer {codex_jwt}").as_str())
+        );
+        assert_eq!(
+            headers[2].get("chatgpt-account-id").map(String::as_str),
+            Some("acct-loopback-xyz")
+        );
+    }
+
+    // Closed port transport error never leaks secret tokens or account IDs.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let closed_url = format!(
+        "http://127.0.0.1:{closed_port}/usage?token={codex_jwt}&acct=acct-loopback-xyz"
+    );
+    let FetchOutcome::Error(err_msg) =
+        fetch_codex_usage(&client, &closed_url, &codex_creds, now_ms).await
+    else {
+        panic!("expected transport error");
+    };
+    assert!(!err_msg.contains(&codex_jwt));
+    assert!(!err_msg.contains("acct-loopback-xyz"));
 }

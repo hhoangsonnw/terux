@@ -48,6 +48,10 @@ fn typescript_bindings_match() {
         tauri_specta::Builder::new().commands(super::browser_commands()),
         "browserBindings.ts",
     );
+    check_export(
+        tauri_specta::Builder::new().commands(super::quota_commands()),
+        "quotaBindings.ts",
+    );
 }
 
 fn check_export(builder: tauri_specta::Builder<tauri::Wry>, filename: &str) {

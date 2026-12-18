@@ -514,6 +514,12 @@ command_group!(
     ]
 );
 
+command_group!(
+    quota_handler,
+    quota_commands,
+    [modules::quota::quota_snapshot]
+);
+
 #[cfg(test)]
 #[path = "tests/bindings.rs"]
 mod bindings_tests;
@@ -726,6 +732,7 @@ pub fn run() {
         .manage(modules::browser::credentials::BrowserCredentialsState::default())
         .manage(modules::browser::omnibox::BrowserHistoryState::default())
         .manage(modules::browser::adblock::BrowserAdblockState::default())
+        .manage(modules::quota::QuotaService::default())
         .invoke_handler(move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
             if invoke.message.webview().label().starts_with("browser-") {
                 invoke
@@ -759,6 +766,7 @@ pub fn run() {
                     editor_handler(invoke)
                 }
                 cmd if cmd.starts_with("browser_") => browser_handler(invoke),
+                cmd if cmd.starts_with("quota_") => quota_handler(invoke),
                 "state_stream_open" => modules::state_stream::invoke_open(invoke),
                 "ai_start_turn" => modules::ai::invoke_start_turn(invoke),
                 _ => main_handler(invoke),
