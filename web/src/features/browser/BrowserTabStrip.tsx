@@ -1,12 +1,11 @@
 import { tabWheelPixels } from "@/features/tabs/tabWheel";
-import { Button } from "@/ui/button";
 import { Icon } from "@/ui/Icon";
 import {
   Cancel01Icon,
   Globe02Icon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
-import { createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 
 export type BrowserSubTabSummary = {
   subTabId: number;
@@ -44,13 +43,32 @@ export function BrowserTabStrip(props: {
     Record<string, true>
   >({});
 
+  createEffect(
+    () => props.activeSubTabId,
+    (activeId) => {
+      queueMicrotask(() => {
+        scrollRef
+          ?.querySelector?.(`[data-browser-subtab="${activeId}"]`)
+          ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      });
+    },
+  );
+
   return (
-    <div class="flex h-7 shrink-0 items-center gap-0.5 border-b border-border/60 bg-card/35 px-1.5 select-none">
+    <div
+      role="toolbar"
+      aria-label="Browser tab strip"
+      data-browser-tabstrip=""
+      onDblClick={(event) => {
+        if (event.target === event.currentTarget) props.onNewTab();
+      }}
+      class="@container/strip flex h-7 w-full min-w-0 shrink-0 items-center gap-0.5 border-b border-border/60 bg-card/35 px-1 select-none @[24rem]/strip:px-1.5"
+    >
       <div
         ref={scrollRef}
         role="tablist"
         aria-label="Browser tabs"
-        class="scrollbar-none flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto overflow-y-hidden"
+        class="no-scrollbar flex min-w-0 shrink items-center gap-0.5 overflow-x-auto overflow-y-hidden"
         onWheel={(event) => {
           if (!scrollRef) return;
           const delta = tabWheelPixels(event, scrollRef.clientWidth);
@@ -71,7 +89,7 @@ export function BrowserTabStrip(props: {
             return (
               <div
                 data-browser-subtab={String(tab.subTabId)}
-                class={`group relative flex h-6 max-w-44 min-w-24 shrink-0 items-center rounded-md transition-colors ${
+                class={`group relative flex h-6 w-28 max-w-28 min-w-12 shrink items-center rounded-md transition-colors @[24rem]/strip:w-36 @[24rem]/strip:max-w-36 @[24rem]/strip:min-w-14 @[40rem]/strip:w-44 @[40rem]/strip:max-w-44 ${
                   isActive()
                     ? "bg-background text-foreground shadow-2xs ring-1 ring-border/70"
                     : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
@@ -89,7 +107,11 @@ export function BrowserTabStrip(props: {
                       props.onClose(tab.subTabId);
                     }
                   }}
-                  class="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 pr-1 pl-2 text-left text-[11px] leading-none focus-visible:outline-none"
+                  class={`flex h-full min-w-0 flex-1 items-center gap-1 py-0.5 pl-1.5 text-left text-[11px] leading-none focus-visible:outline-none @[24rem]/strip:gap-1.5 @[24rem]/strip:pl-2 ${
+                    isActive()
+                      ? "pr-5"
+                      : "pr-1.5 group-focus-within:pr-5 group-hover:pr-5"
+                  }`}
                 >
                   <Show
                     when={!tab.loading}
@@ -135,10 +157,10 @@ export function BrowserTabStrip(props: {
                     event.stopPropagation();
                     props.onClose(tab.subTabId);
                   }}
-                  class={`mr-1 flex size-4 shrink-0 items-center justify-center rounded-xs text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground ${
+                  class={`absolute top-1/2 right-1 flex size-4 -translate-y-1/2 items-center justify-center rounded-xs text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground ${
                     isActive()
                       ? "opacity-80 hover:opacity-100"
-                      : "opacity-0 group-hover:opacity-80 hover:opacity-100 focus-visible:opacity-100"
+                      : "opacity-0 group-focus-within:opacity-80 group-hover:opacity-80 hover:opacity-100"
                   }`}
                 >
                   <Icon icon={Cancel01Icon} size={10} strokeWidth={1.85} />
@@ -148,17 +170,15 @@ export function BrowserTabStrip(props: {
           }}
         </For>
       </div>
-      <Button
+      <button
         type="button"
-        variant="ghost"
-        size="icon"
         aria-label="New browser tab"
         title="New tab in this browser window (Cmd+T)"
         onClick={() => props.onNewTab()}
-        class="size-6 shrink-0 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+        class="flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 @[24rem]/strip:size-6"
       >
         <Icon icon={PlusSignIcon} size={13} strokeWidth={1.85} />
-      </Button>
+      </button>
     </div>
   );
 }

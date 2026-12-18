@@ -1273,4 +1273,37 @@ describe("BrowserPane", () => {
       }),
     );
   });
+
+  it("places + immediately after the rightmost sub-tab with responsive shrinking tabs", () => {
+    const ui = render(() => (
+      <BrowserPane
+        tabId={43}
+        url="https://example.com/"
+        visible={true}
+        workspace={{ kind: "local" }}
+        onStateChange={vi.fn()}
+      />
+    ));
+    flush();
+
+    const strip = ui.container.querySelector("[data-browser-tabstrip]");
+    expect(strip).not.toBeNull();
+    expect(strip?.className).toContain("@container/strip");
+
+    const tablist = ui.getByRole("tablist", { name: "Browser tabs" });
+    const newTabBtn = ui.getByRole("button", { name: "New browser tab" });
+    expect(tablist.nextElementSibling).toBe(newTabBtn);
+    expect(tablist.className).not.toContain("flex-1");
+    expect(tablist.className).toContain("shrink");
+
+    fireEvent.dblClick(strip as HTMLElement);
+    flush();
+    const subTabs = ui.container.querySelectorAll("[data-browser-subtab]");
+    expect(subTabs).toHaveLength(2);
+    for (const subTab of subTabs) {
+      expect(subTab.className.split(/\s+/)).toContain("shrink");
+      expect(subTab.className).not.toContain("shrink-0");
+    }
+    expect(tablist.nextElementSibling).toBe(newTabBtn);
+  });
 });
