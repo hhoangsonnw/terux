@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::json;
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, Webview};
 use terax_ai::{
     runtime::Transport,
     tools::{redact_sensitive, security},
@@ -224,7 +224,7 @@ fn valid_subject(subject: &str) -> bool {
 #[specta::specta]
 pub async fn ai_generate_commit_message(
     app: AppHandle,
-    window: WebviewWindow,
+    window: Webview,
     repo_root: String,
     model_id: Option<String>,
     workspace: Option<WorkspaceEnv>,
@@ -357,7 +357,7 @@ fn inline_key(owner: &str, id: &str) -> Result<String, String> {
 #[specta::specta]
 pub async fn ai_complete_inline(
     app: AppHandle,
-    window: WebviewWindow,
+    window: Webview,
     request: InlineCompletionRequest,
 ) -> Result<String, String> {
     let state = app.state::<RuntimeState>();
@@ -437,7 +437,7 @@ pub async fn ai_complete_inline(
 #[specta::specta]
 pub async fn ai_cancel_inline(
     app: AppHandle,
-    window: WebviewWindow,
+    window: Webview,
     request_id: String,
 ) -> Result<(), String> {
     let key = inline_key(window.label(), &request_id)?;

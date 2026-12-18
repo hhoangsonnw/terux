@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, Webview};
 
 /// Identifier of the shipped application; a bench build must not run under it.
 const PRODUCT_IDENTIFIER: &str = "app.terux.desktop";
@@ -155,7 +155,7 @@ fn order_out() -> String {
 pub async fn bench_window(app: AppHandle, action: WindowAction) -> Result<Value, String> {
     guard(&app)?;
     let window = app
-        .get_webview_window("main")
+        .get_webview("main")
         .ok_or_else(|| "no main window".to_string())?;
     platform::run(app, window, action).await
 }
@@ -214,7 +214,7 @@ mod platform {
 
     pub async fn run(
         app: AppHandle,
-        window: WebviewWindow,
+        window: Webview,
         action: WindowAction,
     ) -> Result<Value, String> {
         match action {
@@ -397,7 +397,7 @@ mod platform {
         json!({"ok": true})
     }
 
-    async fn text_input(window: &WebviewWindow, op: String, text: String) -> Result<Value, String> {
+    async fn text_input(window: &Webview, op: String, text: String) -> Result<Value, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         window
             .with_webview(move |platform| {
@@ -470,7 +470,7 @@ mod platform {
 
     fn ns_window(app: &AppHandle) -> &'static AnyObject {
         let window = app
-            .get_webview_window("main")
+            .get_window("main")
             .expect("main window exists while the bench runs");
         let pointer = window.ns_window().expect("main window has an NSWindow");
         // Tauri owns the NSWindow for the life of the process; callers run on the main thread.
@@ -525,7 +525,7 @@ mod platform {
     /// Mimics what AppKit sends while the user drags a window edge: the content view is told and
     /// forwards to its subviews; the web view (reached through wry, not by class name) is told
     /// directly when that did not arrive. Reports whether it ended up in live resize.
-    async fn live_resize(window: &WebviewWindow, begin: bool) -> Result<Value, String> {
+    async fn live_resize(window: &Webview, begin: bool) -> Result<Value, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let app = window.app_handle().clone();
         window
@@ -554,7 +554,7 @@ mod platform {
         rx.await.map_err(|error| format!("live resize: {error}"))
     }
 
-    async fn snapshot(window: &WebviewWindow) -> Result<Value, String> {
+    async fn snapshot(window: &Webview) -> Result<Value, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let app = window.app_handle().clone();
         window
@@ -668,7 +668,7 @@ mod platform {
         backing_pixels: f64,
     }
 
-    async fn layers(window: &WebviewWindow) -> Result<Value, String> {
+    async fn layers(window: &Webview) -> Result<Value, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         window
             .with_webview(move |platform| {
@@ -693,7 +693,7 @@ mod platform {
         rx.await.map_err(|error| format!("layers: {error}"))
     }
 
-    async fn gc(window: &WebviewWindow) -> Result<Value, String> {
+    async fn gc(window: &Webview) -> Result<Value, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         window
             .with_webview(move |platform| {
@@ -719,7 +719,7 @@ mod platform {
 
     pub async fn run(
         _app: AppHandle,
-        _window: WebviewWindow,
+        _window: Webview,
         _action: WindowAction,
     ) -> Result<Value, String> {
         Err("bench window control is implemented for macOS only".to_string())

@@ -65,7 +65,7 @@ pub fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 #[tauri::command]
 #[specta::specta]
 pub fn window_set_backdrop(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     enabled: bool,
     dark: bool,
     background: Option<String>,
@@ -74,7 +74,7 @@ pub fn window_set_backdrop(
         .as_deref()
         .and_then(parse_hex_rgb)
         .unwrap_or_else(|| fallback_background(dark));
-    set_backdrop(&window, enabled, dark, rgb)
+    set_backdrop(&webview, enabled, dark, rgb)
 }
 
 #[cfg(target_os = "windows")]
@@ -99,27 +99,28 @@ fn os_build() -> u32 {
 
 #[cfg(target_os = "macos")]
 fn set_backdrop(
-    window: &tauri::WebviewWindow,
+    webview: &tauri::Webview,
     enabled: bool,
     _dark: bool,
     rgb: [u8; 3],
 ) -> Result<(), String> {
     use window_vibrancy::{NSVisualEffectMaterial, apply_vibrancy, clear_vibrancy};
 
+    let window = webview.window();
     if enabled {
-        set_window_see_through(window, true, rgb)?;
+        set_window_see_through(webview, true, rgb)?;
         // UnderWindowBackground is the material meant for a whole-window
         // backdrop; Sidebar/HudWindow are for panels drawn on top of content.
         apply_vibrancy(
-            window,
+            &window,
             NSVisualEffectMaterial::UnderWindowBackground,
             None,
             None,
         )
         .map_err(|e| e.to_string())
     } else {
-        clear_vibrancy(window).map_err(|e| e.to_string())?;
-        set_window_see_through(window, false, rgb)
+        clear_vibrancy(&window).map_err(|e| e.to_string())?;
+        set_window_see_through(webview, false, rgb)
     }
 }
 
@@ -158,14 +159,14 @@ unsafe fn set_draws_background(
 /// it is the only way to toggle the web view's own fill at runtime.
 #[cfg(target_os = "macos")]
 fn set_window_see_through(
-    window: &tauri::WebviewWindow,
+    webview: &tauri::Webview,
     see_through: bool,
     rgb: [u8; 3],
 ) -> Result<(), String> {
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSColor, NSWindow};
 
-    window
+    webview
         .with_webview(move |platform| unsafe {
             // The closure runs on the main thread, which owns both objects.
             let ns_window = platform.ns_window() as *mut NSWindow;
@@ -196,23 +197,24 @@ fn set_window_see_through(
 // borderless chrome paints its own rounded corners over a transparent frame.
 #[cfg(target_os = "windows")]
 fn set_backdrop(
-    window: &tauri::WebviewWindow,
+    webview: &tauri::Webview,
     enabled: bool,
     dark: bool,
     _rgb: [u8; 3],
 ) -> Result<(), String> {
     use window_vibrancy::{apply_mica, clear_mica};
 
+    let window = webview.window();
     if enabled {
-        apply_mica(window, Some(dark)).map_err(|e| e.to_string())
+        apply_mica(&window, Some(dark)).map_err(|e| e.to_string())
     } else {
-        clear_mica(window).map_err(|e| e.to_string())
+        clear_mica(&window).map_err(|e| e.to_string())
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn set_backdrop(
-    _window: &tauri::WebviewWindow,
+    _webview: &tauri::Webview,
     _enabled: bool,
     _dark: bool,
     _rgb: [u8; 3],

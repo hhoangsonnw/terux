@@ -11,7 +11,7 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::Value;
 use tauri::ipc::{CommandArg, CommandItem, Invoke, InvokeBody};
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, Webview};
 use terax_ai::{
     history::Conversation,
     prompt::{self, Attachment, Environment},
@@ -249,7 +249,7 @@ pub(crate) fn invoke_start_turn(invoke: Invoke<tauri::Wry>) -> bool {
             message: &message,
             acl: &acl,
         };
-        let window = WebviewWindow::from_command(item("window"))?;
+        let window = Webview::from_command(item("window"))?;
         let app = AppHandle::from_command(item("app"))?;
         let request = StartTurn::from_command(item("request"))?;
         ai_start_turn(app, window, request, admission)
@@ -262,7 +262,7 @@ pub(crate) fn invoke_start_turn(invoke: Invoke<tauri::Wry>) -> bool {
 #[specta::specta]
 pub(crate) async fn ai_start_turn(
     app: AppHandle,
-    window: WebviewWindow,
+    window: Webview,
     request: StartTurn,
     admission: AdmittedTurn,
 ) -> Result<Outcome, String> {
@@ -406,7 +406,7 @@ fn prepare_retry(conversation: &mut Conversation, id: &str) -> Result<(), String
 #[specta::specta]
 pub async fn ai_approval_decision(
     app: AppHandle,
-    window: WebviewWindow,
+    window: Webview,
     id: String,
     approval_id: String,
     approved: bool,
@@ -420,7 +420,7 @@ pub async fn ai_approval_decision(
 #[specta::specta]
 pub async fn ai_cancel_turn(
     app: AppHandle,
-    window: WebviewWindow,
+    window: Webview,
     id: String,
 ) -> Result<(), String> {
     app.state::<RuntimeState>()
@@ -433,7 +433,7 @@ pub async fn ai_cancel_turn(
 #[specta::specta]
 pub async fn ai_pending_plan(
     app: AppHandle,
-    window: WebviewWindow,
+    window: Webview,
     id: String,
 ) -> Result<Vec<QueuedEdit>, String> {
     let state = app.state::<RuntimeState>();
@@ -447,7 +447,7 @@ pub async fn ai_pending_plan(
 #[specta::specta]
 pub async fn ai_plan_decision(
     app: AppHandle,
-    window: WebviewWindow,
+    window: Webview,
     id: String,
     edit_id: String,
     accept: bool,

@@ -143,7 +143,7 @@ pub(super) fn write_clipboard(app: &tauri::AppHandle, owner: &str, text: &str) -
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *accepting
-        && app.get_webview_window(owner).is_some()
+        && app.get_webview(owner).is_some()
         && app
             .try_state::<Clipboard<tauri::Wry>>()
             .is_some_and(|clipboard| clipboard.write_text(text).is_ok())

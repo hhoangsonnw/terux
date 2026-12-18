@@ -91,7 +91,7 @@ pub mod macos {
     }
 
     fn occluded(app: &AppHandle) -> Option<bool> {
-        let window = app.get_webview_window("main")?;
+        let window = app.get_window("main")?;
         let pointer = window.ns_window().ok()?;
         // Tauri owns this NSWindow; notification callbacks run on the main queue.
         let native = unsafe { &*pointer.cast::<NSWindow>() };
@@ -123,14 +123,14 @@ pub mod macos {
                 pty.set_window_hidden("main", next.hidden());
             }
         }
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.emit("terax:window-presentation", next);
+        if let Some(webview) = app.get_webview("main") {
+            let _ = webview.emit("terax:window-presentation", next);
         }
     }
 
     pub fn install(app: &AppHandle) {
         uninstall();
-        let Some(window) = app.get_webview_window("main") else {
+        let Some(window) = app.get_window("main") else {
             return;
         };
         let Ok(pointer) = window.ns_window() else {

@@ -545,8 +545,8 @@ pub fn spawn(
                 if notification.kind == NotificationKind::CommandDone
                     && crate::modules::agent_notification::settings(&notifier).enabled
                     && notifier
-                        .get_webview_window(&owner_for_notify)
-                        .and_then(|w| w.is_focused().ok())
+                        .get_webview(&owner_for_notify)
+                        .and_then(|w| w.window().is_focused().ok())
                         == Some(false)
                 {
                     let title = notification.title.as_deref().unwrap_or("Command finished");

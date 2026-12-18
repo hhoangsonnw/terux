@@ -9,7 +9,7 @@ use reqwest::Method;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{InvokeBody, JavaScriptChannelId, Request, Response};
-use tauri::{State, WebviewWindow};
+use tauri::{State, Webview};
 use terax_ai::runtime::RequestError;
 
 mod clients;
@@ -412,7 +412,7 @@ struct StreamRequest {
 
 #[tauri::command]
 pub async fn ai_http_stream(
-    window: WebviewWindow,
+    window: Webview,
     state: State<'_, AiStreamState>,
     request: Request<'_>,
 ) -> Result<(), String> {
@@ -430,7 +430,7 @@ pub async fn ai_http_stream(
         allow_private_network,
         on_event,
     } = serde_json::from_str(metadata).map_err(|e| e.to_string())?;
-    let on_event = on_event.channel_on::<_, Response>(window.as_ref().clone());
+    let on_event = on_event.channel_on::<_, Response>(window.clone());
     let body = request_body(request.body())?;
     let (lease, registration) = state.start(window.label(), &request_id)?;
     tauri::async_runtime::spawn(async move {
@@ -547,7 +547,7 @@ where
 #[tauri::command]
 #[specta::specta]
 pub async fn ai_http_cancel(
-    window: WebviewWindow,
+    window: Webview,
     state: State<'_, AiStreamState>,
     request_id: String,
 ) -> Result<(), String> {
@@ -560,7 +560,7 @@ pub async fn ai_http_cancel(
 #[tauri::command]
 #[specta::specta]
 pub async fn ai_http_ack(
-    window: WebviewWindow,
+    window: Webview,
     state: State<'_, AiStreamState>,
     request_id: String,
     bytes: u64,

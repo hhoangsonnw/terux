@@ -148,8 +148,14 @@ async fn open_settings_window(app: tauri::AppHandle, tab: Option<String>) -> Res
     // A normal-level child stays above Terax but recedes with the app on macOS.
     // Never combine the macOS parent with always_on_top; that breaks WebView
     // compositing and can hide Settings behind the main window (#33, #957).
-    let builder = if let Some(main) = app.get_webview_window("main") {
-        builder.parent(&main).map_err(|e| e.to_string())?
+    let builder = if let Some(main) = app.get_window("main") {
+        #[cfg(target_os = "macos")]
+        let builder = builder.parent_raw(main.ns_window().map_err(|e| e.to_string())?);
+        #[cfg(windows)]
+        let builder = builder.owner_raw(main.hwnd().map_err(|e| e.to_string())?);
+        #[cfg(target_os = "linux")]
+        let builder = builder.transient_for_raw(&main.gtk_window().map_err(|e| e.to_string())?);
+        builder
     } else {
         builder
     };
@@ -175,7 +181,7 @@ async fn open_settings_window(app: tauri::AppHandle, tab: Option<String>) -> Res
     }
 
     #[cfg(target_os = "macos")]
-    if let Some(main) = app.get_webview_window("main") {
+    if let Some(main) = app.get_window("main") {
         if let (Ok(main_pos), Ok(main_size), Ok(settings_size)) = (
             main.outer_position(),
             main.outer_size(),
@@ -561,6 +567,11 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("terax-state", modules::state_stream::protocol)
         .register_asynchronous_uri_scheme_protocol("asset", fs::assets::serve)
         .on_page_load(|webview, payload| {
+            // Child browser webviews run arbitrary external or local HTML content;
+            // their navigation must never tear down main-window streams or PTYs.
+            if webview.label().starts_with("browser-") {
+                return;
+            }
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 if let Some(state) = webview.try_state::<modules::state_stream::StateStream>() {
                     state.page_started(webview.label(), webview.app_handle());
@@ -612,7 +623,7 @@ pub fn run() {
                 log::warn!("could not start Terax control server: {error}");
             }
             #[cfg(target_os = "macos")]
-            if let Some(main) = _app.get_webview_window("main") {
+            if let Some(main) = _app.get_window("main") {
                 let handle = _app.handle().clone();
                 main.on_window_event(move |event| {
                     // CloseRequested can be cancelled by the frontend guard.
@@ -668,6 +679,12 @@ pub fn run() {
         .manage(modules::workspace_state::WorkspaceService::default())
         .manage(modules::projects::ProjectsState::default())
         .invoke_handler(move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+            if invoke.message.webview().label().starts_with("browser-") {
+                invoke
+                    .resolver
+                    .reject("browser webviews do not have IPC access");
+                return true;
+            }
             #[cfg(feature = "bench")]
             if matches!(
                 invoke.message.command(),

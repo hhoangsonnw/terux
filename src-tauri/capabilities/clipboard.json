@@ -3,7 +3,7 @@
   "identifier": "clipboard",
   "description": "Native clipboard read/write for terminal copy and paste on desktop platforms.",
   "platforms": ["linux", "macOS", "windows"],
-  "windows": [
+  "webviews": [
     "main",
     "quick-terminal"
   ],

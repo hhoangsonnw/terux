@@ -193,7 +193,7 @@ pub async fn lsp_probe(app: tauri::AppHandle, command: String, refresh: bool) ->
 #[allow(clippy::too_many_arguments)]
 pub async fn lsp_spawn(
     app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, LspState>,
     registry: tauri::State<'_, WorkspaceRegistry>,
     command: String,
@@ -287,7 +287,7 @@ fn resolve_root(path: &str, markers: &[String]) -> Option<String> {
 #[tauri::command]
 #[specta::specta]
 pub async fn lsp_send(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, LspState>,
     id: u32,
     message: String,
@@ -303,7 +303,7 @@ pub async fn lsp_send(
 #[tauri::command]
 #[specta::specta]
 pub async fn lsp_kill(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, LspState>,
     id: u32,
 ) -> Result<(), String> {

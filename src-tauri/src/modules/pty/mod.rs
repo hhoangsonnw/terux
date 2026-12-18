@@ -422,7 +422,7 @@ pub async fn pty_open(
     let owner: Arc<str> = Arc::from(webview.label());
     let begin = || {
         state.begin_open(id, owner.clone(), pane_id, || {
-            app.get_webview_window(&owner).is_some()
+            app.get_webview(&owner).is_some()
         })
     };
     if let Some((tab, leaf)) = tab_id.zip(pane_id) {

@@ -298,7 +298,7 @@ pub async fn agent_focus(webview: Webview, focus: AgentFocus) -> Result<(), Stri
     let mut registry = service.lock();
     if webview
         .app_handle()
-        .get_webview_window(webview.label())
+        .get_webview(webview.label())
         .is_none()
     {
         return Err("agent focus window is unavailable".into());

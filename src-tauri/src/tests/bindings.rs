@@ -107,3 +107,28 @@ fn webviews_can_close_windows_but_cannot_replace_native_menus() {
         assert!(!allows("plugin:menu|set_as_window_menu"));
     }
 }
+
+#[test]
+fn browser_child_webviews_have_no_capability_access() {
+    let mut context = super::app_context();
+    let authority = context.runtime_authority_mut();
+    let remote = tauri::ipc::Origin::Remote {
+        url: tauri::Url::parse("https://example.com").unwrap(),
+    };
+    for origin in [&tauri::ipc::Origin::Local, &remote] {
+        for command in [
+            "plugin:window|close",
+            "plugin:clipboard-manager|read_text",
+            "plugin:clipboard-manager|write_text",
+            "plugin:opener|open_url",
+            "plugin:process|exit",
+        ] {
+            assert!(
+                authority
+                    .resolve_access(command, "main", "browser-1", origin)
+                    .is_none(),
+                "expected no access to {command} for child webview under origin {origin}"
+            );
+        }
+    }
+}

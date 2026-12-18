@@ -104,7 +104,7 @@ fn sanitize_initial_dir(initial_dir: Option<String>) -> Option<String> {
 #[specta::specta]
 pub async fn fs_pick_paths(
     app: AppHandle,
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     mode: PickMode,
     initial_dir: Option<String>,
 ) -> Result<Vec<String>, String> {
@@ -131,7 +131,7 @@ mod platform {
 
     pub async fn pick_paths(
         app: AppHandle,
-        window: tauri::WebviewWindow,
+        window: tauri::Window,
         mode: PickMode,
         initial_dir: Option<String>,
         guard: PickerGuard,
@@ -210,7 +210,7 @@ mod platform {
 
     pub async fn pick_paths(
         app: AppHandle,
-        _window: tauri::WebviewWindow,
+        _window: tauri::Window,
         mode: PickMode,
         initial_dir: Option<String>,
         guard: PickerGuard,
@@ -261,7 +261,7 @@ mod platform {
 
     pub async fn pick_paths(
         _app: AppHandle,
-        _window: tauri::WebviewWindow,
+        _window: tauri::Window,
         mode: PickMode,
         initial_dir: Option<String>,
         guard: PickerGuard,

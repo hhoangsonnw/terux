@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, Webview};
 use terax_ai::wire::{KEYRING_SERVICE, PROVIDERS};
 use terax_state::{settings::SttProvider, settings_store::SettingsStore};
 
@@ -38,7 +38,7 @@ async fn read_key(app: AppHandle, account: &str) -> Result<Option<String>, Strin
         .map(|value| value.filter(|key| !key.is_empty()))
 }
 
-fn require_main(window: &WebviewWindow) -> Result<(), String> {
+fn require_main(window: &Webview) -> Result<(), String> {
     if window.label() != "main" {
         return Err("Voice input belongs to the main window".into());
     }
@@ -47,7 +47,7 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 #[specta::specta]
-pub async fn ai_voice_status(window: WebviewWindow, app: AppHandle) -> Result<VoiceStatus, String> {
+pub async fn ai_voice_status(window: Webview, app: AppHandle) -> Result<VoiceStatus, String> {
     require_main(&window)?;
     let provider = app
         .state::<SettingsStore>()
@@ -65,7 +65,7 @@ pub async fn ai_voice_status(window: WebviewWindow, app: AppHandle) -> Result<Vo
 #[tauri::command]
 #[specta::specta]
 pub async fn ai_transcribe_voice(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     provider: SttProvider,
     mime: String,
