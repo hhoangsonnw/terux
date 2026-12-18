@@ -189,9 +189,9 @@ it("keeps the same editor and undo history when its owning space becomes inactiv
     overrideLanguage: null,
   };
   const another = {
-    kind: "preview",
+    kind: "browser",
     id: 12,
-    title: "Preview",
+    title: "Browser",
     url: "",
     cold: false,
   };

@@ -96,7 +96,7 @@ export function TabIcon(props: { tab: Tab_Serialize; agents?: TabAgents }) {
   );
   const icon = () => {
     switch (props.tab.kind) {
-      case "preview":
+      case "browser":
         return Globe02Icon;
       case "git-history":
         return Clock01Icon;

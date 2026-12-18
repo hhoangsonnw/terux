@@ -193,14 +193,14 @@ it("renders inactive topic tabs on expansion and dispatches cross-space drops", 
       {
         id: 3,
         cold: true,
-        title: "Preview",
-        kind: "preview",
+        title: "Browser",
+        kind: "browser",
         url: "https://example.org",
       },
     ],
   });
   flush();
-  const tab = dialog.getByRole("button", { name: "Preview" });
+  const tab = dialog.getByRole("button", { name: "Browser" });
   const first = dialog.getByRole("button", { name: "First" });
   Object.defineProperty(document, "elementFromPoint", {
     configurable: true,

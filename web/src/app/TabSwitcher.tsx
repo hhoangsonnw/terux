@@ -78,6 +78,7 @@ export function TabSwitcherHud(props: {
       {(s) => (
         <div
           aria-hidden="true"
+          data-overlay-occlusion="true"
           class="pointer-events-none fixed inset-0 z-[100] flex items-center justify-center"
         >
           <div class="flex max-h-[60vh] w-72 flex-col gap-0.5 overflow-y-auto rounded-2xl border border-border bg-popover p-1.5 shadow-2xl ring-1 ring-foreground/5">

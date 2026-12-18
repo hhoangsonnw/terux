@@ -314,18 +314,6 @@ export const commands = {
 	sshListHosts: (options?: InvokeOptions) => __TAURI_INVOKE<SshHostEntry_Serialize[]>("ssh_list_hosts", undefined, options),
 	sshSaveHost: (entry: SshHostEntry_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SshHostEntry_Serialize[]>("ssh_save_host", { entry }, options),
 	sshDeleteHost: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<SshHostEntry_Serialize[]>("ssh_delete_host", { id }, options),
-	browserNavigate: (tabId: number, url: string, bounds: BrowserBounds, visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BrowserStateSnapshot_Serialize>("browser_navigate", { tabId, url, bounds, visible }, options),
-	browserOpenArtifact: (tabId: number, path: string, bounds: BrowserBounds, visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BrowserStateSnapshot_Serialize>("browser_open_artifact", { tabId, path, bounds, visible }, options),
-	browserSetBounds: (tabId: number, bounds: BrowserBounds, visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_set_bounds", { tabId, bounds, visible }, options),
-	browserBack: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_back", { tabId }, options),
-	browserForward: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_forward", { tabId }, options),
-	browserReload: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_reload", { tabId }, options),
-	browserStop: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_stop", { tabId }, options),
-	browserFind: (tabId: number, query: string, forward: boolean, matchCase: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_find", { tabId, query, forward, matchCase }, options),
-	browserFindClear: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_find_clear", { tabId }, options),
-	browserToggleDevtools: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("browser_toggle_devtools", { tabId }, options),
-	browserClose: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_close", { tabId }, options),
-	browserState: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<BrowserStateSnapshot_Serialize | null>("browser_state", { tabId }, options),
 	stateStreamOpen: (options?: InvokeOptions) => __TAURI_INVOKE<string>("state_stream_open", undefined, options),
 	aiStartTurn: (request: StartTurn_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Outcome>("ai_start_turn", { request }, options),
 };
@@ -599,39 +587,6 @@ export type BackgroundProcInfo_Serialize = {
 export type BranchCreated = {
 	name: string,
 	commit: string,
-};
-
-export type BrowserBounds = {
-	x: number | null,
-	y: number | null,
-	width: number | null,
-	height: number | null,
-};
-
-export type BrowserStateSnapshot = BrowserStateSnapshot_Serialize | BrowserStateSnapshot_Deserialize;
-
-export type BrowserStateSnapshot_Deserialize = {
-	tabId: number,
-	url: string,
-	title: string,
-	favicon?: string | null,
-	loading: boolean,
-	canGoBack: boolean,
-	canGoForward: boolean,
-	devtoolsOpen: boolean,
-	artifactPath?: string | null,
-};
-
-export type BrowserStateSnapshot_Serialize = {
-	tabId: number,
-	url: string,
-	title: string,
-	favicon: string | null,
-	loading: boolean,
-	canGoBack: boolean,
-	canGoForward: boolean,
-	devtoolsOpen: boolean,
-	artifactPath: string | null,
 };
 
 export type BufferPoint = {

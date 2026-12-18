@@ -35,6 +35,10 @@ export type PaneCapabilities = {
     codeComplete?(): void;
   };
   "git-history": { search?: PaneSearch<"git-history"> };
+  browser: {
+    search?: PaneSearch<"browser">;
+    openSearch?(): void;
+  };
 };
 
 type RuntimeKind = keyof PaneCapabilities;
@@ -213,6 +217,10 @@ export function createPaneRuntime(
       return item?.kind === "terminal" ? item.capabilities : undefined;
     },
     editor: activeEditor,
+    browser: () => {
+      const item = current();
+      return item?.kind === "browser" ? item.capabilities : undefined;
+    },
     search: () => current()?.capabilities.search,
   };
 }

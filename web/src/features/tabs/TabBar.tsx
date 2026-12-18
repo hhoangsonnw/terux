@@ -8,6 +8,10 @@ import type {
   TabGroup_Serialize,
 } from "@/core/commands";
 import { GIT_TEXT } from "@/ui/gitColors";
+import {
+  isWebArtifactPath,
+  pathToFileUrl,
+} from "@/features/browser/lib/artifact";
 import type { HeaderDropSlot } from "@/features/header/headerFileDrop";
 import {
   finishTabPointerGesture,
@@ -450,6 +454,14 @@ export function TabBar(props: {
           },
         );
     }
+    if (tab.kind === "editor" && isWebArtifactPath(tab.path)) {
+      actions.push({
+        label: "Open in Browser",
+        icon: Globe02Icon,
+        select: () =>
+          openTab({ kind: "browser", url: pathToFileUrl(tab.path) }),
+      });
+    }
     actions.push(
       {
         label: "Close tabs to the right",
@@ -639,10 +651,10 @@ export function TabBar(props: {
       select: () => props.onNewEditor?.(),
     },
     {
-      label: "Preview",
+      label: "Browser",
       shortcut: props.shortcut?.("tab.newPreview"),
       icon: Globe02Icon,
-      select: () => openTab({ kind: "preview", url: "" }),
+      select: () => openTab({ kind: "browser", url: "" }),
     },
     {
       label: "Git Graph",

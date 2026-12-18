@@ -422,10 +422,16 @@ Use shared primitives in `web/src/ui/`, Tailwind v4 and the existing theme token
 
 ### Tauri capabilities
 
-`src-tauri/capabilities/default.json` is the allowlist for plugin APIs available to the webview. New plugins (dialog, autostart, updater, window-state, store, opener, os, log are wired in `lib.rs`) typically need:
+`src-tauri/capabilities/default.json` is the allowlist for plugin APIs available to the webview. Capabilities MUST scope by `"webviews": ["main", ...]` rather than `"windows": ["main"]` so child browser webviews (`browser-*` attached to window `"main"`) receive zero Tauri capability access. `lib.rs` also rejects any IPC invoke from `browser-*` labels and skips `on_page_load` resets for child browser webviews. New plugins (dialog, autostart, updater, window-state, store, opener, os, log are wired in `lib.rs`) typically need:
 1. `Cargo.toml` dependency
 2. `.plugin(...)` call in `lib.rs` `run()`
 3. capability entry in `default.json`
+
+### Native Browser and multiwebview conventions
+
+- **Do not use `WebviewWindow` / `get_webview_window` for `"main"`**: Once a `Browser` child webview (`browser-<tabId>`) attaches to window `"main"`, Tauri's `is_webview_window()` returns `false`, causing `get_webview_window("main")` to return `None` and `WebviewWindow` command extractors to fail. Main-window commands take `tauri::Webview` (or `tauri::Window`) and use `app.get_webview("main")` / `app.get_window("main")`.
+- **Lazy bindings**: Browser host commands live in `web/src/core/browserBindings.ts` (outside eager `bindings.ts`) and `BrowserPane` is lazy-loaded via `features/preview/registry.tsx` to preserve the startup JS budget.
+- **Native overlay occlusion**: Native child `WKWebView` panes sit above the main HTML view on macOS; `overlayWatch.ts` hides active child browser webviews whenever menus, dialogs, popovers, command palettes, or tab switchers open.
 
 ### Cross-platform conventions
 

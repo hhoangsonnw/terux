@@ -1,5 +1,5 @@
 export type SearchTarget = {
-  kind: "terminal" | "editor" | "git-history";
+  kind: "terminal" | "editor" | "git-history" | "browser";
   setQuery: (query: string) => void;
   clearQuery: () => void;
   findNext?: (query: string) => void;

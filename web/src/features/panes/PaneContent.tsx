@@ -64,7 +64,7 @@ export type PaneContentRegistry = {
 const LABELS: Record<PaneKind, string> = {
   terminal: "Terminal",
   editor: "Editor",
-  preview: "Preview",
+  browser: "Browser",
   markdown: "Markdown preview",
   "ai-diff": "AI diff",
   "git-diff": "Git diff",
@@ -107,7 +107,10 @@ export function PaneContent(props: {
     const kind = props.content.kind;
     if (
       !runtime ||
-      (kind !== "terminal" && kind !== "editor" && kind !== "git-history")
+      (kind !== "terminal" &&
+        kind !== "editor" &&
+        kind !== "git-history" &&
+        kind !== "browser")
     )
       return () => {};
     const scope = () => {

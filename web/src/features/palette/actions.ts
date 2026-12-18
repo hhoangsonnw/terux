@@ -110,7 +110,7 @@ const catalogue: Entry[] = [
   },
   {
     id: "tab.newPreview",
-    title: "New web preview",
+    title: "New browser tab",
     group: "Tabs",
     keywords: ["browser", "web", "localhost", "preview"],
     icon: Globe02Icon,

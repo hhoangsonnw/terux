@@ -9,6 +9,7 @@ import { hostRevealPath, revealLabel } from "@/core/desktopPaths";
 import { parentDir } from "@/core/pathParent";
 import { IS_MAC, IS_WINDOWS, isPrimaryModifierPressed } from "@/core/platform";
 import { writeClipboardText } from "@/core/textClipboard";
+import { isWebArtifactPath } from "@/features/browser/lib/artifact";
 import { excludeNestedSources } from "@/features/explorer/lib/batchMove";
 import { Button } from "@/ui/button";
 import { FileIcon, FolderIcon } from "@/ui/FileIcon";
@@ -68,6 +69,7 @@ type Props = {
   preferences: Preferences;
   activeFilePath?: string | null;
   onOpenFile(path: string, pin?: boolean): void;
+  onOpenInBrowser?(path: string): void;
   onRevealInTerminal?(path: string): void;
   onOpenInSourceControl?(path: string): void;
   onOpenGitHistory?(path: string): void;
@@ -715,6 +717,8 @@ function Explorer(props: Props & { scope: Scope }) {
     };
     if (menu.paths.length <= 1) {
       if (!directory) item("Open", () => props.onOpenFile(path, !menu.search));
+      if (!directory && props.onOpenInBrowser && isWebArtifactPath(path))
+        item("Open in Browser", () => props.onOpenInBrowser?.(path));
       if (directory && props.onRevealInTerminal)
         item("Open in Terminal", () => props.onRevealInTerminal?.(path));
       if (directory && props.onOpenInSourceControl)

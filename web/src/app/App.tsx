@@ -33,6 +33,7 @@ import { createAgentDecisionReadiness } from "@/features/agents";
 import { loadBenchBridge } from "@/features/bench";
 import { loadChatIntegrations, loadChatSurface } from "@/features/chat";
 import { installControlBridge } from "@/features/control";
+import { pathToFileUrl } from "@/features/browser/lib/artifact";
 import type { InlineCompletionProvider } from "@/features/editor";
 import { editorRegistry } from "@/features/editor";
 import type { FileExplorerHandle } from "@/features/explorer";
@@ -91,6 +92,7 @@ import {
   Message01Icon,
 } from "@hugeicons/core-free-icons";
 import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
 import {
   createEffect,
@@ -655,7 +657,7 @@ export function App(props: {
     "tab.new": () => terminal(),
     "tab.newBlock": () => terminal(true),
     "tab.newPrivate": () => terminal(false, true),
-    "tab.newPreview": () => open({ kind: "preview", url: "" }),
+    "tab.newPreview": () => open({ kind: "browser", url: "" }),
     "tab.newEditor": () => setDialog({ kind: "editor" }),
     "tab.close": () => {
       const tab = active();
@@ -705,6 +707,11 @@ export function App(props: {
     },
     "settings.open": () => settings(),
     "search.focus": () => {
+      const browser = paneRuntime.browser();
+      if (browser?.openSearch) {
+        browser.openSearch();
+        return;
+      }
       const editor = paneRuntime.editor();
       if (editor?.openSearch) editor.openSearch();
       else focusSearch?.();
@@ -806,7 +813,25 @@ export function App(props: {
       openNewWindow();
     };
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    if (native) {
+      void listen<{ url: string }>("terax:browser-new-tab", ({ payload }) => {
+        if (!disposed && payload.url) {
+          open({ kind: "browser", url: payload.url });
+        }
+      })
+        .then((stop) => {
+          if (disposed) stop();
+          else unlisten = stop;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
   });
   async function openGitHistory(path = repository.graphPath() ?? root()) {
     const spaceId = meta()?.id,
@@ -996,6 +1021,9 @@ export function App(props: {
             }}
             activeFilePath={explorerActiveFile()}
             onOpenFile={openFile}
+            onOpenInBrowser={(path) =>
+              open({ kind: "browser", url: pathToFileUrl(path) })
+            }
             onRevealInTerminal={openTerminal}
             onOpenInSourceControl={(path) =>
               void pinRepository(path).catch(reportError)

@@ -514,3 +514,68 @@ it("colors editor and markdown tab titles by git status while leaving terminals 
   expect(editorLabel.className).toContain("text-amber-200/85");
   expect(mdLabel.className).toContain("text-[#73C991]/90");
 });
+
+it("offers Open in Browser for editor tabs holding web artifacts and opens Browser from new-tab menu", async () => {
+  const ui = render(() => (
+    <TabBar
+      tabs={[
+        {
+          id: 2,
+          title: "app.ts",
+          cold: false,
+          kind: "editor",
+          path: "/repo/app.ts",
+          dirty: false,
+          preview: false,
+          overrideLanguage: null,
+        },
+        {
+          id: 3,
+          title: "preview.html",
+          cold: false,
+          kind: "editor",
+          path: "/repo/my site/preview.html",
+          dirty: false,
+          preview: false,
+          overrideLanguage: null,
+        },
+      ]}
+      activeId={2}
+      spaces={[]}
+      spaceId="a"
+      onClose={vi.fn()}
+    />
+  ));
+  flush();
+
+  fireEvent.contextMenu(ui.getByRole("tab", { name: /app\.ts/ }));
+  flush();
+  await screen.findByRole("menuitem", { name: "Close other tabs" });
+  expect(
+    screen.queryByRole("menuitem", { name: "Open in Browser" }),
+  ).toBeNull();
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  flush();
+
+  fireEvent.contextMenu(ui.getByRole("tab", { name: /preview\.html/ }));
+  flush();
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Open in Browser" }),
+  );
+  expect(commands.workspaceCommand).toHaveBeenCalledWith({
+    kind: "openTab",
+    spaceId: "a",
+    tab: { kind: "browser", url: "file:///repo/my%20site/preview.html" },
+    activate: true,
+  });
+
+  fireEvent.click(ui.getByRole("button", { name: "New tab" }));
+  flush();
+  fireEvent.click(await screen.findByRole("menuitem", { name: /^Browser/ }));
+  expect(commands.workspaceCommand).toHaveBeenCalledWith({
+    kind: "openTab",
+    spaceId: "a",
+    tab: { kind: "browser", url: "" },
+    activate: true,
+  });
+});

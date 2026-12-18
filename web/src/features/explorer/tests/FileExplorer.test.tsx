@@ -836,3 +836,33 @@ it("requires a fresh Space press to confirm trash", async () => {
   fireEvent.keyDown(confirm, { key: " ", code: "Space" });
   expect(ipc.explorerDelete).toHaveBeenCalledWith("root-id", [file]);
 });
+
+it("offers Open in Browser only for web artifact files", async () => {
+  const html = `${root}/report.html`;
+  setNodes({
+    [root]: { ...empty, children: [folder, file, html] },
+    [folder]: node("src", "dir"),
+    [file]: node("index.ts", "file"),
+    [html]: node("report.html", "file"),
+  });
+  const onOpenInBrowser = vi.fn();
+  const view = mount({ onOpenInBrowser });
+
+  const tsRow = await view.findByRole("treeitem", { name: "index.ts" });
+  fireEvent.contextMenu(tsRow);
+  flush();
+  await screen.findByRole("menuitem", { name: "Open" });
+  expect(
+    screen.queryByRole("menuitem", { name: "Open in Browser" }),
+  ).toBeNull();
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  flush();
+
+  const htmlRow = await view.findByRole("treeitem", { name: "report.html" });
+  fireEvent.contextMenu(htmlRow);
+  flush();
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Open in Browser" }),
+  );
+  expect(onOpenInBrowser).toHaveBeenCalledExactlyOnceWith(html);
+});

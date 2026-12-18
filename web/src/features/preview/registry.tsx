@@ -4,7 +4,9 @@ import type { PaneContentRegistry } from "@/features/panes";
 import { isMarkdownPath } from "@/core/utils";
 import { createSignal, lazy, Loading } from "solid-js";
 
-const Preview = lazy(() => import("./PreviewPane"), { export: "PreviewPane" });
+const Browser = lazy(() => import("@/features/browser/BrowserPane"), {
+  export: "BrowserPane",
+});
 const Markdown = lazy(() => import("@/features/markdown"), {
   export: "MarkdownPreviewPane",
 });
@@ -45,17 +47,21 @@ export function previewRegistry(options: {
     return tabId;
   }
   const registry = {
-    preview: (props) => (
+    browser: (props) => (
       <Loading>
-        <Preview
+        <Browser
+          tabId={props.tab.id}
           url={props.tab.url}
           visible={props.visible}
-          onUrlChange={(url) =>
+          workspace={options.workspace() ?? null}
+          registerCapabilities={props.registerCapabilities}
+          onStateChange={(url, title) =>
             void commands
               .workspaceCommand({
-                kind: "setPreviewUrl",
+                kind: "setBrowserState",
                 tabId: props.tab.id,
                 url,
+                title,
               })
               .catch(reportError)
           }

@@ -434,6 +434,13 @@ command_group!(
         modules::ssh::ssh_list_hosts,
         modules::ssh::ssh_save_host,
         modules::ssh::ssh_delete_host,
+    ]
+);
+
+command_group!(
+    browser_handler,
+    browser_commands,
+    [
         modules::browser::browser_navigate,
         modules::browser::browser_open_artifact,
         modules::browser::browser_set_bounds,
@@ -723,6 +730,7 @@ pub fn run() {
                 "fs_read_editor_file" | "fs_save_editor_file" | "fs_save_file_as" | "lsp_probe" => {
                     editor_handler(invoke)
                 }
+                cmd if cmd.starts_with("browser_") => browser_handler(invoke),
                 "state_stream_open" => modules::state_stream::invoke_open(invoke),
                 "ai_start_turn" => modules::ai::invoke_start_turn(invoke),
                 _ => main_handler(invoke),

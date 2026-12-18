@@ -5,7 +5,7 @@ const RESERVED_HOSTS = new Set([
   "terax-pty.localhost",
 ]);
 
-export function isAllowedPreviewUrl(
+function isAllowedPreviewUrl(
   rawUrl: string,
   appOrigin = typeof location === "undefined" ? "" : location.origin,
 ): boolean {

@@ -44,6 +44,10 @@ fn typescript_bindings_match() {
         tauri_specta::Builder::new().commands(super::editor_commands()),
         "editorBindings.ts",
     );
+    check_export(
+        tauri_specta::Builder::new().commands(super::browser_commands()),
+        "browserBindings.ts",
+    );
 }
 
 fn check_export(builder: tauri_specta::Builder<tauri::Wry>, filename: &str) {
