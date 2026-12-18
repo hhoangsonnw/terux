@@ -77,3 +77,31 @@ fn conpty_mode_does_not_override_vt_input() {
     terminal.write(b"\x1b[>4;2m");
     assert_eq!(encode(enter(2), &mut terminal).unwrap(), b"\x1b[27;5;13~");
 }
+
+#[test]
+fn vietnamese_utf8_with_key_a_encodes_without_dropping() {
+    let mut terminal = Terminal::new(40, 4, 0).unwrap();
+    let press = |utf8: &str, mods: u16| NativeInput::Key {
+        key: 20, // Key.A
+        action: 1,
+        mods,
+        utf8: Some(utf8.into()),
+        unshifted_codepoint: None,
+        fallback: Some(utf8.into()),
+    };
+    for &flags in &[0u8, 1, 3, 8, 31] {
+        terminal.write(format!("\x1b[={flags}u").as_bytes());
+        for (ch, mods) in [("á", 0), ("ệ", 0), ("đ", 0), ("Á", 1)] {
+            let encoded = encode(press(ch, mods), &mut terminal).unwrap();
+            let text = String::from_utf8_lossy(&encoded);
+            if flags & 8 == 0 {
+                assert_eq!(encoded, ch.as_bytes(), "flags={flags} ch={ch}");
+            } else {
+                assert!(
+                    !encoded.is_empty() && !text.starts_with("a") && !text.starts_with("A"),
+                    "flags={flags} ch={ch} produced unexpected {text:?}"
+                );
+            }
+        }
+    }
+}

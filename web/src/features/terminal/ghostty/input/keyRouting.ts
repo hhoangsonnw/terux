@@ -200,7 +200,8 @@ export function routeKeyDown(
   }
 
   const printable =
-    key.length === 1 &&
+    (key.length === 1 ||
+      (key.length > 1 && !/^[A-Z][A-Za-z0-9]+$/.test(key))) &&
     !event.metaKey &&
     ((!event.ctrlKey && !event.altKey) ||
       isAltGraph(event, ctx) ||
@@ -210,7 +211,10 @@ export function routeKeyDown(
     return {
       kind: "text",
       text: key,
-      key: !event.altKey && mapped !== undefined ? mapped : null,
+      key:
+        key.length === 1 && !event.altKey && mapped !== undefined
+          ? mapped
+          : null,
     };
   }
 

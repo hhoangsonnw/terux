@@ -319,11 +319,13 @@ export class GhosttyInputController {
         return;
       case "key": {
         if (this.sendNativeKeyDown(event, route.key, route.utf8)) {
+          this.lastData = "";
           consume(event);
           return;
         }
         const encoded = this.encodeKeyDown(event, route.key, route.utf8);
         if (encoded.byteLength > 0) {
+          this.lastData = "";
           consume(event);
           this.cancelOnInterrupt(event, encoded);
           this.options.model.scrollToBottom();
@@ -584,10 +586,12 @@ export class GhosttyInputController {
   private readonly handleTextInput = (event: InputEvent): void => {
     if (this.composing || event.isComposing) return;
     const { inputType } = event;
+    const text =
+      inputType === "insertText" || inputType === "insertReplacementText";
     if (event.type === "input") {
       // Some macOS input methods commit text without beforeinput, then
       // send a keyCode 229 keydown that belongs to the IME.
-      if (this.isMac && inputType === "insertText" && event.data)
+      if (this.isMac && text && event.data)
         this.emitText(event.data, "input", true, true, true);
       return;
     }
@@ -595,14 +599,12 @@ export class GhosttyInputController {
       this.handlePaste(event);
       return;
     }
-    const text =
-      inputType === "insertText" || inputType === "insertReplacementText";
     const data = text
       ? event.data
       : (BEFORE_INPUT_BYTES.get(inputType) ?? null);
     if (!data) return;
     consume(event);
-    this.emitText(data, "beforeinput", true, true, text);
+    this.emitText(data, "beforeinput", text, true, text);
     this.proxy.arm();
   };
 

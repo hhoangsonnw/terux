@@ -242,6 +242,7 @@ export class WebGpuTerminalSurface
     this.#input.setAttribute("aria-label", "Terminal input");
     this.#input.setAttribute("autocapitalize", "off");
     this.#input.setAttribute("autocomplete", "off");
+    this.#input.setAttribute("autocorrect", "off");
     this.#input.setAttribute("spellcheck", "false");
     this.#input.style.cssText =
       "position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;resize:none;pointer-events:none;";

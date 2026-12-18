@@ -469,3 +469,23 @@ fn a_panic_during_a_close_does_not_poison_later_terminals() {
     assert!(ran);
     drop(lock_lifecycle(&lifecycle));
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn pty_enables_utf8_input_flag_on_open() {
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    enable_utf8_input(pair.master.as_ref());
+    let fd = pair.master.as_raw_fd().unwrap();
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(fd, &mut termios) }, 0);
+    assert_ne!(termios.c_iflag & libc::IUTF8, 0);
+
+    let (_hub, session, mut frontend, reaped) = start("stty -a; exit 0");
+    frontend.run_until_exit(1, &session);
+    let output = String::from_utf8_lossy(&frontend.received);
+    assert!(
+        output.contains("iutf8") && !output.contains("-iutf8"),
+        "expected iutf8 in spawned shell stty output, got: {output}"
+    );
+    reaped.recv_timeout(Duration::from_secs(5)).unwrap();
+}

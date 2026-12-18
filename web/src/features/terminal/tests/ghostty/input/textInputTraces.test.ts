@@ -1,10 +1,12 @@
 import type { GhosttyTerminalModelApi } from "@/features/terminal/ghostty/GhosttyTerminalModel";
+import { Key, type KeyEvent } from "@terax/ghostty-core/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeElement, FakeTextArea } from "../../../ghostty/input/fakeTextArea";
 import {
   GhosttyInputController,
   type GhosttyInputControllerOptions,
 } from "../../../ghostty/input/GhosttyInputController";
+import type { NativeInput } from "../../../ghostty/input/nativeInput";
 
 /**
  * Replays the DOM event sequences real keyboards and input methods produce and
@@ -18,7 +20,9 @@ type Step =
   | ["beforeinput" | "input", string, string?];
 
 function harness(
-  over: Pick<GhosttyInputControllerOptions, "isMac" | "onPaste"> = {},
+  over: Pick<GhosttyInputControllerOptions, "isMac" | "onPaste"> & {
+    native?: boolean;
+  } = {},
 ) {
   const input = new FakeTextArea();
   const sent: string[] = [];
@@ -44,8 +48,19 @@ function harness(
       style: "block",
     }),
     kittyKeyboardFlags: () => 0,
-    encodeKey: (event: { utf8?: string }) =>
-      new TextEncoder().encode(event.utf8 ?? ""),
+    nativeInput: over.native
+      ? (nativeInput: NativeInput) => {
+          if (nativeInput.kind === "key" && nativeInput.action !== 0) {
+            if (nativeInput.key === Key.BACKSPACE) sent.push("\x7f");
+            else if (nativeInput.fallback) sent.push(nativeInput.fallback);
+          }
+          return true;
+        }
+      : undefined,
+    encodeKey: (event: KeyEvent) =>
+      new TextEncoder().encode(
+        event.key === Key.BACKSPACE ? "\x7f" : (event.utf8 ?? ""),
+      ),
   } as unknown as GhosttyTerminalModelApi;
   const controller = new GhosttyInputController({
     model,
@@ -346,6 +361,52 @@ describe("text input traces", () => {
     }
     h.play(steps);
     expect(h.text()).toBe(typed);
+  });
+
+  it("keeps multi-code-unit Vietnamese EVKey replacements sent via KeyA event.code", () => {
+    h = harness({ isMac: true });
+    h.play([
+      ["keydown", { key: "t", code: "KeyT", keyCode: 84 }],
+      ["keydown", { key: "i", code: "KeyI", keyCode: 73 }],
+      ["keydown", { key: "e", code: "KeyE", keyCode: 69 }],
+      ["keydown", { key: "n", code: "KeyN", keyCode: 78 }],
+      ["keydown", { key: "g", code: "KeyG", keyCode: 71 }],
+      ["keydown", { key: "Backspace", code: "Backspace", keyCode: 8 }],
+      ["keydown", { key: "Backspace", code: "Backspace", keyCode: 8 }],
+      ["keydown", { key: "Backspace", code: "Backspace", keyCode: 8 }],
+      ["keydown", { key: "ếng", code: "KeyA", keyCode: 0 }],
+    ]);
+    expect(h.text()).toBe("tieng\x7f\x7f\x7fếng");
+  });
+
+  it.each([false, true])(
+    "keeps a post-Backspace Vietnamese character equal to the deleted character within the dedup window (nativeInput=%s)",
+    (native) => {
+      h = harness({ isMac: true, native });
+      // Rapid Telex undo (e.g. a + a -> BS + â -> BS + a + a) within 75ms.
+      h.play([
+        ["keydown", { key: "a", code: "KeyA", keyCode: 65 }],
+        ["keydown", { key: "Backspace", code: "Backspace", keyCode: 8 }],
+        ["beforeinput", "a", "insertReplacementText"],
+        ["input", "a", "insertReplacementText"],
+        ["keydown", { key: "a", code: "KeyA", keyCode: 65 }],
+        ["beforeinput", "a", "insertText"],
+        ["input", "a", "insertText"],
+      ]);
+      expect(h.text()).toBe("a\x7faa");
+    },
+  );
+
+  it("keeps a post-deleteContentBackward character on macOS and accepts input-only insertReplacementText", () => {
+    h = harness({ isMac: true });
+    h.play([
+      ["keydown", { key: "a", code: "KeyA", keyCode: 65 }],
+      ["keydown", { key: "Backspace", code: "Backspace", keyCode: 229 }],
+      ["beforeinput", "", "deleteContentBackward"],
+      ["input", "a", "insertReplacementText"],
+      ["input", "á", "insertReplacementText"],
+    ]);
+    expect(h.text()).toBe("a\x7faá");
   });
 
   describe("composition anchor", () => {

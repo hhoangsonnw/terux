@@ -406,6 +406,33 @@ describe("routeKeyDown", () => {
       routeKeyDown(press({ key: "Unmapped", code: "Lang1" }), ctx()).kind,
     ).toBe("ignore");
   });
+
+  it("routes multi-code-unit Vietnamese text as text rather than falling through to Key.A", () => {
+    const mac = ctx({ isMac: true });
+    for (const key of [
+      "a\u0301",
+      "e\u0302\u0323",
+      "ếng",
+      "ÁNG",
+      "engs",
+      "😀",
+    ]) {
+      expect(routeKeyDown(press({ key, code: "KeyA" }), mac)).toEqual({
+        kind: "text",
+        text: key,
+        key: null,
+      });
+    }
+    expect(routeKeyDown(press({ key: "Ệ", code: "KeyA" }), mac)).toEqual({
+      kind: "text",
+      text: "Ệ",
+      key: Key.A,
+    });
+    for (const named of ["Enter", "Backspace", "Delete", "Unmapped"]) {
+      const route = routeKeyDown(press({ key: named, code: "KeyA" }), mac);
+      expect(route.kind).toBe("key");
+    }
+  });
 });
 
 describe("routeKeyDown on a layout with AltGr", () => {

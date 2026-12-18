@@ -46,6 +46,20 @@ fn monotonic_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn enable_utf8_input(master: &dyn MasterPty) {
+    let Some(fd) = master.as_raw_fd() else {
+        return;
+    };
+    unsafe {
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut termios) == 0 {
+            termios.c_iflag |= libc::IUTF8;
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &termios);
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 #[path = "tests/agent_inputs.rs"]
 mod agent_inputs_tests;
@@ -646,6 +660,8 @@ pub(super) fn spawn_with(
     } = host;
     let pty_system = native_pty_system();
     let pair = pty_system.openpty(size).map_err(|e| e.to_string())?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    enable_utf8_input(pair.master.as_ref());
 
     let mut cmd = build_command()?;
     let shell_program = super::shell_init::launched_shell(&mut cmd);
