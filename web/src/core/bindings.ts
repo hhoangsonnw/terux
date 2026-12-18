@@ -1784,19 +1784,29 @@ export type OpenTab_Serialize = { kind: "terminal"; cwd: string | null; blocks: 
 export type OrchestrationAgentTree = OrchestrationAgentTree_Serialize | OrchestrationAgentTree_Deserialize;
 
 export type OrchestrationAgentTree_Deserialize = {
-	panes: OrchestrationPaneNode[],
+	panes: OrchestrationPaneNode_Deserialize[],
 	workers: OrchestrationWorkerNode_Deserialize[],
 };
 
 export type OrchestrationAgentTree_Serialize = {
-	panes: OrchestrationPaneNode[],
+	panes: OrchestrationPaneNode_Serialize[],
 	workers: OrchestrationWorkerNode_Serialize[],
 };
 
-export type OrchestrationPaneNode = {
+export type OrchestrationPaneNode = OrchestrationPaneNode_Serialize | OrchestrationPaneNode_Deserialize;
+
+export type OrchestrationPaneNode_Deserialize = {
 	paneId: number,
 	tabId: number,
 	spaceId: string,
+	title?: string | null,
+};
+
+export type OrchestrationPaneNode_Serialize = {
+	paneId: number,
+	tabId: number,
+	spaceId: string,
+	title: string | null,
 };
 
 export type OrchestrationWorkerNode = OrchestrationWorkerNode_Serialize | OrchestrationWorkerNode_Deserialize;
@@ -1814,6 +1824,7 @@ export type OrchestrationWorkerNode_Deserialize = {
 	taskId: string,
 	taskTitle: string,
 	status: string,
+	updatedAtMs: number,
 };
 
 export type OrchestrationWorkerNode_Serialize = {
@@ -1829,6 +1840,7 @@ export type OrchestrationWorkerNode_Serialize = {
 	taskId: string,
 	taskTitle: string,
 	status: string,
+	updatedAtMs: number,
 };
 
 export type Outcome = {

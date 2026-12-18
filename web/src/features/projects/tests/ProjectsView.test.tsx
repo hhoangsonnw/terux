@@ -316,8 +316,8 @@ describe("ProjectsView", () => {
 
     const treePayload: OrchestrationAgentTree_Serialize = {
       panes: [
-        { paneId: 12, tabId: 11, spaceId: "sp-main" },
-        { paneId: 33, tabId: 22, spaceId: "sp-child" },
+        { paneId: 12, tabId: 11, spaceId: "sp-main", title: null },
+        { paneId: 33, tabId: 22, spaceId: "sp-child", title: null },
       ],
       workers: [
         {
@@ -333,6 +333,7 @@ describe("ProjectsView", () => {
           taskId: "task_1",
           taskTitle: "Implement API endpoint",
           status: "active",
+          updatedAtMs: 0,
         },
       ],
     };
@@ -428,6 +429,8 @@ describe("ProjectsView", () => {
     ));
 
     expect(await ui.findByText("Implement API endpoint")).toBeTruthy();
+    expect(ui.getByText("primary")).toBeTruthy();
+    expect(ui.getByText("1 agent")).toBeTruthy();
     expect(ui.getByText("Claude")).toBeTruthy();
     expect(ui.getByText("Asking")).toBeTruthy();
     expect(ui.getByText("Explore")).toBeTruthy();
@@ -448,5 +451,117 @@ describe("ProjectsView", () => {
       });
       expect(paneSpy).toHaveBeenCalledWith(22, { kind: "focus", leafId: 33 });
     });
+
+    fireEvent.click(ui.getByRole("button", { name: "1 agent" }));
+    await vi.waitFor(() => {
+      expect(ui.queryByText("Claude")).toBeNull();
+    });
+    fireEvent.click(ui.getByRole("button", { name: "1 agent" }));
+    await vi.waitFor(() => {
+      expect(ui.getByText("Claude")).toBeTruthy();
+    });
+  });
+
+  it("renders AI brand icons, prompt previews, and relative ages for agy and cursor sessions", async () => {
+    localStorage.setItem(
+      "terax.projects.expanded",
+      JSON.stringify([sampleProject.id]),
+    );
+    vi.spyOn(commands, "projectList").mockResolvedValue({
+      projects: [sampleProject],
+      cloneDir: "/Users/dev/Terux/Projects",
+    });
+    vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([mainWorktree]);
+    vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([]);
+    vi.spyOn(commands, "projectWorktreeStats").mockResolvedValue([]);
+
+    const recentMs = Date.now() - 8 * 3_600_000;
+    vi.spyOn(commands, "orchestrationAgentTree").mockResolvedValue({
+      panes: [
+        { paneId: 10, tabId: 1, spaceId: "sp-main", title: "zsh" },
+        { paneId: 20, tabId: 2, spaceId: "sp-main", title: "Using interview" },
+      ],
+      workers: [],
+    });
+
+    mockAgentsSignal.value = {
+      "1": {
+        ptyId: 1,
+        leafId: 10,
+        tabId: 1,
+        activity: null,
+        managed: null,
+        session: {
+          ptyId: 1,
+          paneId: 10,
+          agent: "claude",
+          state: "done",
+          waitingReason: null,
+          sessionId: null,
+          transcriptPath: null,
+          cwd: "/repos/terux",
+          lastMessage: null,
+          lastPrompt: "Refactor queue",
+          currentTool: null,
+          runningTools: {},
+          subagents: {},
+          pendingPermissions: [],
+          turn: 1,
+          provenance: "hook",
+          startedAt: recentMs,
+          updatedAt: recentMs,
+          stateSince: recentMs,
+          attentionSince: null,
+        },
+      },
+      "2": {
+        ptyId: 2,
+        leafId: 20,
+        tabId: 2,
+        activity: null,
+        managed: null,
+        session: {
+          ptyId: 2,
+          paneId: 20,
+          agent: "agy",
+          state: "done",
+          waitingReason: null,
+          sessionId: null,
+          transcriptPath: null,
+          cwd: "/repos/terux",
+          lastMessage: null,
+          lastPrompt: null,
+          currentTool: null,
+          runningTools: {},
+          subagents: {},
+          pendingPermissions: [],
+          turn: 1,
+          provenance: "process",
+          startedAt: recentMs,
+          updatedAt: recentMs,
+          stateSince: recentMs,
+          attentionSince: null,
+        },
+      },
+    };
+
+    const ui = render(() => (
+      <ProjectsView
+        visible={true}
+        spaces={[makeSpace("sp-main", "/repos/terux")]}
+        activeSpaceId="sp-main"
+        onCloseSpace={vi.fn()}
+      />
+    ));
+
+    expect(await ui.findByText("2 agents")).toBeTruthy();
+    expect(ui.getByText("Refactor queue")).toBeTruthy();
+    expect(ui.getByText("Using interview")).toBeTruthy();
+    expect(ui.getAllByText("8h")).toHaveLength(2);
+    expect(document.querySelector('[data-agent="claude"]')).toBeTruthy();
+    expect(document.querySelector('[data-agent="agy"]')).toBeTruthy();
+    expect(
+      ui.queryByText("Install agent hooks for live questions and subagents"),
+    ).toBeNull();
   });
 });

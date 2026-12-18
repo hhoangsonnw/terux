@@ -42,6 +42,11 @@ Notes:
   `TERAX_PANE_ID` are preconfigured and `terux` is on `PATH`.
 - `identify` reports the caller pane (`space_id`, `tab_id`, `pane_id`) so commands
   stay scoped to your workspace even if the user switches tabs.
+- `runtime_access_denied` (`Operation not permitted`): sandboxed runtimes such as Codex
+  (`workspace-write`) block localhost loopback sockets by default. When any `terux`
+  command returns `runtime_access_denied`, re-run that `terux` command requesting
+  escalated permissions in your shell tool (for example
+  `sandbox_permissions: ["require_escalated"]` in Codex) and do not treat Terux as down.
 
 ## 2. Projects, Worktrees, and Spaces
 
@@ -60,6 +65,10 @@ Notes:
 - `worktree create --open` creates the branch/worktree and opens its Terux Space.
 - `worktree archive` refuses dirty, locked, or unmerged worktrees (`dirty_worktree`);
   never pass `--force` unless explicitly instructed or uncommitted work has been saved.
+- `worktree archive` removes the worktree directory and saves a snapshot ref while keeping
+  the `terax/<slug>` Git branch intact. Re-creating `--name <slug>` while `terax/<slug>`
+  still exists allocates `<slug>-2` unless you remove the old branch first
+  (`git branch -d terax/<slug>`).
 
 ## 3. Terminal Automation
 
@@ -162,6 +171,12 @@ supports `--json`. Long waits (`check --wait`, `ask`) accept `--timeout-ms` up t
   `terux orch ask --resume <message_id> --json`.
 - Before finishing, check for late coordinator messages: `terux orch check --json`
   (and acknowledge with `--ack <delivery_id>` if any arrived).
+- If any `terux` command fails with `runtime_access_denied` (`Operation not permitted`), the
+  agent's command sandbox blocked localhost IPC. Re-run that `terux` command requesting
+  escalated permissions in your shell tool (`sandbox_permissions: ["require_escalated"]`
+  in Codex). Coordinators: when a background `--no-focus` worker asks for approval, its
+  status turns `Asking` in the Projects sidebar and can be inspected via
+  `terux orch worker-read --dispatch <id>`.
 - Settle your dispatch exactly once from inside your assigned Terux pane (`wrong_terminal`
   otherwise):
   `terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome succeeded|failed --summary "<concise summary>" [--files-modified a,b] [--report-path <path>] --json`
@@ -170,9 +185,10 @@ supports `--json`. Long waits (`check --wait`, `ask`) accept `--timeout-ms` up t
 
 - Write self-contained specs: objective, exact file paths, constraints, and test commands.
   Specs larger than 24 KB automatically spill to `<app_data_dir>/orchestration/prompts/<dispatch_id>.md`.
-- Supported `--agent` CLIs: `claude`, `codex`, `gemini`, `opencode`, `qwen`, `cursor-agent`
-  (requires the CLI binary on `PATH` and POSIX `zsh`/`bash`). Pass `--command "<cmd>"` for
-  custom or non-interactive workers.
+- Supported `--agent` CLIs: `claude`, `codex`, `gemini`, `opencode`, `qwen`, `agy`
+  (`antigravity`), `cursor-agent` (`cursor` / `agent`), and `copilot` (requires the CLI
+  binary on `PATH` and POSIX `zsh`/`bash`). Pass `--command "<cmd>"` for custom or
+  non-interactive workers.
 
 ### Command Reference
 

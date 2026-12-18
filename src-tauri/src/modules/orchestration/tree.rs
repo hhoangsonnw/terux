@@ -14,6 +14,7 @@ pub struct OrchestrationPaneNode {
     pub pane_id: u32,
     pub tab_id: u32,
     pub space_id: String,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
@@ -31,6 +32,7 @@ pub struct OrchestrationWorkerNode {
     pub task_id: String,
     pub task_title: String,
     pub status: String,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
@@ -80,6 +82,7 @@ pub(crate) fn collect_worker_nodes(
                 task_id: task.id,
                 task_title: task.title,
                 status: dispatch.status.as_str().to_owned(),
+                updated_at_ms: dispatch.settled_at_ms.unwrap_or(worker.created_at_ms),
             });
         }
         Ok(nodes)
@@ -96,6 +99,7 @@ fn build_agent_tree_for_app(app: &AppHandle) -> Result<OrchestrationAgentTree, S
             pane_id: record.pane_id,
             tab_id: record.tab_id,
             space_id: record.space_id,
+            title: (!record.private).then_some(record.title),
         });
     }
 

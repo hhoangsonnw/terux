@@ -67,6 +67,7 @@ Rules:\n\
 4. Report completion exactly once by running:\n\
    terux orch worker-done --task {} --dispatch {} --outcome succeeded|failed --summary \"<3-sentence summary>\" --json\n\
    (Include --files-modified a,b when files changed.)\n\
+5. terux talks to Terux over localhost IPC. If a terux command fails with runtime_access_denied (Operation not permitted), re-run that terux command requesting escalated permissions in your shell tool (for example sandbox_permissions=[\"require_escalated\"] in Codex); do not treat Terux as down.\n\
 \n\
 Task Title: {}\n\
 Task Spec:\n\
@@ -112,15 +113,20 @@ pub fn render_preamble(
     })
 }
 
-/// Maps requested CLI name to `(canonical_label, executable_name)`.
+/// Maps requested CLI name to `(canonical_label, primary_executable_name)`.
 /// Verified flags from `--help` (v1 POSIX shells):
 /// - `claude`: `claude -- <prompt>`
 /// - `codex`: `codex -- <prompt>`
 /// - `gemini`: `gemini -i <prompt>`
 /// - `opencode`: `opencode --prompt <prompt>`
 /// - `qwen`: `qwen -i <prompt>` (`-i` keeps interactive mode instead of one-shot positional)
-/// - `cursor-agent` (`cursor` alias): `cursor-agent -- <prompt>`
-pub fn normalize_agent_binary(raw: &str) -> Result<(&'static str, &'static str), OrchError> {
+/// - `agy` (`antigravity` alias): `agy -i <prompt>`
+/// - `copilot`: `copilot -i <prompt>`
+/// - `cursor-agent` (`cursor` / `agent` aliases): `cursor-agent -- <prompt>` or `agent -- <prompt>`
+pub fn resolve_agent_binary(
+    raw: &str,
+    binary_exists: impl Fn(&str) -> bool,
+) -> Result<(&'static str, &'static str), OrchError> {
     let normalized = raw.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "claude" => Ok(("claude", "claude")),
@@ -128,19 +134,38 @@ pub fn normalize_agent_binary(raw: &str) -> Result<(&'static str, &'static str),
         "gemini" => Ok(("gemini", "gemini")),
         "opencode" => Ok(("opencode", "opencode")),
         "qwen" => Ok(("qwen", "qwen")),
-        "cursor" | "cursor-agent" => Ok(("cursor-agent", "cursor-agent")),
+        "agy" | "antigravity" => Ok(("agy", "agy")),
+        "copilot" | "github-copilot" | "github-copilot-cli" => Ok(("copilot", "copilot")),
+        "cursor" | "cursor-agent" => {
+            if !binary_exists("cursor-agent") && binary_exists("agent") {
+                Ok(("cursor-agent", "agent"))
+            } else {
+                Ok(("cursor-agent", "cursor-agent"))
+            }
+        }
+        "agent" => {
+            if !binary_exists("agent") && binary_exists("cursor-agent") {
+                Ok(("cursor-agent", "cursor-agent"))
+            } else {
+                Ok(("cursor-agent", "agent"))
+            }
+        }
         "" => Err(OrchError::InvalidParams("agent must not be empty".into())),
         _ => Err(OrchError::UnsupportedAgent(format!(
-            "unsupported agent '{}'; supported agents: claude, codex, gemini, opencode, qwen, cursor-agent (or pass --command)",
+            "unsupported agent '{}'; supported agents: claude, codex, gemini, opencode, qwen, agy, cursor-agent, copilot (or pass --command)",
             raw.trim()
         ))),
     }
 }
 
+pub fn normalize_agent_binary(raw: &str) -> Result<(&'static str, &'static str), OrchError> {
+    resolve_agent_binary(raw, |_| true)
+}
+
 fn format_agent_command(canonical: &str, binary: &str, quoted_prompt: &str) -> String {
     match canonical {
         "claude" | "codex" | "cursor-agent" => format!("{binary} -- {quoted_prompt}"),
-        "gemini" | "qwen" => format!("{binary} -i {quoted_prompt}"),
+        "gemini" | "qwen" | "agy" | "copilot" => format!("{binary} -i {quoted_prompt}"),
         "opencode" => format!("{binary} --prompt {quoted_prompt}"),
         _ => unreachable!("normalized agent binary is exhaustive"),
     }
@@ -188,7 +213,7 @@ pub fn build_launch_plan(
             })
         }
         (Some(raw_agent), None) => {
-            let (canonical, binary) = normalize_agent_binary(raw_agent)?;
+            let (canonical, binary) = resolve_agent_binary(raw_agent, &binary_exists)?;
             if !binary_exists(binary) {
                 return Err(OrchError::UnsupportedAgent(format!(
                     "agent CLI '{binary}' was not found on PATH; install it or pass --command"

@@ -28,7 +28,7 @@ use crate::modules::workspace_state;
 
 use super::handlers::{parse_params, resolve_run_id};
 use super::launcher::{
-    agent_state_label, build_launch_plan, classify_liveness, normalize_agent_binary,
+    agent_state_label, build_launch_plan, classify_liveness, resolve_agent_binary,
     validate_custom_command,
 };
 
@@ -550,7 +550,7 @@ fn handle_worker_start(
             ));
         }
         (Some(raw_agent), None) => {
-            let (_canonical, bin) = normalize_agent_binary(raw_agent)?;
+            let (_canonical, bin) = resolve_agent_binary(raw_agent, |b| host.binary_exists(b))?;
             if !host.binary_exists(bin) {
                 return Err(OrchError::UnsupportedAgent(format!(
                     "agent CLI '{bin}' was not found on PATH; install it or pass --command"

@@ -1,10 +1,15 @@
 const LABELS: Record<string, string> = {
   claude: "Claude Code",
+  agy: "Antigravity",
   codex: "Codex",
   gemini: "Gemini",
+  cursor: "Cursor",
   pi: "Pi",
   opencode: "OpenCode",
+  qwen: "Qwen",
+  copilot: "Copilot",
   grok: "Grok",
+  aider: "Aider",
   terax: "Terax",
 };
 

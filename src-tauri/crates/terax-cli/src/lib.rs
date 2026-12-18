@@ -1603,12 +1603,16 @@ fn load_endpoint() -> Result<ControlDescriptor, CliError> {
                         EXIT_UNAVAILABLE,
                     )
                 })?;
-            let bytes = std::fs::read(&path).map_err(|_| {
-                CliError::new(
-                    "app_unavailable",
-                    "Terax is not running; start the app and try again",
-                    EXIT_UNAVAILABLE,
-                )
+            let bytes = std::fs::read(&path).map_err(|error| {
+                if is_sandbox_permission_error(&error) {
+                    classify_socket_error("read control descriptor", error)
+                } else {
+                    CliError::new(
+                        "app_unavailable",
+                        "Terax is not running; start the app and try again",
+                        EXIT_UNAVAILABLE,
+                    )
+                }
             })?;
             let descriptor = serde_json::from_slice(&bytes).map_err(|error| {
                 CliError::new(
@@ -1705,11 +1709,15 @@ pub(crate) fn send_request(
 ) -> Result<ControlResponse, CliError> {
     let address = parse_loopback_address(address)?;
     let mut stream = TcpStream::connect_timeout(&address, timeouts.connect).map_err(|error| {
-        CliError::new(
-            "app_unavailable",
-            format!("could not connect to Terax: {error}"),
-            EXIT_UNAVAILABLE,
-        )
+        if is_sandbox_permission_error(&error) {
+            classify_socket_error("connect", error)
+        } else {
+            CliError::new(
+                "app_unavailable",
+                format!("could not connect to Terax: {error}"),
+                EXIT_UNAVAILABLE,
+            )
+        }
     })?;
     stream.set_read_timeout(Some(timeouts.io)).ok();
     stream.set_write_timeout(Some(timeouts.io)).ok();
@@ -1792,12 +1800,43 @@ fn read_response(
     Ok(response)
 }
 
-fn io_error(error: std::io::Error) -> CliError {
+pub(crate) fn is_sandbox_permission_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EPERM) | Some(libc::EACCES)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(5) | Some(10013)) {
+        return true;
+    }
+    false
+}
+
+fn classify_socket_error(context: &str, error: std::io::Error) -> CliError {
+    if is_sandbox_permission_error(&error) {
+        return CliError::new(
+            "runtime_access_denied",
+            format!(
+                "command sandbox blocked localhost access to the Terux control socket ({context}: {error}); re-run this terux command with escalated tool permissions (for example sandbox_permissions=[\"require_escalated\"] in Codex) and do not restart Terux"
+            ),
+            EXIT_UNAVAILABLE,
+        );
+    }
     CliError::new(
         "io_error",
         format!("control connection failed: {error}"),
         EXIT_UNAVAILABLE,
     )
+}
+
+fn io_error(error: std::io::Error) -> CliError {
+    classify_socket_error("socket", error)
 }
 
 pub(crate) fn request_id() -> String {

@@ -70,10 +70,34 @@ fn parse_osc133_exit_code(pt: &[u8]) -> Option<i32> {
         .ok()
 }
 
-const DEFAULT_AGENTS: &[&str] = &["claude", "codex", "gemini", "pi", "opencode", "grok"];
+const DEFAULT_AGENTS: &[&str] = &[
+    "claude",
+    "codex",
+    "gemini",
+    "pi",
+    "opencode",
+    "grok",
+    "agy",
+    "cursor",
+    "qwen",
+    "copilot",
+    "aider",
+    "goose",
+    "amp",
+    "droid",
+    "kiro",
+    "crush",
+    "cline",
+    "auggie",
+    "kimi",
+    "openhands",
+    "plandex",
+    "kilocode",
+];
 
 /// Extensions a launcher shim or native binary carries on Windows.
 const LAUNCHER_EXTENSIONS: &[&str] = &[".exe", ".cmd", ".bat", ".ps1", ".com"];
+const MAX_SHELL_UNWRAP_DEPTH: usize = 3;
 
 // OSC 777 marker older agent hooks emit. Legacy 3-field `notify;Terax;<event>`
 // (Claude) or 4-field `notify;Terax;<agent>;<event>` (Codex/Gemini/Pi).
@@ -517,9 +541,10 @@ impl AgentDetector {
             // PTY output is untrusted: only self-arm for known agents.
             let (agent, event) = match tail.iter().position(|&c| c == b';') {
                 Some(i) => {
-                    let Ok(name) = std::str::from_utf8(&tail[..i]) else {
+                    let Ok(raw_name) = std::str::from_utf8(&tail[..i]) else {
                         return;
                     };
+                    let name = normalize_osc777_agent(raw_name);
                     if !self.agents.iter().any(|a| a == name) {
                         return;
                     }
@@ -725,20 +750,588 @@ impl AgentDetector {
 
     fn match_agent(&self, cmd: &[u8]) -> Option<String> {
         let cmd = std::str::from_utf8(cmd).ok()?;
-        for token in cmd.split_whitespace() {
-            let token = token.trim_matches(['"', '\'']);
-            if token.is_empty() || token.starts_with('-') {
+        detect_agent_in_command(cmd, &self.agents, 0)
+    }
+}
+
+fn normalize_osc777_agent(raw: &str) -> &str {
+    match raw {
+        "antigravity" => "agy",
+        "cursor-agent" | "agent" => "cursor",
+        other => other,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CmdToken {
+    text: String,
+    quoted: bool,
+}
+
+fn split_command_segments(cmd: &str) -> Vec<&str> {
+    let bytes = cmd.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && matches!(bytes.get(i + 1), Some(b'"' | b'\\')) {
+                i += 2;
                 continue;
             }
-            let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
-            let base = strip_launcher_extension(base).to_ascii_lowercase();
-            if let Some(agent) = self.agents.iter().find(|a| {
-                base.strip_prefix(a.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
-            }) {
-                return Some(agent.clone());
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\'
+            && matches!(
+                bytes.get(i + 1),
+                Some(b'\\' | b'"' | b'\'' | b';' | b'|' | b'&' | b'\n')
+            )
+        {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b';' | b'\n' => {
+                segments.push(&cmd[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'|' => {
+                segments.push(&cmd[start..i]);
+                i += if bytes.get(i + 1) == Some(&b'|') { 2 } else { 1 };
+                start = i;
+            }
+            b'&' => {
+                if bytes.get(i + 1) == Some(&b'&') {
+                    segments.push(&cmd[start..i]);
+                    i += 2;
+                    start = i;
+                } else {
+                    let prev_gt = i > 0 && bytes[i - 1] == b'>';
+                    let next_gt = bytes.get(i + 1) == Some(&b'>');
+                    if !prev_gt && !next_gt {
+                        segments.push(&cmd[start..i]);
+                        i += 1;
+                        start = i;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if start <= cmd.len() {
+        segments.push(&cmd[start..]);
+    }
+    segments
+}
+
+fn tokenize_segment(segment: &str) -> Vec<CmdToken> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut was_quoted = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if has_token {
+                tokens.push(CmdToken {
+                    text: std::mem::take(&mut cur),
+                    quoted: was_quoted,
+                });
+                has_token = false;
+                was_quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+                was_quoted = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+                was_quoted = true;
+            }
+            _ => {
+                cur.push(ch);
+                has_token = true;
             }
         }
+    }
+    if has_token {
+        tokens.push(CmdToken {
+            text: cur,
+            quoted: was_quoted,
+        });
+    }
+    tokens
+}
+
+fn is_env_assignment(token: &CmdToken) -> bool {
+    if token.quoted {
+        return false;
+    }
+    let Some((name, _)) = token.text.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn detect_agent_in_command(cmd: &str, allowed: &[String], depth: usize) -> Option<String> {
+    if depth > MAX_SHELL_UNWRAP_DEPTH {
+        return None;
+    }
+    for segment in split_command_segments(cmd) {
+        let tokens = tokenize_segment(segment);
+        if let Some(agent) = detect_agent_in_tokens(&tokens, allowed, depth) {
+            return Some(agent);
+        }
+    }
+    None
+}
+
+fn detect_agent_in_tokens(
+    tokens: &[CmdToken],
+    allowed: &[String],
+    depth: usize,
+) -> Option<String> {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok.text.is_empty() {
+            i += 1;
+            continue;
+        }
+        if is_env_assignment(tok) {
+            i += 1;
+            continue;
+        }
+        if !tok.quoted && matches!(tok.text.as_str(), "(" | "{" | "!") {
+            i += 1;
+            continue;
+        }
+
+        let base_raw = tok.text.rsplit(['/', '\\']).next().unwrap_or(&tok.text);
+        let base_no_ext = strip_launcher_extension(base_raw).to_ascii_lowercase();
+
+        // Transparent command prefixes
+        if !tok.quoted
+            && matches!(
+                base_no_ext.as_str(),
+                "time" | "builtin" | "command" | "exec" | "nohup" | "setsid"
+            )
+        {
+            i += 1;
+            if base_no_ext == "command" {
+                while i < tokens.len() && tokens[i].text.starts_with('-') {
+                    if matches!(tokens[i].text.as_str(), "-v" | "-V") {
+                        return None;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if base_no_ext == "env" {
+            i += 1;
+            while i < tokens.len() {
+                if is_env_assignment(&tokens[i]) {
+                    i += 1;
+                    continue;
+                }
+                if tokens[i].text.starts_with('-') {
+                    let takes_arg = matches!(tokens[i].text.as_str(), "-u" | "-C" | "-S" | "--unset" | "--chdir");
+                    i += 1;
+                    if takes_arg && i < tokens.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+
+        if matches!(base_no_ext.as_str(), "sudo" | "doas") {
+            i += 1;
+            while i < tokens.len() && tokens[i].text.starts_with('-') {
+                let takes_arg = matches!(tokens[i].text.as_str(), "-u" | "-g" | "-C" | "-p" | "-r" | "-t");
+                i += 1;
+                if takes_arg && i < tokens.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if base_no_ext == "nice" {
+            i += 1;
+            while i < tokens.len() && tokens[i].text.starts_with('-') {
+                let takes_arg = tokens[i].text == "-n";
+                i += 1;
+                if takes_arg && i < tokens.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if base_no_ext == "caffeinate" {
+            i += 1;
+            while i < tokens.len() && tokens[i].text.starts_with('-') {
+                let takes_arg = matches!(tokens[i].text.as_str(), "-w" | "-t");
+                i += 1;
+                if takes_arg && i < tokens.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Package runners: npx, bunx, pnpx, uvx, pnpm dlx/exec, yarn dlx/exec, pipx run
+        if matches!(base_no_ext.as_str(), "npx" | "bunx" | "pnpx" | "uvx") {
+            i += 1;
+            while i < tokens.len() && tokens[i].text.starts_with('-') {
+                if matches!(tokens[i].text.as_str(), "-p" | "--package" | "--from") {
+                    if let Some(pkg) = tokens.get(i + 1) {
+                        if let Some(found) = match_package_or_binary(&pkg.text, allowed, true) {
+                            return Some(found);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            return tokens
+                .get(i)
+                .and_then(|next| match_package_or_binary(&next.text, allowed, true));
+        }
+
+        if matches!(base_no_ext.as_str(), "pnpm" | "yarn") {
+            let sub = tokens.get(i + 1)?;
+            if matches!(sub.text.as_str(), "dlx" | "exec") {
+                i += 2;
+                while i < tokens.len() && tokens[i].text.starts_with('-') {
+                    i += 1;
+                }
+                return tokens
+                    .get(i)
+                    .and_then(|next| match_package_or_binary(&next.text, allowed, true));
+            }
+            return None;
+        }
+
+        if base_no_ext == "pipx" {
+            if tokens.get(i + 1).is_some_and(|t| t.text == "run") {
+                i += 2;
+                while i < tokens.len() && tokens[i].text.starts_with('-') {
+                    i += 1;
+                }
+                return tokens
+                    .get(i)
+                    .and_then(|next| match_package_or_binary(&next.text, allowed, true));
+            }
+            return None;
+        }
+
+        // Script runtimes: node, bun, deno, tsx
+        if matches!(base_no_ext.as_str(), "node" | "bun" | "deno" | "tsx") {
+            i += 1;
+            while i < tokens.len() && tokens[i].text.starts_with('-') {
+                if matches!(tokens[i].text.as_str(), "-e" | "--eval" | "-p" | "--print") {
+                    return None;
+                }
+                i += 1;
+            }
+            if matches!(base_no_ext.as_str(), "bun" | "deno")
+                && tokens.get(i).is_some_and(|t| t.text == "run")
+            {
+                i += 1;
+                while i < tokens.len() && tokens[i].text.starts_with('-') {
+                    i += 1;
+                }
+            }
+            return tokens
+                .get(i)
+                .and_then(|script| match_runtime_script_path(&script.text, allowed));
+        }
+
+        // POSIX / Windows / PowerShell wrappers
+        if base_no_ext == "cmd" {
+            i += 1;
+            while i < tokens.len() && tokens[i].text.starts_with('/') {
+                i += 1;
+            }
+            if i >= tokens.len() {
+                return None;
+            }
+            if tokens.len() - i == 1 {
+                return detect_agent_in_command(&tokens[i].text, allowed, depth + 1);
+            }
+            return detect_agent_in_tokens(&tokens[i..], allowed, depth + 1);
+        }
+
+        if matches!(base_no_ext.as_str(), "pwsh" | "powershell") {
+            i += 1;
+            while i < tokens.len() {
+                let flag = tokens[i].text.to_ascii_lowercase();
+                if matches!(flag.as_str(), "-command" | "-c") {
+                    i += 1;
+                    break;
+                }
+                if flag.starts_with('-') {
+                    let takes_arg = matches!(
+                        flag.as_str(),
+                        "-executionpolicy" | "-ep" | "-inputformat" | "-outputformat" | "-workingdirectory" | "-wd"
+                    );
+                    i += 1;
+                    if takes_arg && i < tokens.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if i >= tokens.len() {
+                return None;
+            }
+            if tokens.len() - i == 1 && tokens[i].quoted {
+                return detect_agent_in_command(&tokens[i].text, allowed, depth + 1);
+            }
+            return detect_agent_in_tokens(&tokens[i..], allowed, depth + 1);
+        }
+
+        if matches!(base_no_ext.as_str(), "sh" | "bash" | "zsh" | "fish" | "dash") {
+            i += 1;
+            let mut found_c = false;
+            while i < tokens.len() && tokens[i].text.starts_with('-') {
+                let flag = tokens[i].text.as_str();
+                if flag == "-c"
+                    || (!flag.starts_with("--") && flag[1..].contains('c'))
+                {
+                    found_c = true;
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if found_c {
+                return tokens
+                    .get(i)
+                    .and_then(|script| detect_agent_in_command(&script.text, allowed, depth + 1));
+            }
+            return None;
+        }
+
+        // Two-token CLI subcommands (skipping flags between command and subcommand)
+        if base_no_ext == "gh" {
+            let sub = tokens[i + 1..]
+                .iter()
+                .find(|t| !t.text.starts_with('-'))
+                .map(|t| t.text.to_ascii_lowercase());
+            if sub.as_deref() == Some("copilot") {
+                return allowed_agent("copilot", allowed);
+            }
+            return None;
+        }
+
+        if base_no_ext == "cursor" {
+            let sub = tokens[i + 1..]
+                .iter()
+                .find(|t| !t.text.starts_with('-'))
+                .map(|t| t.text.to_ascii_lowercase());
+            if sub.as_deref() == Some("agent") {
+                return allowed_agent("cursor", allowed);
+            }
+            return None;
+        }
+
+        // Primary executable token in command position
+        return match_package_or_binary(&tok.text, allowed, false);
+    }
+    None
+}
+
+fn allowed_agent(canonical: &str, allowed: &[String]) -> Option<String> {
+    if allowed.iter().any(|a| a == canonical) {
+        Some(canonical.to_string())
+    } else {
+        None
+    }
+}
+
+fn strip_npm_version(token: &str) -> &str {
+    let tail_start = token.rfind(['/', '\\']).map_or(0, |idx| idx + 1);
+    if let Some(at_rel) = token[tail_start..].rfind('@') {
+        if at_rel > 0 {
+            return &token[..tail_start + at_rel];
+        }
+    }
+    token
+}
+
+fn match_runtime_script_path(path: &str, allowed: &[String]) -> Option<String> {
+    if let Some(found) = match_package_or_binary(path, allowed, true) {
+        return Some(found);
+    }
+    for component in path.split(['/', '\\']).rev() {
+        if let Some(found) = canonical_agent_from_name(component, false) {
+            return allowed_agent(found, allowed);
+        }
+    }
+    None
+}
+
+fn match_package_or_binary(
+    raw: &str,
+    allowed: &[String],
+    allow_package_spec: bool,
+) -> Option<String> {
+    let clean = if allow_package_spec {
+        strip_npm_version(raw)
+    } else {
+        raw
+    };
+    let lower = clean.to_ascii_lowercase();
+    if let Some((scope, _pkg)) = lower.split_once('/') {
+        if allow_package_spec && scope == "@kilocode" {
+            return allowed_agent("kilocode", allowed);
+        }
+    }
+
+    let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    let base_no_ext = strip_launcher_extension(base);
+    let base_lower = base_no_ext.to_ascii_lowercase();
+
+    // Reject files with non-launcher extensions (e.g. `claude.txt`, `agent.md`, `pi.py`).
+    if base_lower.contains('.') && !allow_package_spec {
+        return None;
+    }
+
+    if let Some(canonical) = canonical_agent_from_name(&base_lower, allow_package_spec) {
+        return allowed_agent(canonical, allowed);
+    }
+
+    // Fallback for callers using custom `AgentDetector::with_clock(custom_agents, ...)`.
+    for candidate in allowed {
+        if base_lower
+            .strip_prefix(candidate.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
+
+fn canonical_agent_from_name(lower: &str, allow_package_spec: bool) -> Option<&'static str> {
+    let matches_prefix = |prefix: &str| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
+
+    if matches_prefix("claude") {
+        Some("claude")
+    } else if matches_prefix("codex") {
+        Some("codex")
+    } else if matches_prefix("gemini") {
+        Some("gemini")
+    } else if matches_prefix("opencode") {
+        Some("opencode")
+    } else if matches_prefix("grok") {
+        Some("grok")
+    } else if matches_prefix("pi") {
+        Some("pi")
+    } else if matches_prefix("agy") || matches_prefix("antigravity") {
+        Some("agy")
+    } else if lower == "agent" || matches_prefix("cursor-agent") {
+        Some("cursor")
+    } else if matches_prefix("qwen") {
+        Some("qwen")
+    } else if matches_prefix("copilot") || lower == "github-copilot-cli" {
+        Some("copilot")
+    } else if matches_prefix("aider") {
+        Some("aider")
+    } else if lower == "goose" || lower == "goose-cli" {
+        Some("goose")
+    } else if matches_prefix("amp") && (lower == "amp" || !allow_package_spec) {
+        Some("amp")
+    } else if matches_prefix("droid") {
+        Some("droid")
+    } else if lower == "kiro" || lower == "kiro-cli" {
+        Some("kiro")
+    } else if lower == "crush" {
+        Some("crush")
+    } else if matches_prefix("cline") {
+        Some("cline")
+    } else if matches_prefix("auggie") {
+        Some("auggie")
+    } else if lower == "kimi" || lower == "kimi-cli" {
+        Some("kimi")
+    } else if lower == "openhands" {
+        Some("openhands")
+    } else if lower == "plandex" {
+        Some("plandex")
+    } else if matches_prefix("kilocode") || lower == "kilo" {
+        Some("kilocode")
+    } else {
         None
     }
 }

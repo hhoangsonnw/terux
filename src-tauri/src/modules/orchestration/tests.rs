@@ -547,7 +547,11 @@ fn launcher_builds_verified_cli_templates_and_spills_large_preambles() {
         ("gemini", "gemini", "gemini -i '"),
         ("opencode", "opencode", "opencode --prompt '"),
         ("qwen", "qwen", "qwen -i '"),
+        ("agy", "agy", "agy -i '"),
+        ("antigravity", "agy", "agy -i '"),
+        ("copilot", "copilot", "copilot -i '"),
         ("cursor", "cursor-agent", "cursor-agent -- '"),
+        ("agent", "cursor-agent", "agent -- '"),
     ];
     for (input_agent, label, snippet) in expected_prefixes {
         let plan = build_launch_plan(Some(input_agent), None, &ctx, Some(dir.path()), |_| true)
@@ -557,6 +561,17 @@ fn launcher_builds_verified_cli_templates_and_spills_large_preambles() {
         assert!(plan.shell_command.starts_with("export TERUX_ORCH_RUN_ID='run_1' "));
         assert!(plan.shell_command.contains(snippet));
     }
+
+    let agent_fallback = build_launch_plan(
+        Some("cursor"),
+        None,
+        &ctx,
+        Some(dir.path()),
+        |bin| bin == "agent",
+    )
+    .unwrap();
+    assert_eq!(agent_fallback.agent_label, "cursor-agent");
+    assert!(agent_fallback.shell_command.contains("agent -- '"));
 
     let err_missing = build_launch_plan(Some("claude"), None, &ctx, Some(dir.path()), |_| false)
         .unwrap_err();

@@ -27,7 +27,6 @@ import {
   Download01Icon,
   FolderAddIcon,
   FolderLibraryIcon,
-  GitBranchIcon,
   MoreHorizontalIcon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
@@ -135,6 +134,9 @@ export function ProjectsView(props: Props) {
   const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(
     readExpanded(),
   );
+  const [collapsedAgentPaths, setCollapsedAgentPaths] = createSignal<
+    ReadonlySet<string>
+  >(new Set());
   const [worktreesByProject, setWorktreesByProject] = createSignal<
     ReadonlyMap<string, ProjectWorktreeState>
   >(new Map());
@@ -359,6 +361,15 @@ export function ProjectsView(props: Props) {
     if (next && project.exists) {
       void loadProjectWorktrees(project);
     }
+  }
+
+  function toggleWorktreeAgents(pathKey: string) {
+    setCollapsedAgentPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(pathKey)) next.delete(pathKey);
+      else next.add(pathKey);
+      return next;
+    });
   }
 
   async function openWorktreeSpace(
@@ -728,7 +739,13 @@ export function ProjectsView(props: Props) {
                             onClick={() => toggleExpanded(project())}
                             class="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
                           >
-                            <span class="truncate font-medium text-foreground">
+                            <Icon
+                              icon={FolderLibraryIcon}
+                              size={13}
+                              strokeWidth={1.75}
+                              class="shrink-0 text-muted-foreground"
+                            />
+                            <span class="truncate text-[12px] font-semibold text-foreground">
                               {project().name}
                             </span>
                             <Show when={!project().exists}>
@@ -833,7 +850,7 @@ export function ProjectsView(props: Props) {
                       </div>
 
                       <Show when={isExpanded() && project().exists}>
-                        <div class="ml-3 flex flex-col gap-0.5 border-l border-border/50 pl-2">
+                        <div class="ml-1.5 flex flex-col gap-1.5 pl-1.5 pt-0.5">
                           <Show when={newWorktreeProjectId() === project().id}>
                             <form
                               class="flex items-center gap-1 py-0.5"
@@ -898,74 +915,118 @@ export function ProjectsView(props: Props) {
                               keyed={(row) => row.path}
                             >
                               {(row) => {
-                                const stat = () =>
-                                  statsByPath().get(normalizePath(row().path));
+                                const pathKey = () => normalizePath(row().path);
+                                const stat = () => statsByPath().get(pathKey());
                                 const isActive = () =>
-                                  activeRoot() === normalizePath(row().path);
+                                  activeRoot() === pathKey();
+                                const openSpace = () =>
+                                  findWorktreeSpace(props.spaces, row().path);
                                 const rowBusy = () =>
                                   busyKey() === `worktree:${row().path}`;
                                 const dirty = () => (stat()?.files ?? 0) > 0;
                                 const added = () => stat()?.added ?? 0;
                                 const removed = () => stat()?.removed ?? 0;
                                 const agentNodes = () =>
-                                  agentTrees().byWorktreePath.get(
-                                    normalizePath(row().path),
-                                  ) ?? [];
+                                  agentTrees().byWorktreePath.get(pathKey()) ??
+                                  [];
+                                const isOnline = () =>
+                                  isActive() ||
+                                  openSpace() !== undefined ||
+                                  agentNodes().length > 0;
+                                const agentsCollapsed = () =>
+                                  collapsedAgentPaths().has(pathKey());
+                                const worktreeTitle = () =>
+                                  row().task?.name ?? row().label;
 
                                 return (
-                                  <div class="flex flex-col gap-0.5">
-                                    <div
-                                      class={[
-                                        "group/wt flex h-6.5 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors",
-                                        isActive()
-                                          ? "bg-foreground/[0.08] font-medium text-foreground"
-                                          : "text-foreground/85 hover:bg-foreground/[0.045]",
-                                      ]}
-                                    >
+                                  <div
+                                    class={[
+                                      "group/wt flex flex-col gap-1 rounded-xl border px-2.5 py-2 transition-colors",
+                                      isActive()
+                                        ? "border-border/80 bg-foreground/[0.04]"
+                                        : "border-transparent hover:bg-foreground/[0.03]",
+                                    ]}
+                                  >
+                                    <div class="flex items-start gap-1">
                                       <button
                                         type="button"
                                         onClick={() =>
                                           void openWorktreeSpace(
                                             project().id,
-                                            row().label,
+                                            worktreeTitle(),
                                             row().path,
                                           ).catch(report)
                                         }
                                         title={row().path}
-                                        class="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                                        class="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left"
                                       >
-                                        <Icon
-                                          icon={GitBranchIcon}
-                                          size={12}
-                                          strokeWidth={1.75}
-                                          class="shrink-0 text-muted-foreground"
-                                        />
-                                        <span class="truncate">
-                                          {row().label}
-                                        </span>
-                                        <Show when={dirty()}>
+                                        <div class="flex min-w-0 items-center gap-1.5">
                                           <span
-                                            role="img"
-                                            aria-label="Uncommitted changes"
-                                            class="size-1.5 shrink-0 rounded-full bg-amber-400"
+                                            aria-hidden="true"
+                                            class={`size-2 shrink-0 rounded-full ${
+                                              isOnline()
+                                                ? "bg-emerald-400"
+                                                : "bg-muted-foreground/45"
+                                            }`}
                                           />
-                                        </Show>
-                                        <Show
-                                          when={added() > 0 || removed() > 0}
-                                        >
-                                          <span class="ml-auto flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums">
-                                            <Show when={added() > 0}>
-                                              <span class="text-[#73C991]/90">
-                                                +{added()}
-                                              </span>
-                                            </Show>
-                                            <Show when={removed() > 0}>
-                                              <span class="text-rose-300/85">
-                                                -{removed()}
-                                              </span>
-                                            </Show>
+                                          <span class="min-w-0 truncate text-[12px] font-medium text-foreground">
+                                            {worktreeTitle()}
                                           </span>
-                                        </Show>
+                                          <Show when={row().isMain}>
+                                            <span class="shrink-0 rounded-md border border-border/75 bg-foreground/[0.03] px-1.5 py-px text-[10px] font-normal leading-tight text-muted-foreground">
+                                              primary
+                                            </span>
+                                          </Show>
+                                          <Show when={dirty()}>
+                                            <span
+                                              role="img"
+                                              aria-label="Uncommitted changes"
+                                              class="size-1.5 shrink-0 rounded-full bg-amber-400"
+                                            />
+                                          </Show>
+                                          <Show
+                                            when={added() > 0 || removed() > 0}
+                                          >
+                                            <span class="ml-auto flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums">
+                                              <Show when={added() > 0}>
+                                                <span class="text-[#73C991]/90">
+                                                  +{added()}
+                                                </span>
+                                              </Show>
+                                              <Show when={removed() > 0}>
+                                                <span class="text-rose-300/85">
+                                                  -{removed()}
+                                                </span>
+                                              </Show>
+                                            </span>
+                                          </Show>
+                                        </div>
+
+                                        <div class="flex w-full items-center justify-between gap-1.5 pl-3.5 text-[11px] text-muted-foreground">
+                                          <span class="min-w-0 truncate">
+                                            {row().branch ?? "detached"}
+                                          </span>
+                                          <Show
+                                            when={openSpace() !== undefined}
+                                          >
+                                            <svg
+                                              aria-hidden="true"
+                                              width="12"
+                                              height="12"
+                                              viewBox="0 0 16 16"
+                                              fill="none"
+                                              class="shrink-0 text-muted-foreground/75"
+                                            >
+                                              <path
+                                                d="M6 2.5V5M10 2.5V5M4.5 5H11.5V7.5C11.5 9.4 9.9 11 8 11C6.1 11 4.5 9.4 4.5 7.5V5ZM8 11V13.8"
+                                                stroke="currentColor"
+                                                stroke-width="1.35"
+                                                stroke-linecap="round"
+                                                stroke-linejoin="round"
+                                              />
+                                            </svg>
+                                          </Show>
+                                        </div>
                                       </button>
 
                                       <Show when={!row().isMain}>
@@ -1003,14 +1064,44 @@ export function ProjectsView(props: Props) {
                                     </div>
 
                                     <Show when={agentNodes().length > 0}>
-                                      <AgentTreeRows
-                                        nodes={agentNodes()}
-                                        onSelect={(node) =>
-                                          void focusAgentNode(node).catch(
-                                            report,
-                                          )
+                                      <button
+                                        type="button"
+                                        aria-expanded={
+                                          agentsCollapsed() ? "false" : "true"
                                         }
-                                      />
+                                        onClick={() =>
+                                          toggleWorktreeAgents(pathKey())
+                                        }
+                                        class="flex h-5 w-full cursor-pointer items-center justify-between rounded pl-3.5 pr-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+                                      >
+                                        <span>
+                                          {agentNodes().length}{" "}
+                                          {agentNodes().length === 1
+                                            ? "agent"
+                                            : "agents"}
+                                        </span>
+                                        <Icon
+                                          icon={
+                                            agentsCollapsed()
+                                              ? ArrowRight01Icon
+                                              : ArrowDown01Icon
+                                          }
+                                          size={12}
+                                          strokeWidth={1.75}
+                                        />
+                                      </button>
+                                      <Show when={!agentsCollapsed()}>
+                                        <div class="pl-2 pt-0.5">
+                                          <AgentTreeRows
+                                            nodes={agentNodes()}
+                                            onSelect={(node) =>
+                                              void focusAgentNode(node).catch(
+                                                report,
+                                              )
+                                            }
+                                          />
+                                        </div>
+                                      </Show>
                                     </Show>
                                   </div>
                                 );

@@ -1773,3 +1773,33 @@ fn orch_help_and_human_output_formatters_work() {
     }
     assert!(!orch::print_orch_result(METHOD_PING, &json!({})));
 }
+
+#[test]
+fn sandbox_permission_errors_map_to_runtime_access_denied() {
+    let eperm = std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "Operation not permitted",
+    );
+    assert!(is_sandbox_permission_error(&eperm));
+    let mapped = classify_socket_error("connect", eperm);
+    assert_eq!(mapped.code, "runtime_access_denied");
+    assert_eq!(mapped.exit, EXIT_UNAVAILABLE);
+    assert!(mapped.message.contains("require_escalated"));
+
+    #[cfg(unix)]
+    {
+        let raw_eperm = std::io::Error::from_raw_os_error(libc::EPERM);
+        assert!(is_sandbox_permission_error(&raw_eperm));
+        assert_eq!(
+            classify_socket_error("connect", raw_eperm).code,
+            "runtime_access_denied"
+        );
+    }
+
+    let refused = std::io::Error::new(
+        std::io::ErrorKind::ConnectionRefused,
+        "Connection refused",
+    );
+    assert!(!is_sandbox_permission_error(&refused));
+    assert_eq!(classify_socket_error("connect", refused).code, "io_error");
+}

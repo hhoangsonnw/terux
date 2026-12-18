@@ -10,7 +10,11 @@ import type {
 } from "@/core/commands";
 import {
   buildWorktreeAgentTrees,
+  canonicalAgentId,
+  cleanPaneTitlePreview,
+  cleanSessionPreview,
   formatAgentName,
+  formatRelativeAge,
   mapAgentStateToBadge,
   mapDispatchStatusToBadge,
 } from "@/features/projects/agentTree";
@@ -34,6 +38,10 @@ function makeAgentEntity(opts: {
   agent?: string;
   state: AgentState;
   cwd?: string | null;
+  lastPrompt?: string | null;
+  lastMessage?: string | null;
+  startedAt?: number;
+  updatedAt?: number;
   provenance?: Provenance;
   subagents?: Record<string, SubagentSummary_Serialize>;
   waitingReason?: Agent_Serialize["waitingReason"];
@@ -53,16 +61,16 @@ function makeAgentEntity(opts: {
       sessionId: `sess-${opts.ptyId}`,
       transcriptPath: null,
       cwd: opts.cwd ?? null,
-      lastMessage: null,
-      lastPrompt: null,
+      lastMessage: opts.lastMessage ?? null,
+      lastPrompt: opts.lastPrompt ?? null,
       currentTool: null,
       runningTools: {},
       subagents: opts.subagents ?? {},
       pendingPermissions: [],
       turn: 1,
       provenance: opts.provenance ?? "hook",
-      startedAt: 1000,
-      updatedAt: 2000,
+      startedAt: opts.startedAt ?? 1000,
+      updatedAt: opts.updatedAt ?? 2000,
       stateSince: 1000,
       attentionSince: null,
     },
@@ -90,6 +98,7 @@ function makeWorker(
     taskId: partial.taskId ?? `task_${partial.dispatchId}`,
     taskTitle: partial.taskTitle ?? `Task ${partial.dispatchId}`,
     status: partial.status ?? "active",
+    updatedAtMs: partial.updatedAtMs ?? 0,
   };
 }
 
@@ -110,7 +119,18 @@ describe("agentTree", () => {
     expect(mapDispatchStatusToBadge("stopped")).toBe("Exited");
 
     expect(formatAgentName("cursor-agent")).toBe("Cursor");
+    expect(formatAgentName("agent")).toBe("Cursor");
+    expect(formatAgentName("agy")).toBe("Antigravity");
+    expect(formatAgentName("antigravity")).toBe("Antigravity");
+    expect(formatAgentName("copilot")).toBe("Copilot");
     expect(formatAgentName("opencode")).toBe("OpenCode");
+
+    expect(canonicalAgentId("agy")).toBe("agy");
+    expect(canonicalAgentId("antigravity")).toBe("agy");
+    expect(canonicalAgentId("agent")).toBe("cursor");
+    expect(canonicalAgentId("cursor-agent")).toBe("cursor");
+    expect(canonicalAgentId("github-copilot-cli")).toBe("copilot");
+    expect(canonicalAgentId("aider-chat")).toBe("aider");
   });
 
   it("matches worktrees by pane space first, then cwd prefix, and maps subagents and hook hints", () => {
@@ -156,7 +176,7 @@ describe("agentTree", () => {
       }),
     };
     const tree: OrchestrationAgentTree_Serialize = {
-      panes: [{ paneId: 11, tabId: 101, spaceId: "sp-main" }],
+      panes: [{ paneId: 11, tabId: 101, spaceId: "sp-main", title: null }],
       workers: [],
     };
 
@@ -222,10 +242,10 @@ describe("agentTree", () => {
     };
     const tree: OrchestrationAgentTree_Serialize = {
       panes: [
-        { paneId: 10, tabId: 100, spaceId: "sp-main" },
-        { paneId: 20, tabId: 200, spaceId: "sp-child" },
-        { paneId: 30, tabId: 300, spaceId: "sp-child" },
-        { paneId: 40, tabId: 400, spaceId: "sp-child" },
+        { paneId: 10, tabId: 100, spaceId: "sp-main", title: null },
+        { paneId: 20, tabId: 200, spaceId: "sp-child", title: null },
+        { paneId: 30, tabId: 300, spaceId: "sp-child", title: null },
+        { paneId: 40, tabId: 400, spaceId: "sp-child", title: null },
       ],
       workers: [
         makeWorker({
@@ -297,8 +317,8 @@ describe("agentTree", () => {
     const spaces = [makeSpace("sp-main", "/repos/app")];
     const tree: OrchestrationAgentTree_Serialize = {
       panes: [
-        { paneId: 10, tabId: 100, spaceId: "sp-main" },
-        { paneId: 20, tabId: 200, spaceId: "sp-main" },
+        { paneId: 10, tabId: 100, spaceId: "sp-main", title: null },
+        { paneId: 20, tabId: 200, spaceId: "sp-main", title: null },
       ],
       workers: [
         makeWorker({
@@ -330,5 +350,91 @@ describe("agentTree", () => {
     expect(nodes.map((n) => n.label)).toEqual(["Worker A", "Worker B"]);
     expect(nodes[0].children).toEqual([]);
     expect(nodes[1].children).toEqual([]);
+  });
+
+  it("derives clean session labels, relative ages, and hook eligibility per CLI", () => {
+    const now = 1_800_000_000_000;
+    expect(formatRelativeAge(now - 20_000, now)).toBe("now");
+    expect(formatRelativeAge(now - 12 * 60_000, now)).toBe("12m");
+    expect(formatRelativeAge(now - 8 * 3_600_000, now)).toBe("8h");
+    expect(formatRelativeAge(now - 3 * 86_400_000, now)).toBe("3d");
+    expect(formatRelativeAge(now - 21 * 86_400_000, now)).toBe("3w");
+    expect(formatRelativeAge(100, now)).toBeNull();
+
+    expect(
+      cleanSessionPreview(
+        "[TERUX ORCHESTRATION WORKER PREAMBLE]\nTask Title: Build icons\nTask Spec:\nx",
+      ),
+    ).toBe("Build icons");
+    expect(cleanSessionPreview("✳   Using\n  interview   **P4** ")).toBe(
+      "Using interview **P4**",
+    );
+    expect(cleanPaneTitlePreview("zsh", "Claude", "/repos/app")).toBeNull();
+    expect(cleanPaneTitlePreview("app", "Claude", "/repos/app")).toBeNull();
+    expect(
+      cleanPaneTitlePreview("✳ Fix auth middleware", "Cursor", "/repos/app"),
+    ).toBe("Fix auth middleware");
+
+    const spaces = [makeSpace("sp-main", "/repos/app")];
+    const agents: Record<string, AgentEntity_Serialize> = {
+      "1": makeAgentEntity({
+        ptyId: 1,
+        leafId: 11,
+        tabId: 101,
+        agent: "claude",
+        state: "done",
+        provenance: "hook",
+        lastPrompt: "Refactor auth guards",
+        updatedAt: now - 8 * 3_600_000,
+      }),
+      "2": makeAgentEntity({
+        ptyId: 2,
+        leafId: 22,
+        tabId: 102,
+        agent: "agy",
+        state: "done",
+        provenance: "process",
+        updatedAt: now - 3 * 86_400_000,
+      }),
+      "3": makeAgentEntity({
+        ptyId: 3,
+        leafId: 33,
+        tabId: 103,
+        agent: "cursor",
+        state: "working",
+        provenance: "process",
+        lastMessage: "Checking types",
+        updatedAt: now - 10_000,
+      }),
+    };
+    const tree: OrchestrationAgentTree_Serialize = {
+      panes: [
+        { paneId: 11, tabId: 101, spaceId: "sp-main", title: "zsh" },
+        {
+          paneId: 22,
+          tabId: 102,
+          spaceId: "sp-main",
+          title: "Using interview - P4",
+        },
+        { paneId: 33, tabId: 103, spaceId: "sp-main", title: "Terminal" },
+      ],
+      workers: [],
+    };
+
+    const result = buildWorktreeAgentTrees(
+      ["/repos/app"],
+      spaces,
+      agents,
+      tree,
+      now,
+    );
+    expect(result.anyHooksMissing).toBe(false);
+
+    const nodes = result.byWorktreePath.get("/repos/app") ?? [];
+    expect(nodes.map((n) => [n.agentId, n.label, n.ageLabel])).toEqual([
+      ["claude", "Refactor auth guards", "8h"],
+      ["agy", "Using interview - P4", "3d"],
+      ["cursor", "Checking types", "now"],
+    ]);
   });
 });

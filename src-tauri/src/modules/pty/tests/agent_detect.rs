@@ -726,3 +726,82 @@ fn long_running_command_alerts_after_threshold_and_skips_short_or_agent_runs() {
     advance(Duration::from_secs(20));
     assert!(notifications(&mut d, &osc("133;D;0")).is_empty());
 }
+
+#[test]
+fn arms_on_agy_cursor_agent_and_expanded_ai_clis() {
+    let cases = [
+        ("agy", "agy"),
+        ("agy -i \"fix auth\"", "agy"),
+        ("/Users/hoangson/.local/bin/agy --prompt-interactive hi", "agy"),
+        ("antigravity", "agy"),
+        ("export TERUX_ORCH_RUN_ID='r1'; agy -i 'work'", "agy"),
+        ("agent", "cursor"),
+        ("agent \"fix bug\"", "cursor"),
+        ("/Users/hoangson/.local/bin/agent --plan", "cursor"),
+        ("cd /tmp/wt && agent", "cursor"),
+        ("cursor-agent -- \"inspect\"", "cursor"),
+        ("cursor agent --plan", "cursor"),
+        ("node /Users/me/.local/share/cursor-agent/index.js", "cursor"),
+        ("qwen", "qwen"),
+        ("qwen -i \"audit\"", "qwen"),
+        ("npx -y @qwen-code/qwen-code@latest", "qwen"),
+        ("copilot -i \"check build\"", "copilot"),
+        ("gh copilot suggest", "copilot"),
+        ("aider --model sonnet", "aider"),
+        ("goose session start", "goose"),
+        ("amp", "amp"),
+        ("droid", "droid"),
+        ("kiro-cli chat", "kiro"),
+        ("crush", "crush"),
+        ("cline", "cline"),
+        ("auggie", "auggie"),
+        ("kimi", "kimi"),
+        ("kilocode", "kilocode"),
+    ];
+
+    for (cmd, expected) in cases {
+        let mut d = AgentDetector::new();
+        assert_eq!(
+            run(&mut d, &osc(&format!("133;C;{cmd}"))),
+            vec![started(expected)],
+            "expected '{cmd}' to arm '{expected}'"
+        );
+    }
+
+    let mut d777 = AgentDetector::new();
+    assert_eq!(
+        run(&mut d777, &osc("777;notify;Terax;antigravity;working")),
+        vec![started("agy")]
+    );
+    let mut d777_cur = AgentDetector::new();
+    assert_eq!(
+        run(&mut d777_cur, &osc("777;notify;Terax;cursor-agent;finished")),
+        vec![started("cursor"), Transition::Finished]
+    );
+}
+
+#[test]
+fn does_not_false_positive_on_cursor_editor_or_agent_lookalikes() {
+    for cmd in [
+        "cursor .",
+        "cursor README.md",
+        "ssh-agent -s",
+        "gpg-agent --daemon",
+        "mkdir agent",
+        "cd agent",
+        "ls -la agent",
+        "cargo test agent",
+        "git checkout -b claude-fix",
+        "git branch -d p3-demo",
+        "cat agent.txt",
+        "vim agy.md",
+        "pnpm test",
+        "gh pr list",
+    ] {
+        let mut d = AgentDetector::new();
+        assert!(
+            run(&mut d, &osc(&format!("133;C;{cmd}"))).is_empty(),
+            "expected '{cmd}' NOT to arm an agent"
+        );
+    }
+}
