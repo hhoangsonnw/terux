@@ -35,6 +35,9 @@ if [ -z "${__TERAX_HOOKS_LOADED-}" ]; then
     terax() {
       command "$TERAX_CLI" "$@"
     }
+    terux() {
+      command "$TERAX_CLI" "$@"
+    }
   fi
 
   # URL-encodes $1 into REPLY; no command substitution, a fork per prompt is

@@ -543,7 +543,7 @@ fn launcher_builds_verified_cli_templates_and_spills_large_preambles() {
 
     let expected_prefixes = [
         ("claude", "claude", "claude -- '"),
-        ("codex", "codex", "codex -- '"),
+        ("codex", "codex", "codex --no-daemon -- '"),
         ("gemini", "gemini", "gemini -i '"),
         ("opencode", "opencode", "opencode --prompt '"),
         ("qwen", "qwen", "qwen -i '"),

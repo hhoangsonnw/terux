@@ -27,6 +27,9 @@ _terax_zshrc_setup() {
     terax() {
       command "$TERAX_CLI" "$@"
     }
+    terux() {
+      command "$TERAX_CLI" "$@"
+    }
   fi
 
   # Re-source guard within a single shell (e.g. user runs `source $ZDOTDIR/.zshrc`).

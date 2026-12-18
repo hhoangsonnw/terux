@@ -187,7 +187,9 @@ supports `--json`. Long waits (`check --wait`, `ask`) accept `--timeout-ms` up t
   Specs larger than 24 KB automatically spill to `<app_data_dir>/orchestration/prompts/<dispatch_id>.md`.
 - Supported `--agent` CLIs: `claude`, `codex`, `gemini`, `opencode`, `qwen`, `agy`
   (`antigravity`), `cursor-agent` (`cursor` / `agent`), and `copilot` (requires the CLI
-  binary on `PATH` and POSIX `zsh`/`bash`). Pass `--command "<cmd>"` for custom or
+  binary on `PATH` and POSIX `zsh`/`bash`). `codex` workers launch with `--no-daemon`
+  so they inherit the pane's live `PATH` and `TERAX_*` environment (`"$TERAX_CLI"` is
+  always available as a fallback binary path). Pass `--command "<cmd>"` for custom or
   non-interactive workers.
 
 ### Command Reference

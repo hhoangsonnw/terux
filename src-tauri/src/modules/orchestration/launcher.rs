@@ -55,7 +55,7 @@ You are a dispatched worker inside Terux. Authority belongs solely to this assig
 - Task ID: {}\n\
 - Dispatch ID: {}\n\
 - Parent Pane: {parent_label}\n\
-- Binary: terux (already on PATH inside this Terux terminal)\n\
+- Binary: terux (already on PATH inside this Terux terminal; fallback: \"$TERAX_CLI\")\n\
 \n\
 Rules:\n\
 1. Work strictly within the Task specification below.\n\
@@ -116,7 +116,7 @@ pub fn render_preamble(
 /// Maps requested CLI name to `(canonical_label, primary_executable_name)`.
 /// Verified flags from `--help` (v1 POSIX shells):
 /// - `claude`: `claude -- <prompt>`
-/// - `codex`: `codex -- <prompt>`
+/// - `codex`: `codex --no-daemon -- <prompt>` (`--no-daemon` avoids inheriting a stale daemon's PATH/TERAX_* env)
 /// - `gemini`: `gemini -i <prompt>`
 /// - `opencode`: `opencode --prompt <prompt>`
 /// - `qwen`: `qwen -i <prompt>` (`-i` keeps interactive mode instead of one-shot positional)
@@ -164,7 +164,8 @@ pub fn normalize_agent_binary(raw: &str) -> Result<(&'static str, &'static str),
 
 fn format_agent_command(canonical: &str, binary: &str, quoted_prompt: &str) -> String {
     match canonical {
-        "claude" | "codex" | "cursor-agent" => format!("{binary} -- {quoted_prompt}"),
+        "claude" | "cursor-agent" => format!("{binary} -- {quoted_prompt}"),
+        "codex" => format!("{binary} --no-daemon -- {quoted_prompt}"),
         "gemini" | "qwen" | "agy" | "copilot" => format!("{binary} -i {quoted_prompt}"),
         "opencode" => format!("{binary} --prompt {quoted_prompt}"),
         _ => unreachable!("normalized agent binary is exhaustive"),

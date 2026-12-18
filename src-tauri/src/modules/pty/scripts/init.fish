@@ -18,6 +18,9 @@ if set -q TERAX_CLI; and test -x "$TERAX_CLI"
     function terax
         command "$TERAX_CLI" $argv
     end
+    function terux
+        command "$TERAX_CLI" $argv
+    end
 end
 
 # Terax is a clean terminal; drop fish's default startup greeting. A user who
