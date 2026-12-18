@@ -3,11 +3,24 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
+pub mod dispatches;
 pub mod error;
 pub mod ids;
+pub mod model;
+pub mod runs;
 pub mod schema;
+pub mod tasks;
+
+#[cfg(test)]
+mod tests_domain;
 
 pub use error::{OrchError, Result};
+pub use model::{
+    CreateDispatchInput, CreateRunInput, CreateTaskInput, Dispatch, DispatchStatus,
+    MAX_NOTE_BYTES, MAX_OBJECTIVE_BYTES, MAX_REPORT_PATH_BYTES, MAX_SPEC_BYTES,
+    MAX_SUMMARY_BYTES, MAX_TITLE_BYTES, MAX_WORKER_DEPTH, Run, RunStatus, RunSummary, Task,
+    TaskStatus, UpdateTaskInput,
+};
 pub use schema::SCHEMA_VERSION;
 
 pub struct Store {
