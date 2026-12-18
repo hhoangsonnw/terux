@@ -13,6 +13,7 @@ export type BrowserSubTabSummary = {
   title: string;
   favicon: string | null;
   loading: boolean;
+  sleeping?: boolean;
 };
 
 function tabDisplayLabel(tab: BrowserSubTabSummary): string {
@@ -99,7 +100,10 @@ export function BrowserTabStrip(props: {
                   type="button"
                   role="tab"
                   aria-selected={isActive() ? "true" : "false"}
-                  title={tab.url ? `${label()} - ${tab.url}` : label()}
+                  title={(() => {
+                    const base = tab.url ? `${label()} - ${tab.url}` : label();
+                    return tab.sleeping ? `${base} (sleeping)` : base;
+                  })()}
                   onClick={() => props.onSelect(tab.subTabId)}
                   onAuxClick={(event) => {
                     if (event.button === 1) {
@@ -111,7 +115,7 @@ export function BrowserTabStrip(props: {
                     isActive()
                       ? "pr-5"
                       : "pr-1.5 group-focus-within:pr-5 group-hover:pr-5"
-                  }`}
+                  } ${tab.sleeping && !isActive() ? "opacity-65" : ""}`}
                 >
                   <Show
                     when={!tab.loading}

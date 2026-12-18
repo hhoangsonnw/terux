@@ -142,6 +142,7 @@ function makeSnapshot(
     artifactPath: null,
     zoom: 1,
     hasPasswordField: false,
+    sleeping: false,
     ...overrides,
   };
 }
@@ -1305,5 +1306,85 @@ describe("BrowserPane", () => {
       expect(subTab.className).not.toContain("shrink-0");
     }
     expect(tablist.nextElementSibling).toBe(newTabBtn);
+  });
+
+  it("marks sleeping sub-tabs, shows sleep preview backdrop, and wakes via browserSetBounds on selection", async () => {
+    const firstSnap = makeSnapshot({
+      tabId: 44,
+      subTabId: 1,
+      url: "https://web.facebook.com/",
+      title: "Facebook",
+    });
+    const secondSnap = makeSnapshot({
+      tabId: 44,
+      subTabId: 2,
+      url: "https://gemini.google.com/",
+      title: "Gemini",
+    });
+    mocks.browserNavigate.mockResolvedValueOnce(firstSnap);
+    mocks.browserNavigate.mockResolvedValueOnce(secondSnap);
+
+    const ui = render(() => (
+      <BrowserPane
+        tabId={44}
+        url="https://web.facebook.com/"
+        visible={true}
+        workspace={{ kind: "local" }}
+        onStateChange={vi.fn()}
+      />
+    ));
+    await ui.findByRole("tab", { name: "Facebook" });
+
+    fireEvent.click(ui.getByRole("button", { name: "New browser tab" }));
+    flush();
+    const address = ui.getByLabelText("Browser address") as HTMLInputElement;
+    fireEvent.input(address, {
+      target: { value: "https://gemini.google.com/" },
+    });
+    flush();
+    fireEvent.keyDown(address, { key: "Enter" });
+    await ui.findByRole("tab", { name: "Gemini" });
+
+    const navCallsBeforeWake = mocks.browserNavigate.mock.calls.length;
+
+    mocks.listeners.get("terax:browser-subtab-sleep-preview")?.({
+      payload: {
+        tabId: 44,
+        subTabId: 1,
+        preview: "data:image/jpeg;base64,sleep123",
+      },
+    });
+    mocks.listeners.get("terax:browser-state")?.({
+      payload: { ...firstSnap, sleeping: true, loading: false },
+    });
+    flush();
+
+    const fbTab = ui.getByRole("tab", { name: "Facebook" });
+    expect(fbTab.title).toContain("(sleeping)");
+
+    fireEvent.click(fbTab);
+    flush();
+    const previewImg = ui.getByAltText(
+      "Sleeping tab preview",
+    ) as HTMLImageElement;
+    expect(previewImg.src).toContain("data:image/jpeg;base64,sleep123");
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        44,
+        1,
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+    expect(mocks.browserNavigate.mock.calls.length).toBe(navCallsBeforeWake);
+
+    mocks.listeners.get("terax:browser-state")?.({
+      payload: { ...firstSnap, sleeping: false, loading: false },
+    });
+    flush();
+    expect(ui.queryByAltText("Sleeping tab preview")).toBeNull();
+    expect(ui.getByRole("tab", { name: "Facebook" }).title).not.toContain(
+      "(sleeping)",
+    );
   });
 });

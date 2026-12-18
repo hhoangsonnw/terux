@@ -837,6 +837,7 @@ mod tests {
             artifact_path: None,
             zoom: 1.0,
             has_password_field: false,
+            sleeping: false,
         }
     }
 

@@ -657,6 +657,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             modules::quick_terminal::macos_hotkey::install(_app.handle());
             modules::updater::initialize(_app.handle());
+            modules::browser::start_lifecycle_monitor(_app.handle().clone());
             modules::agent_state::initialize(&_app.state::<modules::state_stream::StateStream>());
             if let Err(error) = control::start(_app.handle().clone(), control_for_setup.clone()) {
                 log::warn!("could not start Terax control server: {error}");

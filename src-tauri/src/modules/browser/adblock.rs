@@ -517,6 +517,9 @@ fn apply_to_all_tabs(
     adblock_state: &BrowserAdblockState,
 ) {
     for snap in browser_state.list() {
+        if snap.sleeping {
+            continue;
+        }
         apply_to_subtab(
             app,
             (snap.tab_id, snap.sub_tab_id),

@@ -108,6 +108,7 @@ export type BrowserStateSnapshot_Deserialize = {
 	artifactPath?: string | null,
 	zoom: number | null,
 	hasPasswordField: boolean,
+	sleeping: boolean,
 };
 
 export type BrowserStateSnapshot_Serialize = {
@@ -123,6 +124,7 @@ export type BrowserStateSnapshot_Serialize = {
 	artifactPath: string | null,
 	zoom: number | null,
 	hasPasswordField: boolean,
+	sleeping: boolean,
 };
 
 export type DetectedCookieDomain = {

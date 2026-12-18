@@ -47,6 +47,7 @@ const BrowserCredentialsDialog = lazy(
 const BROWSER_STATE_EVENT = "terax:browser-state";
 const BROWSER_SUBTAB_OPENED_EVENT = "terax:browser-subtab-opened";
 const BROWSER_SUBTAB_CLOSED_EVENT = "terax:browser-subtab-closed";
+const BROWSER_SUBTAB_SLEEP_PREVIEW_EVENT = "terax:browser-subtab-sleep-preview";
 const BROWSER_SHORTCUT_EVENT = "terax:browser-shortcut";
 const BROWSER_SAVE_LOGIN_EVENT = "terax:browser-save-login-prompt";
 const BROWSER_DOWNLOAD_EVENT = "terax:browser-download";
@@ -73,6 +74,12 @@ type SubTabClosedPayload = {
   subTabId: number;
 };
 
+type SubTabSleepPreviewPayload = {
+  tabId: number;
+  subTabId: number;
+  preview: string | null;
+};
+
 type DownloadEventPayload = {
   id: string;
   tabId: number;
@@ -96,6 +103,7 @@ type BrowserSubTab = {
   error: string | null;
   hasWebview: boolean;
   savePrompt: { origin: string; username: string } | null;
+  sleepPreview?: string | null;
 };
 
 function formatOriginHost(origin: string): string {
@@ -239,6 +247,7 @@ export function BrowserPane(props: {
       title: tab.snapshot?.title ?? "",
       favicon: tab.snapshot?.favicon ?? null,
       loading: tab.snapshot?.loading ?? false,
+      sleeping: tab.snapshot?.sleeping ?? false,
     })),
   );
 
@@ -356,6 +365,8 @@ export function BrowserPane(props: {
       snapshot: next,
       error: null,
       hasWebview: true,
+      sleepPreview:
+        !next.sleeping && !next.loading ? null : (tab.sleepPreview ?? null),
     }));
     if (next.subTabId === liveActiveSubTabId) {
       syncWorkspaceTabState(next.url, next.title || null);
@@ -762,6 +773,7 @@ export function BrowserPane(props: {
     let stopStateListener: (() => void) | undefined;
     let stopSubTabOpenedListener: (() => void) | undefined;
     let stopSubTabClosedListener: (() => void) | undefined;
+    let stopSleepPreviewListener: (() => void) | undefined;
     let stopShortcutListener: (() => void) | undefined;
     let stopSaveLoginListener: (() => void) | undefined;
     let stopDownloadListener: (() => void) | undefined;
@@ -852,6 +864,22 @@ export function BrowserPane(props: {
       })
       .catch(() => {});
 
+    void listen<SubTabSleepPreviewPayload>(
+      BROWSER_SUBTAB_SLEEP_PREVIEW_EVENT,
+      ({ payload }) => {
+        if (disposed || payload.tabId !== props.tabId) return;
+        updateSubTab(payload.subTabId, (tab) => ({
+          ...tab,
+          sleepPreview: payload.preview,
+        }));
+      },
+    )
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stopSleepPreviewListener = unlisten;
+      })
+      .catch(() => {});
+
     void listen<ShortcutEventPayload>(BROWSER_SHORTCUT_EVENT, ({ payload }) => {
       if (disposed || payload.tabId !== props.tabId) return;
       handleShortcut(payload.action);
@@ -931,6 +959,7 @@ export function BrowserPane(props: {
       stopStateListener?.();
       stopSubTabOpenedListener?.();
       stopSubTabClosedListener?.();
+      stopSleepPreviewListener?.();
       stopShortcutListener?.();
       stopSaveLoginListener?.();
       stopDownloadListener?.();
@@ -1459,6 +1488,31 @@ export function BrowserPane(props: {
                 class="pointer-events-none h-full w-full object-cover object-top select-none"
               />
             )}
+          </Show>
+          <Show
+            when={
+              !effectiveOccluded() &&
+              !error() &&
+              (snapshot()?.sleeping ||
+                (loading() && Boolean(activeSubTab()?.sleepPreview)))
+            }
+          >
+            <Show
+              when={activeSubTab()?.sleepPreview}
+              fallback={
+                <div class="flex h-full items-center justify-center text-xs text-muted-foreground">
+                  Waking tab...
+                </div>
+              }
+            >
+              {(src) => (
+                <img
+                  src={src()}
+                  alt="Sleeping tab preview"
+                  class="pointer-events-none h-full w-full object-cover object-top opacity-85 select-none"
+                />
+              )}
+            </Show>
           </Show>
           <Show when={!error() && !effectiveOccluded() && !native}>
             <div class="flex h-full items-center justify-center text-xs text-muted-foreground">
