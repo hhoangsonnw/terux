@@ -1,26 +1,26 @@
-import { commands, type QuotaSnapshot_Serialize } from "@/core/quotaBindings";
+import {
+  commands,
+  type ProviderQuotaStatus,
+  type QuotaSnapshot_Serialize,
+} from "@/core/quotaBindings";
 import { AgentBrandIcon } from "@/features/projects/AgentBrandIcon";
 import { Icon } from "@/ui/Icon";
 import { Popover } from "@/ui/Popover";
 import { RefreshIcon } from "@hugeicons/core-free-icons";
-import {
-  createMemo,
-  createSignal,
-  For,
-  onCleanup,
-  onSettled,
-  Show,
-} from "solid-js";
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import {
   formatCreditsLine,
+  formatPercentValue,
   formatResetCountdown,
   formatUpdatedAge,
   normalizePercent,
   QUOTA_POLL_MS,
   type QuotaSeverity,
   quotaSeverity,
+  resolveTriggerSeverity,
   selectTightestWindow,
   shouldPollOnFocus,
+  shouldRefreshOnOpen,
 } from "./quotaModel";
 
 const TRIGGER_TONE: Record<QuotaSeverity, string> = {
@@ -38,6 +38,12 @@ const BAR_TONE: Record<QuotaSeverity, string> = {
   critical: "bg-rose-500",
 };
 
+const MESSAGE_TONE: Partial<Record<ProviderQuotaStatus, string>> = {
+  error: "text-destructive",
+  auth_expired: "text-amber-700 dark:text-amber-300",
+  rate_limited: "text-amber-700 dark:text-amber-300",
+};
+
 export function QuotaStatusPill(props: {
   pollMs?: number;
   fetchSnapshot?: (force: boolean) => Promise<QuotaSnapshot_Serialize>;
@@ -47,27 +53,40 @@ export function QuotaStatusPill(props: {
     null,
   );
   const [loading, setLoading] = createSignal(false);
+  const [forcing, setForcing] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
 
   let disposed = false;
   let inFlight = false;
+  let queuedForce = false;
   let lastFetchedAt: number | null = null;
 
   const isWindowActive = () =>
     document.visibilityState === "visible" && document.hasFocus();
 
   async function refresh(force: boolean) {
-    if (disposed || inFlight) return;
+    if (disposed) return;
+    if (inFlight) {
+      if (force) {
+        queuedForce = true;
+        setForcing(true);
+      }
+      return;
+    }
     inFlight = true;
     setLoading(true);
+    if (force) setForcing(true);
     try {
       const fetchFn =
         props.fetchSnapshot ?? ((f: boolean) => commands.quotaSnapshot(f));
       const next = await fetchFn(force);
       if (disposed) return;
       const now = Date.now();
-      lastFetchedAt = now;
+      lastFetchedAt =
+        next.fetchedAtMs > 0 && next.fetchedAtMs <= now
+          ? next.fetchedAtMs
+          : now;
       setNowMs(now);
       setSnapshot(next);
       setError(null);
@@ -75,36 +94,41 @@ export function QuotaStatusPill(props: {
       if (!disposed) setError(String(cause));
     } finally {
       inFlight = false;
-      if (!disposed) setLoading(false);
+      if (!disposed && queuedForce) {
+        queuedForce = false;
+        void refresh(true);
+      } else if (!disposed) {
+        setLoading(false);
+        setForcing(false);
+      }
     }
   }
 
   onSettled(() => {
-    if (!disposed && isWindowActive()) void refresh(false);
-  });
-
-  const timer = setInterval(() => {
-    onSettled(() => {
+    const timer = setInterval(() => {
       if (!disposed && isWindowActive()) void refresh(false);
-    });
-  }, pollMs);
+    }, pollMs);
 
-  const onFocusOrVisibility = () => {
-    if (
-      isWindowActive() &&
-      shouldPollOnFocus(lastFetchedAt, Date.now(), pollMs)
-    ) {
-      void refresh(false);
-    }
-  };
-  window.addEventListener("focus", onFocusOrVisibility);
-  document.addEventListener("visibilitychange", onFocusOrVisibility);
+    const onFocusOrVisibility = () => {
+      if (
+        isWindowActive() &&
+        shouldPollOnFocus(lastFetchedAt, Date.now(), pollMs)
+      ) {
+        void refresh(false);
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisibility);
+    document.addEventListener("visibilitychange", onFocusOrVisibility);
 
-  onCleanup(() => {
-    disposed = true;
-    clearInterval(timer);
-    window.removeEventListener("focus", onFocusOrVisibility);
-    document.removeEventListener("visibilitychange", onFocusOrVisibility);
+    if (!disposed && isWindowActive()) void refresh(false);
+
+    return () => {
+      disposed = true;
+      queuedForce = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", onFocusOrVisibility);
+      document.removeEventListener("visibilitychange", onFocusOrVisibility);
+    };
   });
 
   const detectedProviders = createMemo(() =>
@@ -117,9 +141,13 @@ export function QuotaStatusPill(props: {
     detectedProviders().filter((p) => !p.liveSupported),
   );
   const tightest = createMemo(() => selectTightestWindow(snapshot()));
-  const triggerTone = createMemo<QuotaSeverity>(() => {
+  const triggerTone = createMemo<QuotaSeverity>(() =>
+    resolveTriggerSeverity(snapshot(), tightest()),
+  );
+  const triggerLabel = createMemo(() => {
     const t = tightest();
-    return t ? quotaSeverity(t.usedPercent) : "normal";
+    if (!t) return "AI Quota";
+    return `${t.providerName} quota: ${t.label} ${formatPercentValue(t.usedPercent)}% used${t.stale ? " (stale)" : ""}`;
   });
 
   return (
@@ -129,22 +157,19 @@ export function QuotaStatusPill(props: {
         side="top"
         align="end"
         onOpen={() => {
-          setNowMs(Date.now());
-          void refresh(false);
+          const now = Date.now();
+          setNowMs(now);
+          if (shouldRefreshOnOpen(snapshot(), now)) void refresh(false);
         }}
         class="w-80 p-3 text-xs [&_button]:cursor-pointer"
         trigger={({ id, open, toggle }) => (
           <button
             type="button"
             class={`terax-pill-in flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 text-[10.5px] font-medium tabular-nums transition-colors duration-200 ${TRIGGER_TONE[triggerTone()]}`}
+            aria-label={triggerLabel()}
             aria-expanded={open() ? "true" : "false"}
             aria-controls={open() ? id : undefined}
-            title={(() => {
-              const t = tightest();
-              return t
-                ? `${t.providerName} ${t.label}: ${Math.round(t.usedPercent)}% used`
-                : "AI Quota";
-            })()}
+            title={triggerLabel()}
             onClick={toggle}
           >
             <Show when={tightest()} fallback={<span>AI Quota</span>}>
@@ -152,7 +177,7 @@ export function QuotaStatusPill(props: {
                 <>
                   <AgentBrandIcon agentId={t().providerId} size={12} />
                   <span>
-                    {t().label} {Math.round(t().usedPercent)}%
+                    {t().label} {formatPercentValue(t().usedPercent)}%
                   </span>
                 </>
               )}
@@ -182,7 +207,7 @@ export function QuotaStatusPill(props: {
                 type="button"
                 aria-label="Refresh AI quota"
                 class="flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-60"
-                disabled={loading()}
+                disabled={forcing()}
                 onClick={() => void refresh(true)}
               >
                 <Icon
@@ -248,7 +273,7 @@ export function QuotaStatusPill(props: {
                                       </Show>
                                     </span>
                                     <span class="font-medium tabular-nums text-foreground">
-                                      {Math.round(pct())}%
+                                      {formatPercentValue(pct())}%
                                     </span>
                                   </div>
                                   <div class="h-1.5 w-full overflow-hidden rounded-full bg-foreground/10">
@@ -276,7 +301,9 @@ export function QuotaStatusPill(props: {
 
                       <Show when={provider.status !== "ok" && provider.message}>
                         {(msg) => (
-                          <div class="mt-1 text-[10.5px] text-muted-foreground">
+                          <div
+                            class={`mt-1 text-[10.5px] ${MESSAGE_TONE[provider.status] ?? "text-muted-foreground"}`}
+                          >
                             {msg()}
                           </div>
                         )}

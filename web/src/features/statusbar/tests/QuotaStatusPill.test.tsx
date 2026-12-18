@@ -123,17 +123,20 @@ describe("QuotaStatusPill", () => {
     const fetchSnapshot = vi
       .fn<(force: boolean) => Promise<QuotaSnapshot_Serialize>>()
       .mockResolvedValueOnce(makeSnapshot({ now, claude5h: 82 }))
-      .mockResolvedValueOnce(makeSnapshot({ now, claude5h: 82 }))
       .mockResolvedValueOnce(makeSnapshot({ now, claude5h: 96, stale: true }));
 
     const ui = render(() => <QuotaStatusPill fetchSnapshot={fetchSnapshot} />);
     const pill = await ui.findByRole("button", { name: /5h 82%/i });
     expect(pill.className).toContain("amber");
+    expect(pill.getAttribute("aria-label")).toBe(
+      "Claude Code quota: 5h 82% used",
+    );
 
     fireEvent.click(pill);
     const refreshBtn = await screen.findByRole("button", {
       name: "Refresh AI quota",
     });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("Claude Code")).toBeDefined();
     expect(await screen.findByText("Codex")).toBeDefined();
     expect(await screen.findByText("Detected CLIs")).toBeDefined();
@@ -144,11 +147,83 @@ describe("QuotaStatusPill", () => {
 
     fireEvent.click(refreshBtn);
     await vi.waitFor(() => {
-      expect(fetchSnapshot).toHaveBeenCalledWith(true);
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      expect(fetchSnapshot).toHaveBeenLastCalledWith(true);
     });
     const criticalPill = await ui.findByRole("button", { name: /5h 96%/i });
     expect(criticalPill.className).toContain("rose");
+    expect(criticalPill.getAttribute("aria-label")).toBe(
+      "Claude Code quota: 5h 96% used (stale)",
+    );
     expect(await screen.findByText("Stale")).toBeDefined();
+  });
+
+  it("floors fractional percentages, queues forced refresh behind in-flight open fetch, and warns on auth_expired", async () => {
+    setFocusState(true, "visible");
+    const now = Date.now();
+
+    let resolvePending!: (snap: QuotaSnapshot_Serialize) => void;
+    const pendingOpenFetch = new Promise<QuotaSnapshot_Serialize>((resolve) => {
+      resolvePending = resolve;
+    });
+
+    const staleAgedSnap = makeSnapshot({ now: now - 65_000, claude5h: 79.6 });
+    const expiredSnap: QuotaSnapshot_Serialize = {
+      fetchedAtMs: now,
+      providers: [
+        {
+          id: "claude",
+          name: "Claude Code",
+          detected: true,
+          liveSupported: true,
+          status: "auth_expired",
+          plan: "Pro",
+          windows: [],
+          credits: null,
+          stale: false,
+          message: "Token expired - run claude to refresh",
+          updatedAtMs: now,
+        },
+      ],
+    };
+
+    const fetchSnapshot = vi
+      .fn<(force: boolean) => Promise<QuotaSnapshot_Serialize>>()
+      .mockResolvedValueOnce(staleAgedSnap)
+      .mockImplementationOnce(() => pendingOpenFetch)
+      .mockResolvedValueOnce(expiredSnap);
+
+    const ui = render(() => <QuotaStatusPill fetchSnapshot={fetchSnapshot} />);
+    const pill = await ui.findByRole("button", { name: /5h 79%/i });
+    expect(pill.className).not.toContain("amber");
+    expect(pill.getAttribute("aria-label")).toBe(
+      "Claude Code quota: 5h 79% used",
+    );
+
+    // Opening > 60s old snapshot triggers non-forced refresh; clicking Refresh queues force=true.
+    fireEvent.click(pill);
+    await vi.waitFor(() => {
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      expect(fetchSnapshot).toHaveBeenLastCalledWith(false);
+    });
+    const refreshBtn = await screen.findByRole("button", {
+      name: "Refresh AI quota",
+    });
+    fireEvent.click(refreshBtn);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+
+    resolvePending(staleAgedSnap);
+    await vi.waitFor(() => {
+      expect(fetchSnapshot).toHaveBeenCalledTimes(3);
+      expect(fetchSnapshot).toHaveBeenLastCalledWith(true);
+    });
+
+    const warnPill = await ui.findByRole("button", { name: "AI Quota" });
+    expect(warnPill.className).toContain("amber");
+    const expiredMsg = await screen.findByText(
+      "Token expired - run claude to refresh",
+    );
+    expect(expiredMsg.className).toContain("amber");
   });
 
   it("polls every 5 minutes only while focused and performs focus catch-up once stale", async () => {

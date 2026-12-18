@@ -5,13 +5,17 @@ import type {
 } from "@/core/quotaBindings";
 import {
   formatCreditsLine,
+  formatPercentValue,
   formatResetCountdown,
   formatUpdatedAge,
   normalizePercent,
+  QUOTA_OPEN_CACHE_MS,
   QUOTA_POLL_MS,
   quotaSeverity,
+  resolveTriggerSeverity,
   selectTightestWindow,
   shouldPollOnFocus,
+  shouldRefreshOnOpen,
 } from "@/features/statusbar/quotaModel";
 import { describe, expect, it } from "vitest";
 
@@ -47,6 +51,13 @@ describe("quotaModel", () => {
     expect(quotaSeverity(94.9)).toBe("warning");
     expect(quotaSeverity(95)).toBe("critical");
     expect(quotaSeverity(100)).toBe("critical");
+
+    expect(formatPercentValue(79.6)).toBe(79);
+    expect(formatPercentValue(80)).toBe(80);
+    expect(formatPercentValue(94.6)).toBe(94);
+    expect(formatPercentValue(95)).toBe(95);
+    expect(formatPercentValue(99.6)).toBe(99);
+    expect(formatPercentValue(100)).toBe(100);
   });
 
   it("picks the tightest live window, breaks ties by earliest reset, and ignores undetected/non-live providers", () => {
@@ -138,6 +149,12 @@ describe("quotaModel", () => {
       balance: null,
       unit: "credits",
     };
+    const extraUnlimited: QuotaCredits_Serialize = {
+      used: 12.5,
+      limit: null,
+      balance: null,
+      unit: "credits",
+    };
     const balance: QuotaCredits_Serialize = {
       used: null,
       limit: null,
@@ -146,10 +163,70 @@ describe("quotaModel", () => {
     };
     expect(formatCreditsLine(null)).toBeNull();
     expect(formatCreditsLine(extra)).toBe("Extra: 12.50 / 50.00 credits");
+    expect(formatCreditsLine(extraUnlimited)).toBe("Extra: 12.50 credits");
     expect(formatCreditsLine(balance)).toBe("Credits: 14.25 credits");
 
     expect(shouldPollOnFocus(null, now)).toBe(true);
     expect(shouldPollOnFocus(now - QUOTA_POLL_MS + 1, now)).toBe(false);
     expect(shouldPollOnFocus(now - QUOTA_POLL_MS, now)).toBe(true);
+
+    const freshOkSnap: QuotaSnapshot_Serialize = {
+      fetchedAtMs: now - (QUOTA_OPEN_CACHE_MS - 1),
+      providers: [makeProvider({ id: "claude", name: "Claude Code" })],
+    };
+    const freshErrSnap: QuotaSnapshot_Serialize = {
+      fetchedAtMs: now - 1000,
+      providers: [
+        makeProvider({ id: "claude", name: "Claude Code", status: "error" }),
+      ],
+    };
+    const staleOkSnap: QuotaSnapshot_Serialize = {
+      fetchedAtMs: now - QUOTA_OPEN_CACHE_MS,
+      providers: [makeProvider({ id: "claude", name: "Claude Code" })],
+    };
+    expect(shouldRefreshOnOpen(null, now)).toBe(true);
+    expect(shouldRefreshOnOpen(freshOkSnap, now)).toBe(false);
+    expect(shouldRefreshOnOpen(freshErrSnap, now)).toBe(true);
+    expect(shouldRefreshOnOpen(staleOkSnap, now)).toBe(true);
+
+    expect(resolveTriggerSeverity(freshOkSnap, null)).toBe("normal");
+    expect(
+      resolveTriggerSeverity(
+        {
+          fetchedAtMs: now,
+          providers: [
+            makeProvider({
+              id: "claude",
+              name: "Claude Code",
+              status: "auth_expired",
+            }),
+          ],
+        },
+        null,
+      ),
+    ).toBe("warning");
+    expect(
+      resolveTriggerSeverity(
+        {
+          fetchedAtMs: now,
+          providers: [
+            makeProvider({
+              id: "claude",
+              name: "Claude Code",
+              status: "rate_limited",
+            }),
+          ],
+        },
+        {
+          providerId: "codex",
+          providerName: "Codex",
+          windowId: "primary",
+          label: "5h",
+          usedPercent: 96,
+          resetsAtMs: now,
+          stale: false,
+        },
+      ),
+    ).toBe("critical");
   });
 });

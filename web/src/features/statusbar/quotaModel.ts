@@ -4,6 +4,7 @@ import type {
 } from "@/core/quotaBindings";
 
 export const QUOTA_POLL_MS = 5 * 60 * 1000;
+export const QUOTA_OPEN_CACHE_MS = 60_000;
 
 export type QuotaSeverity = "normal" | "warning" | "critical";
 
@@ -22,10 +23,33 @@ export function normalizePercent(raw: number | null | undefined): number {
   return Math.min(raw, 999);
 }
 
+export function formatPercentValue(raw: number | null | undefined): number {
+  return Math.floor(normalizePercent(raw));
+}
+
 export function quotaSeverity(percent: number): QuotaSeverity {
   if (percent >= 95) return "critical";
   if (percent >= 80) return "warning";
   return "normal";
+}
+
+export function resolveTriggerSeverity(
+  snapshot: QuotaSnapshot_Serialize | null,
+  tightest: TightestWindow | null,
+): QuotaSeverity {
+  const base = tightest ? quotaSeverity(tightest.usedPercent) : "normal";
+  if (
+    base === "normal" &&
+    snapshot?.providers.some(
+      (p) =>
+        p.detected &&
+        p.liveSupported &&
+        (p.status === "auth_expired" || p.status === "rate_limited"),
+    )
+  ) {
+    return "warning";
+  }
+  return base;
 }
 
 export function selectTightestWindow(
@@ -113,11 +137,26 @@ export function formatCreditsLine(
   credits: QuotaCredits_Serialize | null,
 ): string | null {
   if (!credits) return null;
-  if (credits.used !== null && credits.limit !== null) {
-    return `Extra: ${credits.used.toFixed(2)} / ${credits.limit.toFixed(2)} ${credits.unit}`;
+  const used =
+    typeof credits.used === "number" && Number.isFinite(credits.used)
+      ? credits.used
+      : null;
+  const limit =
+    typeof credits.limit === "number" && Number.isFinite(credits.limit)
+      ? credits.limit
+      : null;
+  const balance =
+    typeof credits.balance === "number" && Number.isFinite(credits.balance)
+      ? credits.balance
+      : null;
+  if (used !== null && limit !== null) {
+    return `Extra: ${used.toFixed(2)} / ${limit.toFixed(2)} ${credits.unit}`;
   }
-  if (credits.balance !== null) {
-    return `Credits: ${credits.balance.toFixed(2)} ${credits.unit}`;
+  if (used !== null) {
+    return `Extra: ${used.toFixed(2)} ${credits.unit}`;
+  }
+  if (balance !== null) {
+    return `Credits: ${balance.toFixed(2)} ${credits.unit}`;
   }
   return null;
 }
@@ -128,4 +167,22 @@ export function shouldPollOnFocus(
   pollMs = QUOTA_POLL_MS,
 ): boolean {
   return lastFetchedAtMs === null || nowMs - lastFetchedAtMs >= pollMs;
+}
+
+export function shouldRefreshOnOpen(
+  snapshot: QuotaSnapshot_Serialize | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!snapshot) return true;
+  if (
+    snapshot.providers.some(
+      (p) => p.detected && p.liveSupported && p.status === "error",
+    )
+  ) {
+    return true;
+  }
+  return (
+    snapshot.fetchedAtMs > nowMs ||
+    nowMs - snapshot.fetchedAtMs >= QUOTA_OPEN_CACHE_MS
+  );
 }
