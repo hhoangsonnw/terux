@@ -32,6 +32,7 @@ struct PendingBrowserLogin {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserSaveLoginPromptEvent {
     pub tab_id: TabId,
+    pub sub_tab_id: super::SubTabId,
     pub origin: String,
     pub username: String,
 }
@@ -41,13 +42,13 @@ pub struct BrowserSaveLoginPromptEvent {
 #[derive(Default)]
 pub struct BrowserCredentialsState {
     lock: Mutex<()>,
-    pending: std::sync::Mutex<HashMap<TabId, PendingBrowserLogin>>,
+    pending: std::sync::Mutex<HashMap<super::SubTabKey, PendingBrowserLogin>>,
 }
 
 impl BrowserCredentialsState {
     fn store_pending_at(
         &self,
-        tab_id: TabId,
+        key: super::SubTabKey,
         raw_origin: &str,
         action_url: &str,
         username: &str,
@@ -68,7 +69,7 @@ impl BrowserCredentialsState {
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, entry| now.saturating_duration_since(entry.created_at) < PENDING_LOGIN_TTL);
         guard.insert(
-            tab_id,
+            key,
             PendingBrowserLogin {
                 origin: origin.clone(),
                 action_url: resolved_action,
@@ -78,30 +79,35 @@ impl BrowserCredentialsState {
             },
         );
         Some(BrowserSaveLoginPromptEvent {
-            tab_id,
+            tab_id: key.0,
+            sub_tab_id: key.1,
             origin,
             username: trimmed_user,
         })
     }
 
-    fn take_pending_at(&self, tab_id: TabId, now: Instant) -> Option<PendingBrowserLogin> {
+    fn take_pending_at(
+        &self,
+        key: super::SubTabKey,
+        now: Instant,
+    ) -> Option<PendingBrowserLogin> {
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.remove(&tab_id)?;
+        let entry = guard.remove(&key)?;
         (now.saturating_duration_since(entry.created_at) < PENDING_LOGIN_TTL).then_some(entry)
     }
 
-    pub fn clear_pending_for_tab(&self, tab_id: TabId) {
+    pub fn clear_pending_for_subtab(&self, key: super::SubTabKey) {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&tab_id);
+            .remove(&key);
     }
 }
 
 /// Record a browser form submission in RAM only and ask the main UI whether to save it.
 pub fn record_pending_login(
     app: &AppHandle,
-    tab_id: TabId,
+    key: super::SubTabKey,
     origin: String,
     action_url: String,
     username: String,
@@ -111,7 +117,7 @@ pub fn record_pending_login(
         return;
     };
     let Some(prompt) = state.store_pending_at(
-        tab_id,
+        key,
         &origin,
         &action_url,
         &username,
@@ -317,15 +323,16 @@ pub async fn browser_fill_login(
     webview: Webview,
     state: State<'_, BrowserCredentialsState>,
     tab_id: TabId,
+    sub_tab_id: super::SubTabId,
     login_id: String,
 ) -> Result<bool, String> {
     super::require_main(&webview)?;
     let app = webview.app_handle().clone();
-    let child = super::child_webview(&app, tab_id)?;
-    let current_url = child
-        .url()
+    let key = (tab_id, sub_tab_id);
+    let current_url = super::platform::current_url(&app, key)
+        .await
         .map_err(|err| format!("failed to inspect active page URL: {err}"))?;
-    let current_origin = store::origin_of_url(current_url.as_str())
+    let current_origin = store::origin_of_url(&current_url)
         .ok_or_else(|| "autofill is only available on HTTP/HTTPS pages".to_string())?;
 
     let (record, password) = store::get_login_secret(&app, &state.lock, &login_id).await?;
@@ -336,8 +343,8 @@ pub async fn browser_fill_login(
         ));
     }
     let script = autofill_script(&record.username, &password)?;
-    child
-        .eval(&script)
+    super::platform::eval_js(&app, key, &script)
+        .await
         .map_err(|err| format!("failed to autofill login form: {err}"))?;
     Ok(true)
 }
@@ -359,9 +366,10 @@ pub async fn browser_confirm_save_login(
     webview: Webview,
     state: State<'_, BrowserCredentialsState>,
     tab_id: TabId,
+    sub_tab_id: super::SubTabId,
 ) -> Result<bool, String> {
     super::require_main(&webview)?;
-    let Some(pending) = state.take_pending_at(tab_id, Instant::now()) else {
+    let Some(pending) = state.take_pending_at((tab_id, sub_tab_id), Instant::now()) else {
         return Ok(false);
     };
     let item = store::NewSavedLogin {
@@ -381,9 +389,10 @@ pub async fn browser_dismiss_save_login(
     webview: Webview,
     state: State<'_, BrowserCredentialsState>,
     tab_id: TabId,
+    sub_tab_id: super::SubTabId,
 ) -> Result<(), String> {
     super::require_main(&webview)?;
-    state.clear_pending_for_tab(tab_id);
+    state.clear_pending_for_subtab((tab_id, sub_tab_id));
     Ok(())
 }
 
@@ -419,18 +428,18 @@ mod tests {
 
         assert!(
             state
-                .store_pending_at(7, "https://app.example.com/login", "", "alice", "", t0)
+                .store_pending_at((7, 1), "https://app.example.com/login", "", "alice", "", t0)
                 .is_none()
         );
         assert!(
             state
-                .store_pending_at(7, "javascript:alert(1)", "", "alice", "secret", t0)
+                .store_pending_at((7, 1), "javascript:alert(1)", "", "alice", "secret", t0)
                 .is_none()
         );
 
         let prompt = state
             .store_pending_at(
-                7,
+                (7, 1),
                 "https://app.example.com/login?next=/",
                 "https://app.example.com/session",
                 "  alice@example.com  ",
@@ -439,18 +448,19 @@ mod tests {
             )
             .expect("prompt");
         assert_eq!(prompt.tab_id, 7);
+        assert_eq!(prompt.sub_tab_id, 1);
         assert_eq!(prompt.origin, "https://app.example.com");
         assert_eq!(prompt.username, "alice@example.com");
 
         let expired_t = t0 + PENDING_LOGIN_TTL + Duration::from_secs(1);
-        assert!(state.take_pending_at(7, expired_t).is_none());
+        assert!(state.take_pending_at((7, 1), expired_t).is_none());
 
-        state.store_pending_at(9, "https://git.test/", "", "bob", "pw", t0);
+        state.store_pending_at((9, 2), "https://git.test/", "", "bob", "pw", t0);
         let taken = state
-            .take_pending_at(9, t0 + Duration::from_secs(5))
+            .take_pending_at((9, 2), t0 + Duration::from_secs(5))
             .expect("fresh pending");
         assert_eq!(taken.origin, "https://git.test");
         assert_eq!(taken.password, "pw");
-        assert!(state.take_pending_at(9, t0 + Duration::from_secs(6)).is_none());
+        assert!(state.take_pending_at((9, 2), t0 + Duration::from_secs(6)).is_none());
     }
 }

@@ -232,6 +232,44 @@ pub fn should_allow_popup(url: &tauri::Url, has_size: bool) -> bool {
     .any(|needle| path.contains(needle))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupOpenDisposition {
+    /// Reject unsafe schemes/hosts (`javascript:`, `data:`, `file:`, reserved `*.localhost`).
+    Deny,
+    /// Attach a related `WKWebView` using WebKit's `WKWebViewConfiguration` as an inner sub-tab
+    /// so `window.opener`, WebRTC Messenger calling, `about:blank` handoffs, and `window.close()` work.
+    RelatedSubTab,
+    /// Plain `<a target="_blank">` link click without popup features: open as a fresh Tauri child webview sub-tab.
+    StandaloneSubTab(tauri::Url),
+}
+
+/// Classifies how a popup or `target="_blank"` request should open inside the active browser window.
+/// In WebKit `WKNavigationType`, `0` is `LinkActivated`, `1` is `FormSubmitted`, and `-1` is `Other`
+/// (which includes programmatic `window.open(...)` calls such as Messenger calls and OAuth popups).
+pub fn classify_new_window_request(
+    raw_url: &str,
+    navigation_type: isize,
+    has_window_features: bool,
+) -> PopupOpenDisposition {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed == "about:blank"
+        || trimmed.starts_with("about:blank#")
+        || trimmed.starts_with("about:blank?")
+    {
+        return PopupOpenDisposition::RelatedSubTab;
+    }
+    let Ok(parsed) = validate_web_url(trimmed) else {
+        return PopupOpenDisposition::Deny;
+    };
+    if navigation_type != 0 || has_window_features || should_allow_popup(&parsed, has_window_features)
+    {
+        PopupOpenDisposition::RelatedSubTab
+    } else {
+        PopupOpenDisposition::StandaloneSubTab(parsed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -240,9 +278,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        SAFARI_MACOS_USER_AGENT, ValidatedTarget, browser_data_store_id, default_favicon_url,
-        is_navigation_allowed, is_web_artifact_path, should_allow_popup, validate_artifact_path,
-        validate_target, validate_web_url,
+        PopupOpenDisposition, SAFARI_MACOS_USER_AGENT, ValidatedTarget, browser_data_store_id,
+        classify_new_window_request, default_favicon_url, is_navigation_allowed,
+        is_web_artifact_path, should_allow_popup, validate_artifact_path, validate_target,
+        validate_web_url,
     };
     use crate::modules::workspace::WorkspaceRegistry;
 
@@ -450,5 +489,52 @@ mod tests {
             &tauri::Url::parse("https://tauri.localhost/internal").unwrap(),
             true
         ));
+    }
+
+    #[test]
+    fn classifies_popups_and_blank_links_for_in_window_subtabs() {
+        // Programmatic window.open() (navigation_type = -1), e.g. Messenger group/audio call popup.
+        assert_eq!(
+            classify_new_window_request("https://www.messenger.com/groupcall/room-1", -1, true),
+            PopupOpenDisposition::RelatedSubTab
+        );
+        assert_eq!(
+            classify_new_window_request("https://www.messenger.com/groupcall/room-1", -1, false),
+            PopupOpenDisposition::RelatedSubTab
+        );
+        // Empty / about:blank opener-written popups.
+        assert_eq!(
+            classify_new_window_request("", -1, false),
+            PopupOpenDisposition::RelatedSubTab
+        );
+        assert_eq!(
+            classify_new_window_request("about:blank", -1, false),
+            PopupOpenDisposition::RelatedSubTab
+        );
+        // Plain <a target="_blank"> link click (navigation_type = 0, no popup features).
+        assert_eq!(
+            classify_new_window_request("https://docs.rs/tauri/latest", 0, false),
+            PopupOpenDisposition::StandaloneSubTab(
+                tauri::Url::parse("https://docs.rs/tauri/latest").unwrap()
+            )
+        );
+        // OAuth <a target="_blank"> keeps RelatedSubTab when auth policy matches.
+        assert_eq!(
+            classify_new_window_request("https://accounts.google.com/o/oauth2/auth", 0, false),
+            PopupOpenDisposition::RelatedSubTab
+        );
+        // Unsafe URLs are always denied.
+        assert_eq!(
+            classify_new_window_request("javascript:alert(1)", -1, true),
+            PopupOpenDisposition::Deny
+        );
+        assert_eq!(
+            classify_new_window_request("file:///etc/passwd", 0, false),
+            PopupOpenDisposition::Deny
+        );
+        assert_eq!(
+            classify_new_window_request("http://tauri.localhost/secret", -1, true),
+            PopupOpenDisposition::Deny
+        );
     }
 }

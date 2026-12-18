@@ -453,6 +453,7 @@ command_group!(
         modules::browser::browser_set_zoom,
         modules::browser::browser_capture_snapshot,
         modules::browser::browser_toggle_devtools,
+        modules::browser::browser_close_subtab,
         modules::browser::browser_close,
         modules::browser::browser_state,
         modules::browser::credentials::browser_detect_credential_sources,

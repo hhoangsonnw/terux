@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use serde::Serialize;
+use tauri::AppHandle;
 use terax_state::workspace::TabId;
 
 pub const BROWSER_SHORTCUT_EVENT: &str = "terax:browser-shortcut";
@@ -24,6 +25,7 @@ pub struct BrowserFindResult {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserShortcutEvent {
     pub tab_id: TabId,
+    pub sub_tab_id: super::SubTabId,
     pub action: &'static str,
 }
 
@@ -51,6 +53,9 @@ pub fn map_browser_shortcut(
         "f" if !has_shift => Some("find"),
         "[" if !has_shift => Some("back"),
         "]" if !has_shift => Some("forward"),
+        "[" | "{" if has_shift => Some("prevSubTab"),
+        "]" | "}" if has_shift => Some("nextSubTab"),
+        "t" if !has_shift => Some("newSubTab"),
         "=" | "+" => Some("zoomIn"),
         "-" if !has_shift => Some("zoomOut"),
         "0" if !has_shift => Some("zoomReset"),
@@ -61,7 +66,8 @@ pub fn map_browser_shortcut(
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::collections::HashMap;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::panic::AssertUnwindSafe;
     use std::path::Path;
@@ -74,13 +80,19 @@ mod imp {
     use block2::{Block, RcBlock};
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, NSObject, Sel};
-    use objc2::{AnyThread, ClassType, MainThreadMarker, define_class, ffi, msg_send, sel};
+    use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, define_class, ffi, msg_send, sel};
     use objc2_app_kit::NSApplication;
     use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
     use serde::Deserialize;
     use tauri::{AppHandle, Emitter, Manager};
-    use terax_state::workspace::TabId;
     use tokio::sync::oneshot;
+
+    use crate::modules::browser::policy::{PopupOpenDisposition, ValidatedTarget};
+    use crate::modules::browser::{
+        BROWSER_SUBTAB_CLOSED_EVENT, BROWSER_SUBTAB_OPENED_EVENT, BrowserBounds, BrowserState,
+        BrowserSubTabClosedEvent, BrowserSubTabOpenedEvent, BrowserZoomState, SubTabKey, adblock,
+        omnibox, policy,
+    };
 
     use super::{
         BROWSER_SHORTCUT_EVENT, BrowserFindResult, BrowserShortcutEvent, NavState, clamp_zoom,
@@ -188,13 +200,419 @@ mod imp {
     }
 
     static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
-    static WEBVIEW_REGISTRY: OnceLock<Mutex<HashMap<usize, TabId>>> = OnceLock::new();
+    static WEBVIEW_REGISTRY: OnceLock<Mutex<HashMap<usize, SubTabKey>>> = OnceLock::new();
+    static POPUP_KEYS: OnceLock<Mutex<HashSet<SubTabKey>>> = OnceLock::new();
+    static UCC_REFCOUNTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    static LOGIN_WKS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    static ADBLOCK_SCRIPT_UCCS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    static ORIGINAL_CREATE_WEBVIEW_IMP: OnceLock<Option<usize>> = OnceLock::new();
     static DIALOG_HOOK_ONCE: Once = Once::new();
     static KEY_MONITOR_ONCE: Once = Once::new();
     static LOGIN_PROTOCOL_ONCE: Once = Once::new();
+    static POPUP_NAV_PROTOCOL_ONCE: Once = Once::new();
 
-    fn registry() -> &'static Mutex<HashMap<usize, TabId>> {
+    struct PopupObserverIvars {
+        key: SubTabKey,
+        kvo_attached: Cell<bool>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[ivars = PopupObserverIvars]
+        struct TeruxPopupObserver;
+
+        unsafe impl NSObjectProtocol for TeruxPopupObserver {}
+
+        impl TeruxPopupObserver {
+            #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+            fn observe_value_for_key_path(
+                &self,
+                key_path: Option<&NSString>,
+                of_object: Option<&AnyObject>,
+                _change: Option<&AnyObject>,
+                _context: *mut c_void,
+            ) {
+                let (Some(key_path), Some(object), Some(app)) =
+                    (key_path, of_object, APP_HANDLE.get())
+                else {
+                    return;
+                };
+                let key = self.ivars().key;
+                let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                    if key_path.isEqualToString(&NSString::from_str("title")) {
+                        let title_ptr: *mut NSString = msg_send![object, title];
+                        if let Some(title) = nsstring_to_rust(title_ptr) {
+                            let trimmed = title.trim().to_owned();
+                            if trimmed.is_empty() {
+                                return;
+                            }
+                            if let Some(snapshot) = app.state::<BrowserState>().update_and_emit(
+                                app,
+                                key,
+                                |entry| {
+                                    entry.snapshot.title = trimmed.clone();
+                                },
+                            ) {
+                                if let Some(history) = app.try_state::<omnibox::BrowserHistoryState>() {
+                                    omnibox::update_visit_title(
+                                        app,
+                                        &history,
+                                        &snapshot.url,
+                                        &trimmed,
+                                    );
+                                }
+                            }
+                        }
+                    } else if key_path.isEqualToString(&NSString::from_str("URL")) {
+                        let url_obj: *mut NSURL = msg_send![object, URL];
+                        if url_obj.is_null() {
+                            return;
+                        }
+                        let abs: *mut NSString = msg_send![url_obj, absoluteString];
+                        let Some(raw) = nsstring_to_rust(abs) else {
+                            return;
+                        };
+                        if raw == "about:blank" {
+                            return;
+                        }
+                        let can_go_back: bool = msg_send![object, canGoBack];
+                        let can_go_forward: bool = msg_send![object, canGoForward];
+                        let favicon = tauri::Url::parse(&raw)
+                            .ok()
+                            .and_then(|u| policy::default_favicon_url(&u));
+                        app.state::<BrowserState>()
+                            .update_and_emit(app, key, |entry| {
+                                entry.snapshot.url = raw;
+                                entry.snapshot.favicon = favicon;
+                                entry.snapshot.can_go_back = can_go_back;
+                                entry.snapshot.can_go_forward = can_go_forward;
+                            });
+                    }
+                }));
+            }
+
+            #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+            fn decide_policy_for_navigation_action(
+                &self,
+                _webview: *mut AnyObject,
+                action: *mut AnyObject,
+                decision_handler: *mut AnyObject,
+            ) {
+                let mut allow = true;
+                let key = self.ivars().key;
+                let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                    if !action.is_null() {
+                        let req: *mut AnyObject = msg_send![action, request];
+                        if !req.is_null() {
+                            let url_obj: *mut NSURL = msg_send![req, URL];
+                            if !url_obj.is_null() {
+                                let abs: *mut NSString = msg_send![url_obj, absoluteString];
+                                if let Some(raw) = nsstring_to_rust(abs) {
+                                    if let Ok(parsed) = tauri::Url::parse(&raw) {
+                                        let root = APP_HANDLE
+                                            .get()
+                                            .and_then(|app| app.state::<BrowserState>().read_root(key));
+                                        allow = policy::is_navigation_allowed(&parsed, root.as_deref());
+                                    } else {
+                                        allow = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }));
+                if !decision_handler.is_null() {
+                    let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                        let blk = &*decision_handler.cast::<Block<dyn Fn(isize)>>();
+                        // WKNavigationActionPolicy: 1 = Allow, 0 = Cancel
+                        blk.call((if allow { 1_isize } else { 0_isize },));
+                    }));
+                }
+            }
+
+            #[unsafe(method(webView:didStartProvisionalNavigation:))]
+            fn did_start_provisional_navigation(
+                &self,
+                webview: *mut AnyObject,
+                _nav: *mut AnyObject,
+            ) {
+                handle_popup_nav_event(self.ivars().key, webview, true, false);
+            }
+
+            #[unsafe(method(webView:didCommitNavigation:))]
+            fn did_commit_navigation(&self, webview: *mut AnyObject, _nav: *mut AnyObject) {
+                handle_popup_nav_event(self.ivars().key, webview, true, false);
+            }
+
+            #[unsafe(method(webView:didFinishNavigation:))]
+            fn did_finish_navigation(&self, webview: *mut AnyObject, _nav: *mut AnyObject) {
+                handle_popup_nav_event(self.ivars().key, webview, false, true);
+            }
+
+            #[unsafe(method(webView:didFailNavigation:withError:))]
+            fn did_fail_navigation(
+                &self,
+                webview: *mut AnyObject,
+                _nav: *mut AnyObject,
+                _err: *mut AnyObject,
+            ) {
+                handle_popup_nav_event(self.ivars().key, webview, false, false);
+            }
+
+            #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+            fn did_fail_provisional_navigation(
+                &self,
+                webview: *mut AnyObject,
+                _nav: *mut AnyObject,
+                _err: *mut AnyObject,
+            ) {
+                handle_popup_nav_event(self.ivars().key, webview, false, false);
+            }
+        }
+    );
+
+    impl TeruxPopupObserver {
+        fn new(wk: &AnyObject, key: SubTabKey) -> Retained<Self> {
+            POPUP_NAV_PROTOCOL_ONCE.call_once(|| unsafe {
+                if let Some(proto) = AnyProtocol::get(c"WKNavigationDelegate") {
+                    let cls_ptr = Self::class() as *const AnyClass as *mut AnyClass;
+                    let _ = ffi::class_addProtocol(cls_ptr, proto);
+                }
+            });
+            let alloc = Self::alloc().set_ivars(PopupObserverIvars {
+                key,
+                kvo_attached: Cell::new(false),
+            });
+            let observer: Retained<Self> = unsafe { msg_send![super(alloc), init] };
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let ns_title = NSString::from_str("title");
+                let ns_url = NSString::from_str("URL");
+                // NSKeyValueObservingOptionNew = 1
+                let _: () = msg_send![
+                    wk,
+                    addObserver: &*observer,
+                    forKeyPath: &*ns_title,
+                    options: 1_usize,
+                    context: std::ptr::null_mut::<c_void>()
+                ];
+                let _: () = msg_send![
+                    wk,
+                    addObserver: &*observer,
+                    forKeyPath: &*ns_url,
+                    options: 1_usize,
+                    context: std::ptr::null_mut::<c_void>()
+                ];
+                observer.ivars().kvo_attached.set(true);
+            }));
+            observer
+        }
+
+        fn detach(&self, wk: &AnyObject) {
+            if !self.ivars().kvo_attached.replace(false) {
+                return;
+            }
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let ns_title = NSString::from_str("title");
+                let ns_url = NSString::from_str("URL");
+                let _: () = msg_send![wk, removeObserver: self, forKeyPath: &*ns_title];
+                let _: () = msg_send![wk, removeObserver: self, forKeyPath: &*ns_url];
+            }));
+        }
+    }
+
+    struct PopupWebviewRecord {
+        webview: Retained<AnyObject>,
+        _ui_delegate: Option<Retained<AnyObject>>,
+        observer: Retained<TeruxPopupObserver>,
+    }
+
+    thread_local! {
+        static POPUP_WEBVIEWS: RefCell<HashMap<SubTabKey, PopupWebviewRecord>> =
+            RefCell::new(HashMap::new());
+    }
+
+    fn registry() -> &'static Mutex<HashMap<usize, SubTabKey>> {
         WEBVIEW_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn popup_keys() -> &'static Mutex<HashSet<SubTabKey>> {
+        POPUP_KEYS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    fn ucc_refcounts() -> &'static Mutex<HashMap<usize, usize>> {
+        UCC_REFCOUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn login_wks() -> &'static Mutex<HashSet<usize>> {
+        LOGIN_WKS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    fn adblock_script_uccs() -> &'static Mutex<HashSet<usize>> {
+        ADBLOCK_SCRIPT_UCCS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub fn has_popup_webview(key: SubTabKey) -> bool {
+        popup_keys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+    }
+
+    fn handle_popup_nav_event(key: SubTabKey, webview: *mut AnyObject, loading: bool, finished: bool) {
+        if webview.is_null() {
+            return;
+        }
+        let Some(app) = APP_HANDLE.get() else {
+            return;
+        };
+        let mut updated_url: Option<String> = None;
+        let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+            let wk = &*webview;
+            let url_obj: *mut NSURL = msg_send![wk, URL];
+            let raw_url = if url_obj.is_null() {
+                None
+            } else {
+                let abs: *mut NSString = msg_send![url_obj, absoluteString];
+                nsstring_to_rust(abs)
+            };
+            let title_ptr: *mut NSString = msg_send![wk, title];
+            let raw_title = nsstring_to_rust(title_ptr)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let can_go_back: bool = msg_send![wk, canGoBack];
+            let can_go_forward: bool = msg_send![wk, canGoForward];
+
+            let clean_url = raw_url.filter(|u| u != "about:blank");
+            if let Some(ref url_str) = clean_url {
+                if url_str.starts_with("http://") || url_str.starts_with("https://") {
+                    adblock::sync_page_flag_for_subtab(
+                        app,
+                        key,
+                        adblock::is_effective_for_app(app, url_str),
+                    );
+                }
+            }
+            let host_zoom = clean_url
+                .as_deref()
+                .and_then(|u| {
+                    app.try_state::<BrowserZoomState>()
+                        .map(|zs| zs.zoom_for_url(app, u))
+                })
+                .unwrap_or_else(|| {
+                    app.state::<BrowserState>()
+                        .snapshot(key)
+                        .map_or(1.0, |s| s.zoom)
+                });
+            let favicon = clean_url
+                .as_deref()
+                .and_then(|u| tauri::Url::parse(u).ok())
+                .and_then(|u| policy::default_favicon_url(&u));
+
+            if finished {
+                let responds_zoom: bool = msg_send![wk, respondsToSelector: sel!(setPageZoom:)];
+                if responds_zoom {
+                    let _: () = msg_send![wk, setPageZoom: host_zoom];
+                }
+            }
+
+            let inspector_open = inspector_visible(wk);
+            let url_for_history = clean_url.clone();
+            let snapshot = app.state::<BrowserState>().update_and_emit(app, key, |entry| {
+                if let Some(url) = clean_url {
+                    entry.snapshot.url = url;
+                }
+                if let Some(t) = raw_title {
+                    entry.snapshot.title = t;
+                }
+                if favicon.is_some() {
+                    entry.snapshot.favicon = favicon;
+                }
+                entry.snapshot.loading = loading;
+                entry.snapshot.can_go_back = can_go_back;
+                entry.snapshot.can_go_forward = can_go_forward;
+                entry.snapshot.devtools_open = inspector_open;
+                entry.snapshot.zoom = host_zoom;
+                if loading {
+                    entry.snapshot.has_password_field = false;
+                }
+            });
+
+            if finished {
+                if let (Some(snap), Some(url)) = (snapshot, url_for_history) {
+                    if snap.artifact_path.is_none() {
+                        if let Some(history) = app.try_state::<omnibox::BrowserHistoryState>() {
+                            omnibox::record_navigation(app, &history, &url, Some(&snap.title));
+                        }
+                    }
+                    updated_url = Some(url);
+                } else if let Some(snap) = app.state::<BrowserState>().snapshot(key) {
+                    updated_url = Some(snap.url);
+                }
+            }
+        }));
+
+        if finished && updated_url.is_some() {
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let has_pw = detect_password_field(&app_handle, key).await;
+                app_handle
+                    .state::<BrowserState>()
+                    .update_and_emit(&app_handle, key, |entry| {
+                        entry.snapshot.has_password_field = has_pw;
+                    });
+            });
+        }
+    }
+
+    fn with_target_wk<F>(app: &AppHandle, key: SubTabKey, f: F) -> Result<(), String>
+    where
+        F: FnOnce(Option<&AnyObject>) + Send + 'static,
+    {
+        if let Some(child) = app.get_webview(&super::super::webview_label(key.0, key.1)) {
+            return child
+                .with_webview(move |platform| unsafe {
+                    let wk = &*platform.inner().cast::<AnyObject>();
+                    f(Some(wk));
+                })
+                .map_err(|e| e.to_string());
+        }
+        if !has_popup_webview(key) {
+            return Err(format!(
+                "browser tab {} sub-tab {} has no active webview",
+                key.0, key.1
+            ));
+        }
+        let invoke = move || {
+            let wk_ref: Option<Retained<AnyObject>> = POPUP_WEBVIEWS
+                .with(|m| m.borrow().get(&key).map(|rec| rec.webview.clone()));
+            f(wk_ref.as_deref());
+        };
+        if MainThreadMarker::new().is_some() {
+            invoke();
+            Ok(())
+        } else {
+            app.run_on_main_thread(invoke).map_err(|e| e.to_string())
+        }
+    }
+
+    unsafe fn inspector_visible(wk: &AnyObject) -> bool {
+        objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+            let responds: bool = msg_send![wk, respondsToSelector: sel!(_inspector)];
+            if !responds {
+                return false;
+            }
+            let tool: *mut AnyObject = msg_send![wk, _inspector];
+            if tool.is_null() {
+                return false;
+            }
+            let can_vis: bool = msg_send![tool, respondsToSelector: sel!(isVisible)];
+            if can_vis {
+                msg_send![tool, isVisible]
+            } else {
+                false
+            }
+        }))
+        .unwrap_or(false)
     }
 
     fn objc_error(prefix: &str, exception: Option<Retained<objc2::exception::Exception>>) -> String {
@@ -360,6 +778,278 @@ mod imp {
         }
     }
 
+    unsafe extern "C-unwind" fn call_original_create(
+        this: *mut AnyObject,
+        cmd: Sel,
+        opener_wk: *mut AnyObject,
+        configuration: *mut AnyObject,
+        action: *mut AnyObject,
+        window_features: *mut AnyObject,
+    ) -> *mut AnyObject {
+        let Some(Some(orig_addr)) = ORIGINAL_CREATE_WEBVIEW_IMP.get() else {
+            return std::ptr::null_mut();
+        };
+        let orig: unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut AnyObject,
+        ) -> *mut AnyObject = unsafe { std::mem::transmute(*orig_addr) };
+        unsafe { orig(this, cmd, opener_wk, configuration, action, window_features) }
+    }
+
+    unsafe extern "C-unwind" fn create_webview_with_configuration(
+        this: *mut AnyObject,
+        cmd: Sel,
+        opener_wk: *mut AnyObject,
+        configuration: *mut AnyObject,
+        action: *mut AnyObject,
+        window_features: *mut AnyObject,
+    ) -> *mut AnyObject {
+        let opener_key = if opener_wk.is_null() {
+            None
+        } else {
+            registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(opener_wk as usize))
+                .copied()
+        };
+        let Some(opener_key) = opener_key else {
+            return unsafe {
+                call_original_create(
+                    this,
+                    cmd,
+                    opener_wk,
+                    configuration,
+                    action,
+                    window_features,
+                )
+            };
+        };
+
+        let result: Option<Retained<AnyObject>> = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+            let app = APP_HANDLE.get()?;
+            let mut raw_url = String::new();
+            let mut nav_type: isize = -1;
+            if !action.is_null() {
+                nav_type = msg_send![action, navigationType];
+                let req: *mut AnyObject = msg_send![action, request];
+                if !req.is_null() {
+                    let url_obj: *mut NSURL = msg_send![req, URL];
+                    if !url_obj.is_null() {
+                        let abs: *mut NSString = msg_send![url_obj, absoluteString];
+                        if let Some(s) = nsstring_to_rust(abs) {
+                            raw_url = s;
+                        }
+                    }
+                }
+            }
+            let has_features = if window_features.is_null() {
+                false
+            } else {
+                let w: *mut AnyObject = msg_send![window_features, width];
+                let h: *mut AnyObject = msg_send![window_features, height];
+                let x: *mut AnyObject = msg_send![window_features, x];
+                let y: *mut AnyObject = msg_send![window_features, y];
+                !w.is_null() || !h.is_null() || !x.is_null() || !y.is_null()
+            };
+
+            let disposition =
+                policy::classify_new_window_request(&raw_url, nav_type, has_features);
+            match disposition {
+                PopupOpenDisposition::Deny => return None,
+                PopupOpenDisposition::StandaloneSubTab(parsed) => {
+                    let sub_tab_id = app.state::<BrowserState>().alloc_popup_sub_tab_id();
+                    let title = parsed
+                        .host_str()
+                        .filter(|h| !h.is_empty())
+                        .unwrap_or("New Tab")
+                        .to_owned();
+                    let _ = app.emit_to(
+                        "main",
+                        BROWSER_SUBTAB_OPENED_EVENT,
+                        BrowserSubTabOpenedEvent {
+                            tab_id: opener_key.0,
+                            sub_tab_id,
+                            opener_sub_tab_id: opener_key.1,
+                            url: parsed.to_string(),
+                            title,
+                            native_attached: false,
+                            snapshot: None,
+                        },
+                    );
+                    return None;
+                }
+                PopupOpenDisposition::RelatedSubTab => {}
+            }
+
+            if configuration.is_null() {
+                return None;
+            }
+            let parent_view: *mut AnyObject = msg_send![opener_wk, superview];
+            if parent_view.is_null() {
+                return None;
+            }
+            let wk_cls = AnyClass::get(c"WKWebView")?;
+            let sub_tab_id = app.state::<BrowserState>().alloc_popup_sub_tab_id();
+            let popup_key = (opener_key.0, sub_tab_id);
+            let initial_zoom = app
+                .try_state::<BrowserZoomState>()
+                .map_or(1.0, |zs| zs.zoom_for_url(app, &raw_url));
+            let snapshot = app
+                .state::<BrowserState>()
+                .upsert_popup_initial(popup_key, &raw_url, initial_zoom);
+
+            let opener_frame: NSRect = msg_send![opener_wk, frame];
+            let opener_hidden: bool = msg_send![opener_wk, isHidden];
+            let alloc: Allocated<AnyObject> = msg_send![wk_cls, alloc];
+            let popup_wk: Retained<AnyObject> = msg_send![
+                alloc,
+                initWithFrame: opener_frame,
+                configuration: configuration
+            ];
+
+            // NSViewMinYMargin = 8, matching wry's child webview autoresizing mask.
+            let _: () = msg_send![&*popup_wk, setAutoresizingMask: 8_usize];
+            let responds_ua: bool =
+                msg_send![&*popup_wk, respondsToSelector: sel!(setCustomUserAgent:)];
+            if responds_ua {
+                let ns_ua = NSString::from_str(policy::SAFARI_MACOS_USER_AGENT);
+                let _: () = msg_send![&*popup_wk, setCustomUserAgent: &*ns_ua];
+            }
+            let responds_insp: bool =
+                msg_send![&*popup_wk, respondsToSelector: sel!(setInspectable:)];
+            if responds_insp {
+                let _: () = msg_send![&*popup_wk, setInspectable: true];
+            }
+            let responds_nav_gest: bool = msg_send![
+                &*popup_wk,
+                respondsToSelector: sel!(setAllowsBackForwardNavigationGestures:)
+            ];
+            if responds_nav_gest {
+                let _: () = msg_send![&*popup_wk, setAllowsBackForwardNavigationGestures: true];
+            }
+            let responds_mag: bool =
+                msg_send![&*popup_wk, respondsToSelector: sel!(setAllowsMagnification:)];
+            if responds_mag {
+                let _: () = msg_send![&*popup_wk, setAllowsMagnification: true];
+            }
+            let responds_zoom: bool =
+                msg_send![&*popup_wk, respondsToSelector: sel!(setPageZoom:)];
+            if responds_zoom {
+                let _: () = msg_send![&*popup_wk, setPageZoom: snapshot.zoom];
+            }
+
+            let opener_ui_delegate: *mut AnyObject = msg_send![opener_wk, UIDelegate];
+            let ui_delegate_ref =
+                NonNull::new(opener_ui_delegate).and_then(|p| Retained::retain(p.as_ptr()));
+            if let Some(ref ui_del) = ui_delegate_ref {
+                let _: () = msg_send![&*popup_wk, setUIDelegate: &**ui_del];
+            }
+
+            let observer = TeruxPopupObserver::new(&popup_wk, popup_key);
+            let _: () = msg_send![&*popup_wk, setNavigationDelegate: &*observer];
+
+            attach_login_capture(&popup_wk);
+
+            {
+                let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(Retained::as_ptr(&popup_wk) as usize, popup_key);
+            }
+            {
+                let mut pkeys = popup_keys().lock().unwrap_or_else(|e| e.into_inner());
+                pkeys.insert(popup_key);
+            }
+            let popup_clone = popup_wk.clone();
+            POPUP_WEBVIEWS.with(|m| {
+                m.borrow_mut().insert(
+                    popup_key,
+                    PopupWebviewRecord {
+                        webview: popup_clone,
+                        _ui_delegate: ui_delegate_ref,
+                        observer,
+                    },
+                );
+            });
+
+            if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
+                adblock::apply_to_subtab(
+                    app,
+                    popup_key,
+                    &adblock_state,
+                    Some(snapshot.url.as_str()),
+                );
+            }
+
+            let _: () = msg_send![parent_view, addSubview: &*popup_wk];
+            if opener_hidden {
+                let _: () = msg_send![&*popup_wk, setHidden: true];
+            } else {
+                let _: () = msg_send![opener_wk, setHidden: true];
+                let _: () = msg_send![&*popup_wk, setHidden: false];
+                let win: *mut AnyObject = msg_send![&*popup_wk, window];
+                if !win.is_null() {
+                    let _: bool = msg_send![win, makeFirstResponder: &*popup_wk];
+                }
+            }
+
+            super::super::emit_state(app, &snapshot);
+            let _ = app.emit_to(
+                "main",
+                BROWSER_SUBTAB_OPENED_EVENT,
+                BrowserSubTabOpenedEvent {
+                    tab_id: opener_key.0,
+                    sub_tab_id,
+                    opener_sub_tab_id: opener_key.1,
+                    url: snapshot.url.clone(),
+                    title: snapshot.title.clone(),
+                    native_attached: true,
+                    snapshot: Some(snapshot),
+                },
+            );
+
+            Some(popup_wk)
+        }))
+        .ok()
+        .flatten();
+
+        match result {
+            Some(wk) => Retained::autorelease_return(wk),
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    unsafe extern "C-unwind" fn webview_did_close(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        wk_ptr: *mut AnyObject,
+    ) {
+        if wk_ptr.is_null() {
+            return;
+        }
+        let key = {
+            let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&(wk_ptr as usize))
+        };
+        let (Some(key), Some(app)) = (key, APP_HANDLE.get().cloned()) else {
+            return;
+        };
+        tauri::async_runtime::spawn(async move {
+            app.state::<BrowserState>().close_subtab(&app, key);
+            let _ = app.emit_to(
+                "main",
+                BROWSER_SUBTAB_CLOSED_EVENT,
+                BrowserSubTabClosedEvent {
+                    tab_id: key.0,
+                    sub_tab_id: key.1,
+                },
+            );
+        });
+    }
+
     unsafe fn install_js_dialog_handlers(wk: &AnyObject) {
         DIALOG_HOOK_ONCE.call_once(|| unsafe {
             let delegate: *mut AnyObject = msg_send![wk, UIDelegate];
@@ -394,6 +1084,27 @@ mod imp {
                     std::mem::transmute(js_prompt_panel as *const c_void);
                 let _ = ffi::class_addMethod(cls_ptr, prompt_sel, imp, c"v@:@@@@@".as_ptr());
             }
+
+            let create_sel =
+                sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:);
+            let create_imp: objc2::runtime::Imp =
+                std::mem::transmute(create_webview_with_configuration as *const c_void);
+            let prev_imp = ffi::class_replaceMethod(
+                cls_ptr,
+                create_sel,
+                create_imp,
+                c"@@:@@@@".as_ptr(),
+            );
+            let _ = ORIGINAL_CREATE_WEBVIEW_IMP.set(prev_imp.map(|f| f as usize));
+
+            let close_sel = sel!(webViewDidClose:);
+            let close_already: bool =
+                msg_send![delegate_ref.class(), instancesRespondToSelector: close_sel];
+            if !close_already {
+                let imp: objc2::runtime::Imp =
+                    std::mem::transmute(webview_did_close as *const c_void);
+                let _ = ffi::class_addMethod(cls_ptr, close_sel, imp, c"v@:@".as_ptr());
+            }
         });
     }
 
@@ -415,11 +1126,11 @@ mod imp {
                     if msg_wk.is_null() {
                         return;
                     }
-                    let tab_id = {
+                    let key = {
                         let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
                         guard.get(&(msg_wk as usize)).copied()
                     };
-                    let Some(tab_id) = tab_id else {
+                    let Some(key) = key else {
                         return;
                     };
                     let body: *mut AnyObject = msg_send![message, body];
@@ -441,7 +1152,7 @@ mod imp {
                     };
                     crate::modules::browser::credentials::record_pending_login(
                         app,
-                        tab_id,
+                        key,
                         parsed.origin,
                         parsed.action_url,
                         parsed.username,
@@ -467,6 +1178,13 @@ mod imp {
     }
 
     unsafe fn attach_login_capture(wk: &AnyObject) {
+        let wk_key = wk as *const AnyObject as usize;
+        {
+            let mut wks = login_wks().lock().unwrap_or_else(|e| e.into_inner());
+            if !wks.insert(wk_key) {
+                return;
+            }
+        }
         let Some(world_cls) = AnyClass::get(c"WKContentWorld") else {
             return;
         };
@@ -493,6 +1211,17 @@ mod imp {
         let Some(ucc_ref) = NonNull::new(ucc).and_then(|p| Retained::retain(p.as_ptr())) else {
             return;
         };
+
+        let ucc_key = Retained::as_ptr(&ucc_ref) as usize;
+        let is_first_for_ucc = {
+            let mut counts = ucc_refcounts().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = counts.entry(ucc_key).or_insert(0);
+            *entry += 1;
+            *entry == 1
+        };
+        if !is_first_for_ucc {
+            return;
+        }
 
         let ns_name = NSString::from_str(LOGIN_HANDLER_NAME);
         let responds_add: bool = msg_send![
@@ -528,15 +1257,71 @@ mod imp {
         let _: () = msg_send![&*ucc_ref, addUserScript: &*script];
     }
 
-    fn active_browser_tab_id(mtm: MainThreadMarker) -> Option<TabId> {
+    unsafe fn detach_login_capture(wk: &AnyObject) {
+        let wk_key = wk as *const AnyObject as usize;
+        let was_attached = login_wks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&wk_key);
+        if !was_attached {
+            return;
+        }
+        let config: *mut AnyObject = msg_send![wk, configuration];
+        let Some(cfg_ref) = NonNull::new(config).and_then(|p| Retained::retain(p.as_ptr())) else {
+            return;
+        };
+        let ucc: *mut AnyObject = msg_send![&*cfg_ref, userContentController];
+        let Some(ucc_ref) = NonNull::new(ucc).and_then(|p| Retained::retain(p.as_ptr())) else {
+            return;
+        };
+        let ucc_key = Retained::as_ptr(&ucc_ref) as usize;
+        let should_remove = {
+            let mut counts = ucc_refcounts().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = counts.get_mut(&ucc_key) {
+                if *count <= 1 {
+                    counts.remove(&ucc_key);
+                    true
+                } else {
+                    *count -= 1;
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !should_remove {
+            return;
+        }
+        let ns_name = NSString::from_str(LOGIN_HANDLER_NAME);
+        let responds_world: bool = msg_send![
+            &*ucc_ref,
+            respondsToSelector: sel!(removeScriptMessageHandlerForName:contentWorld:)
+        ];
+        if responds_world {
+            if let Some(world_cls) = AnyClass::get(c"WKContentWorld") {
+                let world: *mut AnyObject = msg_send![world_cls, defaultClientWorld];
+                if !world.is_null() {
+                    let _: () = msg_send![
+                        &*ucc_ref,
+                        removeScriptMessageHandlerForName: &*ns_name,
+                        contentWorld: world
+                    ];
+                    return;
+                }
+            }
+        }
+        let _: () = msg_send![&*ucc_ref, removeScriptMessageHandlerForName: &*ns_name];
+    }
+
+    fn active_browser_key(mtm: MainThreadMarker) -> Option<SubTabKey> {
         let app = NSApplication::sharedApplication(mtm);
         let key_win = app.keyWindow()?;
         let responder = key_win.firstResponder()?;
         let mut cur: *mut AnyObject = Retained::as_ptr(&responder) as *mut AnyObject;
         let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
         while !cur.is_null() {
-            if let Some(&tab_id) = guard.get(&(cur as usize)) {
-                return Some(tab_id);
+            if let Some(&key) = guard.get(&(cur as usize)) {
+                return Some(key);
             }
             unsafe {
                 let responds: bool = msg_send![cur, respondsToSelector: sel!(superview)];
@@ -560,7 +1345,7 @@ mod imp {
                     let Some(mtm) = MainThreadMarker::new() else {
                         return false;
                     };
-                    let Some(tab_id) = active_browser_tab_id(mtm) else {
+                    let Some((tab_id, sub_tab_id)) = active_browser_key(mtm) else {
                         return false;
                     };
                     let flags: usize = msg_send![ev_ptr, modifierFlags];
@@ -580,7 +1365,7 @@ mod imp {
                     let Some(app) = APP_HANDLE.get() else {
                         return false;
                     };
-                    if matches!(action, "focusAddress" | "find") {
+                    if matches!(action, "focusAddress" | "find" | "newSubTab") {
                         if let Some(main_wv) = app.get_webview("main") {
                             let _ = main_wv.set_focus();
                         }
@@ -588,7 +1373,11 @@ mod imp {
                     let _ = app.emit_to(
                         "main",
                         BROWSER_SHORTCUT_EVENT,
-                        BrowserShortcutEvent { tab_id, action },
+                        BrowserShortcutEvent {
+                            tab_id,
+                            sub_tab_id,
+                            action,
+                        },
                     );
                     true
                 }))
@@ -620,7 +1409,7 @@ mod imp {
     pub fn register_webview(
         app: &AppHandle,
         child: &tauri::Webview,
-        tab_id: TabId,
+        key: SubTabKey,
         initial_zoom: f64,
     ) {
         let _ = APP_HANDLE.set(app.clone());
@@ -631,7 +1420,7 @@ mod imp {
                 let wk_ptr = platform.inner().cast::<AnyObject>();
                 {
                     let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-                    guard.insert(wk_ptr as usize, tab_id);
+                    guard.insert(wk_ptr as usize, key);
                 }
 
                 let wk = &*wk_ptr;
@@ -670,131 +1459,231 @@ mod imp {
                     guard.remove(&(wk_ptr as usize));
                 }
                 let wk = &*wk_ptr;
-                let config: *mut AnyObject = msg_send![wk, configuration];
-                if let Some(cfg_ref) = NonNull::new(config).and_then(|p| Retained::retain(p.as_ptr()))
-                {
-                    let ucc: *mut AnyObject = msg_send![&*cfg_ref, userContentController];
-                    if let Some(ucc_ref) =
-                        NonNull::new(ucc).and_then(|p| Retained::retain(p.as_ptr()))
-                    {
-                        let ns_name = NSString::from_str(LOGIN_HANDLER_NAME);
-                        let responds_world: bool = msg_send![
-                            &*ucc_ref,
-                            respondsToSelector: sel!(removeScriptMessageHandlerForName:contentWorld:)
-                        ];
-                        if responds_world {
-                            if let Some(world_cls) = AnyClass::get(c"WKContentWorld") {
-                                let world: *mut AnyObject = msg_send![world_cls, defaultClientWorld];
-                                if !world.is_null() {
-                                    let _: () = msg_send![
-                                        &*ucc_ref,
-                                        removeScriptMessageHandlerForName: &*ns_name,
-                                        contentWorld: world
-                                    ];
-                                    return;
-                                }
-                            }
-                        }
-                        let _: () = msg_send![&*ucc_ref, removeScriptMessageHandlerForName: &*ns_name];
-                    }
-                }
+                detach_login_capture(wk);
             }));
         });
     }
 
-    pub async fn set_page_zoom(webview: &tauri::Webview, zoom: f64) -> Result<f64, String> {
+    pub fn close_popup_webview(app: &AppHandle, key: SubTabKey) {
+        let was_popup = popup_keys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        if !was_popup {
+            return;
+        }
+        let cleanup = move || unsafe {
+            let rec = POPUP_WEBVIEWS.with(|m| m.borrow_mut().remove(&key));
+            if let Some(rec) = rec {
+                let wk_ptr = Retained::as_ptr(&rec.webview) as usize;
+                {
+                    let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remove(&wk_ptr);
+                }
+                let _ = objc2::exception::catch(AssertUnwindSafe(|| {
+                    rec.observer.detach(&rec.webview);
+                    let nil: *const AnyObject = std::ptr::null();
+                    let _: () = msg_send![&*rec.webview, setNavigationDelegate: nil];
+                    let _: () = msg_send![&*rec.webview, setUIDelegate: nil];
+                    detach_login_capture(&rec.webview);
+                    let _: () = msg_send![&*rec.webview, setHidden: true];
+                    let _: () = msg_send![&*rec.webview, removeFromSuperview];
+                }));
+            }
+        };
+        if MainThreadMarker::new().is_some() {
+            cleanup();
+        } else {
+            let _ = app.run_on_main_thread(cleanup);
+        }
+    }
+
+    pub fn set_popup_bounds(
+        app: &AppHandle,
+        key: SubTabKey,
+        bounds: BrowserBounds,
+        visible: bool,
+    ) -> Result<(), String> {
+        let (x, y, width, height) = bounds.sanitized();
+        let show = visible && bounds.is_non_empty();
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                return;
+            };
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let parent_view: *mut AnyObject = msg_send![wk, superview];
+                if !parent_view.is_null() {
+                    let parent_frame: NSRect = msg_send![parent_view, frame];
+                    let is_flipped: bool = msg_send![parent_view, isFlipped];
+                    let origin_y = if is_flipped {
+                        y
+                    } else {
+                        parent_frame.size.height - y - height
+                    };
+                    let rect = NSRect::new(NSPoint::new(x, origin_y), NSSize::new(width, height));
+                    let _: () = msg_send![wk, setFrame: rect];
+                }
+                let _: () = msg_send![wk, setHidden: !show];
+            }));
+        })
+    }
+
+    pub async fn navigate_popup(
+        app: &AppHandle,
+        key: SubTabKey,
+        target: &ValidatedTarget,
+        initial_zoom: f64,
+        bounds: BrowserBounds,
+        visible: bool,
+    ) -> Result<(), String> {
+        let clamped_zoom = clamp_zoom(initial_zoom);
+        match target {
+            ValidatedTarget::Web(url) => {
+                let url_str = url.to_string();
+                let (tx, rx) = oneshot::channel();
+                with_target_wk(app, key, move |wk_opt| {
+                    let Some(wk) = wk_opt else {
+                        let _ = tx.send(Err("popup webview was closed".to_owned()));
+                        return;
+                    };
+                    let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                        let ns_str = NSString::from_str(&url_str);
+                        let ns_url: *mut AnyObject = msg_send![NSURL::class(), URLWithString: &*ns_str];
+                        let Some(req_cls) = AnyClass::get(c"NSURLRequest") else {
+                            return;
+                        };
+                        if !ns_url.is_null() {
+                            let req: *mut AnyObject = msg_send![req_cls, requestWithURL: ns_url];
+                            if !req.is_null() {
+                                let _nav: Option<Retained<AnyObject>> =
+                                    msg_send![wk, loadRequest: req];
+                            }
+                        }
+                        let responds_zoom: bool =
+                            msg_send![wk, respondsToSelector: sel!(setPageZoom:)];
+                        if responds_zoom {
+                            let _: () = msg_send![wk, setPageZoom: clamped_zoom];
+                        }
+                    }))
+                    .map_err(|e| objc_error("loadRequest", e));
+                    let _ = tx.send(res);
+                })?;
+                rx.await
+                    .map_err(|_| "popup webview disposed during navigation".to_owned())??;
+            }
+            ValidatedTarget::Artifact {
+                file_path,
+                read_root,
+                ..
+            } => {
+                load_file_url(app, key, file_path, read_root).await?;
+                let _ = set_page_zoom(app, key, clamped_zoom).await;
+            }
+        }
+        set_popup_bounds(app, key, bounds, visible)
+    }
+
+    pub async fn set_page_zoom(
+        app: &AppHandle,
+        key: SubTabKey,
+        zoom: f64,
+    ) -> Result<f64, String> {
         let clamped = clamp_zoom(zoom);
         let (tx, rx) = oneshot::channel();
-        webview
-            .with_webview(move |platform| {
-                let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
-                    let responds: bool = msg_send![wk, respondsToSelector: sel!(setPageZoom:)];
-                    if responds {
-                        let _: () = msg_send![wk, setPageZoom: clamped];
-                    }
-                    clamped
-                }))
-                .map_err(|e| objc_error("setPageZoom", e));
-                let _ = tx.send(res);
-            })
-            .map_err(|e| e.to_string())?;
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(Err("webview was closed".to_owned()));
+                return;
+            };
+            let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let responds: bool = msg_send![wk, respondsToSelector: sel!(setPageZoom:)];
+                if responds {
+                    let _: () = msg_send![wk, setPageZoom: clamped];
+                }
+                clamped
+            }))
+            .map_err(|e| objc_error("setPageZoom", e));
+            let _ = tx.send(res);
+        })?;
         rx.await
             .map_err(|_| "webview disposed during setPageZoom".to_owned())?
     }
 
     pub async fn capture_snapshot_data_url(
-        webview: &tauri::Webview,
+        app: &AppHandle,
+        key: SubTabKey,
     ) -> Result<Option<String>, String> {
         let (tx, rx) = oneshot::channel::<Option<String>>();
-        let tx_cell = std::cell::RefCell::new(Some(tx));
-        webview
-            .with_webview(move |platform| {
-                let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
-                    let responds: bool = msg_send![
-                        wk,
-                        respondsToSelector: sel!(takeSnapshotWithConfiguration:completionHandler:)
-                    ];
-                    if !responds {
-                        if let Some(tx) = tx_cell.borrow_mut().take() {
-                            let _ = tx.send(None);
-                        }
-                        return;
+        let tx_cell = RefCell::new(Some(tx));
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                if let Some(tx) = tx_cell.borrow_mut().take() {
+                    let _ = tx.send(None);
+                }
+                return;
+            };
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let responds: bool = msg_send![
+                    wk,
+                    respondsToSelector: sel!(takeSnapshotWithConfiguration:completionHandler:)
+                ];
+                if !responds {
+                    if let Some(tx) = tx_cell.borrow_mut().take() {
+                        let _ = tx.send(None);
                     }
-                    let shared_tx = std::rc::Rc::new(tx_cell);
-                    let cb_tx = std::rc::Rc::clone(&shared_tx);
-                    let block = RcBlock::new(move |image: *mut AnyObject, _err: *mut AnyObject| {
-                        let data_url = if image.is_null() {
-                            None
-                        } else {
-                            objc2::exception::catch(AssertUnwindSafe(|| {
-                                let tiff: *mut AnyObject = msg_send![image, TIFFRepresentation];
-                                if tiff.is_null() {
-                                    return None;
-                                }
-                                let rep_cls = AnyClass::get(c"NSBitmapImageRep")?;
-                                let rep: *mut AnyObject =
-                                    msg_send![rep_cls, imageRepWithData: tiff];
-                                if rep.is_null() {
-                                    return None;
-                                }
-                                let dict_cls = AnyClass::get(c"NSDictionary")?;
-                                let empty_dict: *mut AnyObject = msg_send![dict_cls, dictionary];
-                                // NSBitmapImageFileType::JPEG = 3
-                                let jpeg: *mut AnyObject = msg_send![
-                                    rep,
-                                    representationUsingType: 3_usize,
-                                    properties: empty_dict
-                                ];
-                                if jpeg.is_null() {
-                                    return None;
-                                }
-                                let bytes: *const u8 = msg_send![jpeg, bytes];
-                                let len: usize = msg_send![jpeg, length];
-                                if bytes.is_null() || len == 0 {
-                                    return None;
-                                }
-                                let slice = slice::from_raw_parts(bytes, len);
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
-                                Some(format!("data:image/jpeg;base64,{b64}"))
-                            }))
-                            .ok()
-                            .flatten()
-                        };
-                        if let Some(tx) = cb_tx.borrow_mut().take() {
-                            let _ = tx.send(data_url);
-                        }
-                    });
-                    let nil_cfg: *const AnyObject = std::ptr::null();
-                    let _: () = msg_send![
-                        wk,
-                        takeSnapshotWithConfiguration: nil_cfg,
-                        completionHandler: &*block
-                    ];
-                }));
-            })
-            .map_err(|e| e.to_string())?;
+                    return;
+                }
+                let shared_tx = std::rc::Rc::new(tx_cell);
+                let cb_tx = std::rc::Rc::clone(&shared_tx);
+                let block = RcBlock::new(move |image: *mut AnyObject, _err: *mut AnyObject| {
+                    let data_url = if image.is_null() {
+                        None
+                    } else {
+                        objc2::exception::catch(AssertUnwindSafe(|| {
+                            let tiff: *mut AnyObject = msg_send![image, TIFFRepresentation];
+                            if tiff.is_null() {
+                                return None;
+                            }
+                            let rep_cls = AnyClass::get(c"NSBitmapImageRep")?;
+                            let rep: *mut AnyObject = msg_send![rep_cls, imageRepWithData: tiff];
+                            if rep.is_null() {
+                                return None;
+                            }
+                            let dict_cls = AnyClass::get(c"NSDictionary")?;
+                            let empty_dict: *mut AnyObject = msg_send![dict_cls, dictionary];
+                            // NSBitmapImageFileType::JPEG = 3
+                            let jpeg: *mut AnyObject = msg_send![
+                                rep,
+                                representationUsingType: 3_usize,
+                                properties: empty_dict
+                            ];
+                            if jpeg.is_null() {
+                                return None;
+                            }
+                            let bytes: *const u8 = msg_send![jpeg, bytes];
+                            let len: usize = msg_send![jpeg, length];
+                            if bytes.is_null() || len == 0 {
+                                return None;
+                            }
+                            let slice = slice::from_raw_parts(bytes, len);
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
+                            Some(format!("data:image/jpeg;base64,{b64}"))
+                        }))
+                        .ok()
+                        .flatten()
+                    };
+                    if let Some(tx) = cb_tx.borrow_mut().take() {
+                        let _ = tx.send(data_url);
+                    }
+                });
+                let nil_cfg: *const AnyObject = std::ptr::null();
+                let _: () = msg_send![
+                    wk,
+                    takeSnapshotWithConfiguration: nil_cfg,
+                    completionHandler: &*block
+                ];
+            }));
+        })?;
 
         Ok(tokio::time::timeout(Duration::from_millis(250), rx)
             .await
@@ -803,44 +1692,48 @@ mod imp {
             .flatten())
     }
 
-    async fn eval_js_i64(webview: &tauri::Webview, script: String) -> Option<i64> {
+    async fn eval_js_i64(app: &AppHandle, key: SubTabKey, script: String) -> Option<i64> {
         let (tx, rx) = oneshot::channel::<Option<i64>>();
-        if webview
-            .with_webview(move |platform| {
-                let tx_cell = std::cell::RefCell::new(Some(tx));
-                let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
-                    let ns_script = NSString::from_str(&script);
-                    let cb_tx = std::rc::Rc::new(tx_cell);
-                    let block = RcBlock::new(move |val: *mut AnyObject, _err: *mut AnyObject| {
-                        let parsed = if val.is_null() {
-                            None
-                        } else {
-                            objc2::exception::catch(AssertUnwindSafe(|| {
-                                let responds: bool =
-                                    msg_send![val, respondsToSelector: sel!(integerValue)];
-                                if responds {
-                                    let num: isize = msg_send![val, integerValue];
-                                    Some(num as i64)
-                                } else {
-                                    None
-                                }
-                            }))
-                            .ok()
-                            .flatten()
-                        };
-                        if let Some(tx) = cb_tx.borrow_mut().take() {
-                            let _ = tx.send(parsed);
-                        }
-                    });
-                    let _: () = msg_send![
-                        wk,
-                        evaluateJavaScript: &*ns_script,
-                        completionHandler: &*block
-                    ];
-                }));
-            })
-            .is_err()
+        if with_target_wk(app, key, move |wk_opt| {
+            let tx_cell = RefCell::new(Some(tx));
+            let Some(wk) = wk_opt else {
+                if let Some(tx) = tx_cell.borrow_mut().take() {
+                    let _ = tx.send(None);
+                }
+                return;
+            };
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let ns_script = NSString::from_str(&script);
+                let cb_tx = std::rc::Rc::new(tx_cell);
+                let block = RcBlock::new(move |val: *mut AnyObject, _err: *mut AnyObject| {
+                    let parsed = if val.is_null() {
+                        None
+                    } else {
+                        objc2::exception::catch(AssertUnwindSafe(|| {
+                            let responds: bool =
+                                msg_send![val, respondsToSelector: sel!(integerValue)];
+                            if responds {
+                                let num: isize = msg_send![val, integerValue];
+                                Some(num as i64)
+                            } else {
+                                None
+                            }
+                        }))
+                        .ok()
+                        .flatten()
+                    };
+                    if let Some(tx) = cb_tx.borrow_mut().take() {
+                        let _ = tx.send(parsed);
+                    }
+                });
+                let _: () = msg_send![
+                    wk,
+                    evaluateJavaScript: &*ns_script,
+                    completionHandler: &*block
+                ];
+            }));
+        })
+        .is_err()
         {
             return None;
         }
@@ -851,71 +1744,139 @@ mod imp {
             .flatten()
     }
 
+    pub async fn eval_js(app: &AppHandle, key: SubTabKey, script: &str) -> Result<(), String> {
+        let owned = script.to_owned();
+        let (tx, rx) = oneshot::channel();
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(Err("webview was closed".to_owned()));
+                return;
+            };
+            let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let ns_script = NSString::from_str(&owned);
+                let nil_handler: *const AnyObject = std::ptr::null();
+                let _: () = msg_send![
+                    wk,
+                    evaluateJavaScript: &*ns_script,
+                    completionHandler: nil_handler
+                ];
+            }))
+            .map_err(|e| objc_error("evaluateJavaScript", e));
+            let _ = tx.send(res);
+        })?;
+        rx.await
+            .map_err(|_| "webview disposed during evaluateJavaScript".to_owned())?
+    }
+
+    pub fn eval_js_fire_and_forget(app: &AppHandle, key: SubTabKey, script: &str) {
+        let owned = script.to_owned();
+        let _ = with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                return;
+            };
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let ns_script = NSString::from_str(&owned);
+                let nil_handler: *const AnyObject = std::ptr::null();
+                let _: () = msg_send![
+                    wk,
+                    evaluateJavaScript: &*ns_script,
+                    completionHandler: nil_handler
+                ];
+            }));
+        });
+    }
+
+    pub async fn current_url(app: &AppHandle, key: SubTabKey) -> Result<String, String> {
+        let (tx, rx) = oneshot::channel();
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(Err("webview was closed".to_owned()));
+                return;
+            };
+            let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let url_obj: *mut NSURL = msg_send![wk, URL];
+                if url_obj.is_null() {
+                    return String::new();
+                }
+                let abs: *mut NSString = msg_send![url_obj, absoluteString];
+                nsstring_to_rust(abs).unwrap_or_default()
+            }))
+            .map_err(|e| objc_error("current_url", e));
+            let _ = tx.send(res);
+        })?;
+        rx.await
+            .map_err(|_| "webview disposed during URL read".to_owned())?
+    }
+
     pub async fn find_in_page(
-        webview: &tauri::Webview,
+        app: &AppHandle,
+        key: SubTabKey,
         query: &str,
         forward: bool,
         match_case: bool,
     ) -> Result<BrowserFindResult, String> {
         if query.is_empty() {
-            clear_find(webview).await?;
+            clear_find(app, key).await?;
             return Ok(BrowserFindResult::default());
         }
 
         let query_owned = query.to_owned();
         let (tx, rx) = oneshot::channel::<Option<bool>>();
-        webview
-            .with_webview(move |platform| {
-                let tx_cell = std::cell::RefCell::new(Some(tx));
-                let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
-                    let responds: bool = msg_send![
-                        wk,
-                        respondsToSelector: sel!(findString:withConfiguration:completionHandler:)
-                    ];
-                    let Some(cfg_cls) = AnyClass::get(c"WKFindConfiguration") else {
-                        if let Some(tx) = tx_cell.borrow_mut().take() {
-                            let _ = tx.send(None);
-                        }
-                        return;
-                    };
-                    if !responds {
-                        if let Some(tx) = tx_cell.borrow_mut().take() {
-                            let _ = tx.send(None);
-                        }
-                        return;
+        with_target_wk(app, key, move |wk_opt| {
+            let tx_cell = RefCell::new(Some(tx));
+            let Some(wk) = wk_opt else {
+                if let Some(tx) = tx_cell.borrow_mut().take() {
+                    let _ = tx.send(None);
+                }
+                return;
+            };
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let responds: bool = msg_send![
+                    wk,
+                    respondsToSelector: sel!(findString:withConfiguration:completionHandler:)
+                ];
+                let Some(cfg_cls) = AnyClass::get(c"WKFindConfiguration") else {
+                    if let Some(tx) = tx_cell.borrow_mut().take() {
+                        let _ = tx.send(None);
                     }
-                    let alloc: Allocated<AnyObject> = msg_send![cfg_cls, alloc];
-                    let cfg: Retained<AnyObject> = msg_send![alloc, init];
-                    let _: () = msg_send![&*cfg, setBackwards: !forward];
-                    let _: () = msg_send![&*cfg, setCaseSensitive: match_case];
-                    let _: () = msg_send![&*cfg, setWraps: true];
+                    return;
+                };
+                if !responds {
+                    if let Some(tx) = tx_cell.borrow_mut().take() {
+                        let _ = tx.send(None);
+                    }
+                    return;
+                }
+                let alloc: Allocated<AnyObject> = msg_send![cfg_cls, alloc];
+                let cfg: Retained<AnyObject> = msg_send![alloc, init];
+                let _: () = msg_send![&*cfg, setBackwards: !forward];
+                let _: () = msg_send![&*cfg, setCaseSensitive: match_case];
+                let _: () = msg_send![&*cfg, setWraps: true];
 
-                    let ns_query = NSString::from_str(&query_owned);
-                    let cb_tx = std::rc::Rc::new(tx_cell);
-                    let block = RcBlock::new(move |result: *mut AnyObject| {
-                        let found = if result.is_null() {
-                            false
-                        } else {
-                            objc2::exception::catch(AssertUnwindSafe(|| {
-                                let m: bool = msg_send![result, matchFound];
-                                m
-                            }))
-                            .unwrap_or(false)
-                        };
-                        if let Some(tx) = cb_tx.borrow_mut().take() {
-                            let _ = tx.send(Some(found));
-                        }
-                    });
-                    let _: () = msg_send![
-                        wk,
-                        findString: &*ns_query,
-                        withConfiguration: &*cfg,
-                        completionHandler: &*block
-                    ];
-                }));
-            })
-            .map_err(|e| e.to_string())?;
+                let ns_query = NSString::from_str(&query_owned);
+                let cb_tx = std::rc::Rc::new(tx_cell);
+                let block = RcBlock::new(move |result: *mut AnyObject| {
+                    let found = if result.is_null() {
+                        false
+                    } else {
+                        objc2::exception::catch(AssertUnwindSafe(|| {
+                            let m: bool = msg_send![result, matchFound];
+                            m
+                        }))
+                        .unwrap_or(false)
+                    };
+                    if let Some(tx) = cb_tx.borrow_mut().take() {
+                        let _ = tx.send(Some(found));
+                    }
+                });
+                let _: () = msg_send![
+                    wk,
+                    findString: &*ns_query,
+                    withConfiguration: &*cfg,
+                    completionHandler: &*block
+                ];
+            }));
+        })?;
 
         let native_found = tokio::time::timeout(Duration::from_millis(250), rx)
             .await
@@ -929,7 +1890,7 @@ mod imp {
             let fallback_script = format!(
                 "(function(){{ if (typeof window.find === 'function') {{ window.find({encoded_query}, {match_case}, {backwards}, true, false, false, false); }} }})()"
             );
-            let _ = webview.eval(fallback_script);
+            eval_js_fire_and_forget(app, key, &fallback_script);
         }
 
         let count_script = format!(
@@ -950,19 +1911,18 @@ mod imp {
               return count;
             }})({encoded_query}, {match_case});"#
         );
-        let total = eval_js_i64(webview, count_script)
+        let total = eval_js_i64(app, key, count_script)
             .await
             .map_or(0, |n| n.max(0) as u32);
         let found = native_found.unwrap_or(total > 0);
         Ok(BrowserFindResult { found, total })
     }
 
-    pub async fn clear_find(webview: &tauri::Webview) -> Result<(), String> {
+    pub async fn clear_find(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
-        webview
-            .with_webview(move |platform| {
+        with_target_wk(app, key, move |wk_opt| {
+            if let Some(wk) = wk_opt {
                 let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
                     let responds: bool = msg_send![
                         wk,
                         respondsToSelector: sel!(findString:withConfiguration:completionHandler:)
@@ -982,16 +1942,19 @@ mod imp {
                         }
                     }
                 }));
-                let _ = tx.send(());
-            })
-            .map_err(|e| e.to_string())?;
+            }
+            let _ = tx.send(());
+        })?;
         let _ = rx.await;
-        webview
-            .eval("var s = window.getSelection && window.getSelection(); if (s) s.removeAllRanges();")
-            .map_err(|e| e.to_string())
+        eval_js(
+            app,
+            key,
+            "var s = window.getSelection && window.getSelection(); if (s) s.removeAllRanges();",
+        )
+        .await
     }
 
-    pub async fn detect_password_field(webview: &tauri::Webview) -> bool {
+    pub async fn detect_password_field(app: &AppHandle, key: SubTabKey) -> bool {
         let script = r#"(function(){
           var list = document.querySelectorAll('input[type="password"]');
           for (var i = 0; i < list.length; i++) {
@@ -1003,114 +1966,270 @@ mod imp {
           }
           return 0;
         })();"#;
-        eval_js_i64(webview, script.to_string())
+        eval_js_i64(app, key, script.to_string())
             .await
             .is_some_and(|n| n > 0)
     }
 
     pub async fn load_file_url(
-        webview: &tauri::Webview,
+        app: &AppHandle,
+        key: SubTabKey,
         file_path: &Path,
         read_root: &Path,
     ) -> Result<(), String> {
         let file = file_path.to_string_lossy().into_owned();
         let root = read_root.to_string_lossy().into_owned();
         let (tx, rx) = oneshot::channel();
-        webview
-            .with_webview(move |platform| {
-                let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
-                    let file_url =
-                        NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&file), false);
-                    let root_url =
-                        NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&root), true);
-                    let _nav: Option<Retained<AnyObject>> = msg_send![
-                        wk,
-                        loadFileURL: &*file_url,
-                        allowingReadAccessToURL: &*root_url
-                    ];
-                }))
-                .map_err(|e| objc_error("loadFileURL", e));
-                let _ = tx.send(res);
-            })
-            .map_err(|e| e.to_string())?;
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(Err("webview was closed".to_owned()));
+                return;
+            };
+            let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let file_url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&file), false);
+                let root_url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&root), true);
+                let _nav: Option<Retained<AnyObject>> = msg_send![
+                    wk,
+                    loadFileURL: &*file_url,
+                    allowingReadAccessToURL: &*root_url
+                ];
+            }))
+            .map_err(|e| objc_error("loadFileURL", e));
+            let _ = tx.send(res);
+        })?;
         rx.await
             .map_err(|_| "webview disposed before loading file URL".to_owned())?
     }
 
-    pub async fn go_back(webview: &tauri::Webview) -> Result<(), String> {
+    pub async fn go_back(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
-        webview
-            .with_webview(move |platform| {
-                let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
-                    let can: bool = msg_send![wk, canGoBack];
-                    if can {
-                        let _nav: Option<Retained<AnyObject>> = msg_send![wk, goBack];
-                    }
-                }))
-                .map_err(|e| objc_error("goBack", e));
-                let _ = tx.send(res);
-            })
-            .map_err(|e| e.to_string())?;
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(Err("webview was closed".to_owned()));
+                return;
+            };
+            let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let can: bool = msg_send![wk, canGoBack];
+                if can {
+                    let _nav: Option<Retained<AnyObject>> = msg_send![wk, goBack];
+                }
+            }))
+            .map_err(|e| objc_error("goBack", e));
+            let _ = tx.send(res);
+        })?;
         rx.await
             .map_err(|_| "webview disposed during goBack".to_owned())?
     }
 
-    pub async fn go_forward(webview: &tauri::Webview) -> Result<(), String> {
+    pub async fn go_forward(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
-        webview
-            .with_webview(move |platform| {
-                let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
-                    let can: bool = msg_send![wk, canGoForward];
-                    if can {
-                        let _nav: Option<Retained<AnyObject>> = msg_send![wk, goForward];
-                    }
-                }))
-                .map_err(|e| objc_error("goForward", e));
-                let _ = tx.send(res);
-            })
-            .map_err(|e| e.to_string())?;
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(Err("webview was closed".to_owned()));
+                return;
+            };
+            let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let can: bool = msg_send![wk, canGoForward];
+                if can {
+                    let _nav: Option<Retained<AnyObject>> = msg_send![wk, goForward];
+                }
+            }))
+            .map_err(|e| objc_error("goForward", e));
+            let _ = tx.send(res);
+        })?;
         rx.await
             .map_err(|_| "webview disposed during goForward".to_owned())?
     }
 
-    pub async fn stop_loading(webview: &tauri::Webview) -> Result<(), String> {
+    pub async fn reload(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
+        if let Some(child) = app.get_webview(&super::super::webview_label(key.0, key.1)) {
+            return child.reload().map_err(|e| e.to_string());
+        }
         let (tx, rx) = oneshot::channel();
-        webview
-            .with_webview(move |platform| {
-                let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
-                    let _: () = msg_send![wk, stopLoading];
-                }))
-                .map_err(|e| objc_error("stopLoading", e));
-                let _ = tx.send(res);
-            })
-            .map_err(|e| e.to_string())?;
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(Err("webview was closed".to_owned()));
+                return;
+            };
+            let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let _nav: Option<Retained<AnyObject>> = msg_send![wk, reload];
+            }))
+            .map_err(|e| objc_error("reload", e));
+            let _ = tx.send(res);
+        })?;
+        rx.await
+            .map_err(|_| "webview disposed during reload".to_owned())?
+    }
+
+    pub async fn stop_loading(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(Err("webview was closed".to_owned()));
+                return;
+            };
+            let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let _: () = msg_send![wk, stopLoading];
+            }))
+            .map_err(|e| objc_error("stopLoading", e));
+            let _ = tx.send(res);
+        })?;
         rx.await
             .map_err(|_| "webview disposed during stopLoading".to_owned())?
     }
 
-    pub async fn query_nav_state(webview: &tauri::Webview) -> NavState {
+    pub async fn toggle_devtools(app: &AppHandle, key: SubTabKey) -> Result<bool, String> {
+        if let Some(child) = app.get_webview(&super::super::webview_label(key.0, key.1)) {
+            let next_open = if child.is_devtools_open() {
+                child.close_devtools();
+                false
+            } else {
+                child.open_devtools();
+                true
+            };
+            return Ok(next_open);
+        }
         let (tx, rx) = oneshot::channel();
-        if webview
-            .with_webview(move |platform| {
-                let state = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                    let wk = &*platform.inner().cast::<AnyObject>();
-                    let can_go_back: bool = msg_send![wk, canGoBack];
-                    let can_go_forward: bool = msg_send![wk, canGoForward];
-                    let loading: bool = msg_send![wk, isLoading];
-                    NavState {
-                        can_go_back,
-                        can_go_forward,
-                        loading,
+        with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(Err("webview was closed".to_owned()));
+                return;
+            };
+            let res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let responds: bool = msg_send![wk, respondsToSelector: sel!(_inspector)];
+                if !responds {
+                    return false;
+                }
+                let tool: *mut AnyObject = msg_send![wk, _inspector];
+                if tool.is_null() {
+                    return false;
+                }
+                let is_vis: bool = inspector_visible(wk);
+                if is_vis {
+                    let _: () = msg_send![tool, close];
+                    false
+                } else {
+                    let _: () = msg_send![tool, show];
+                    true
+                }
+            }))
+            .map_err(|e| objc_error("toggle_devtools", e));
+            let _ = tx.send(res);
+        })?;
+        rx.await
+            .map_err(|_| "webview disposed during toggle_devtools".to_owned())?
+    }
+
+    pub fn apply_webkit_content_blocker(
+        app: &AppHandle,
+        key: SubTabKey,
+        list_id: &str,
+        enabled: bool,
+        script_source: Option<&str>,
+        rules_json: String,
+    ) {
+        let list_id_owned = list_id.to_owned();
+        let script_owned = script_source.map(str::to_owned);
+        let _ = with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                return;
+            };
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let config: *mut AnyObject = msg_send![wk, configuration];
+                let Some(config_ref) =
+                    NonNull::new(config).and_then(|p| Retained::retain(p.as_ptr()))
+                else {
+                    return;
+                };
+                let ucc: *mut AnyObject = msg_send![&*config_ref, userContentController];
+                let Some(ucc_ref) = NonNull::new(ucc).and_then(|p| Retained::retain(p.as_ptr()))
+                else {
+                    return;
+                };
+
+                let ucc_key = Retained::as_ptr(&ucc_ref) as usize;
+                // Only removes WKContentRuleList instances; preserves wry's internal user scripts.
+                let _: () = msg_send![&*ucc_ref, removeAllContentRuleLists];
+
+                if !enabled {
+                    return;
+                }
+
+                if let Some(ref src) = script_owned {
+                    let first_script = adblock_script_uccs()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(ucc_key);
+                    if first_script {
+                        if let Some(script_cls) = AnyClass::get(c"WKUserScript") {
+                            let ns_src = NSString::from_str(src);
+                            let alloc: Allocated<AnyObject> = msg_send![script_cls, alloc];
+                            let script: Retained<AnyObject> = msg_send![
+                                alloc,
+                                initWithSource: &*ns_src,
+                                injectionTime: 0_isize,
+                                forMainFrameOnly: true
+                            ];
+                            let _: () = msg_send![&*ucc_ref, addUserScript: &*script];
+                        }
                     }
-                }))
-                .unwrap_or_default();
-                let _ = tx.send(state);
-            })
-            .is_err()
+                }
+
+                let Some(store_cls) = AnyClass::get(c"WKContentRuleListStore") else {
+                    return;
+                };
+                let responds: bool = msg_send![store_cls, respondsToSelector: sel!(defaultStore)];
+                if !responds {
+                    return;
+                }
+                let store: *mut AnyObject = msg_send![store_cls, defaultStore];
+                let Some(store_ref) =
+                    NonNull::new(store).and_then(|p| Retained::retain(p.as_ptr()))
+                else {
+                    return;
+                };
+
+                let ns_id = NSString::from_str(&list_id_owned);
+                let ns_rules = NSString::from_str(&rules_json);
+                let block_ucc = ucc_ref.clone();
+                let block = RcBlock::new(move |rule_list: *mut AnyObject, _err: *mut AnyObject| {
+                    if !rule_list.is_null() {
+                        let _ = objc2::exception::catch(AssertUnwindSafe(|| {
+                            let _: () = msg_send![&*block_ucc, addContentRuleList: rule_list];
+                        }));
+                    }
+                });
+                let _: () = msg_send![
+                    &*store_ref,
+                    compileContentRuleListForIdentifier: &*ns_id,
+                    encodedContentRuleList: &*ns_rules,
+                    completionHandler: &*block
+                ];
+            }));
+        });
+    }
+
+    pub async fn query_nav_state(app: &AppHandle, key: SubTabKey) -> NavState {
+        let (tx, rx) = oneshot::channel();
+        if with_target_wk(app, key, move |wk_opt| {
+            let Some(wk) = wk_opt else {
+                let _ = tx.send(NavState::default());
+                return;
+            };
+            let state = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let can_go_back: bool = msg_send![wk, canGoBack];
+                let can_go_forward: bool = msg_send![wk, canGoForward];
+                let loading: bool = msg_send![wk, isLoading];
+                NavState {
+                    can_go_back,
+                    can_go_forward,
+                    loading,
+                }
+            }))
+            .unwrap_or_default();
+            let _ = tx.send(state);
+        })
+        .is_err()
         {
             return NavState::default();
         }
@@ -1126,67 +2245,160 @@ mod imp {
 mod imp {
     use std::path::Path;
 
-    use tauri::AppHandle;
-    use terax_state::workspace::TabId;
+    use tauri::{AppHandle, Manager};
+
+    use crate::modules::browser::policy::ValidatedTarget;
+    use crate::modules::browser::{BrowserBounds, SubTabKey, webview_label};
 
     use super::{BrowserFindResult, NavState, clamp_zoom};
 
+    fn child_webview(app: &AppHandle, key: SubTabKey) -> Result<tauri::Webview, String> {
+        app.get_webview(&webview_label(key.0, key.1))
+            .ok_or_else(|| format!("browser tab {} sub-tab {} has no active webview", key.0, key.1))
+    }
+
+    pub fn has_popup_webview(_key: SubTabKey) -> bool {
+        false
+    }
+
+    pub fn close_popup_webview(_app: &AppHandle, _key: SubTabKey) {}
+
+    pub fn set_popup_bounds(
+        _app: &AppHandle,
+        _key: SubTabKey,
+        _bounds: BrowserBounds,
+        _visible: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub async fn navigate_popup(
+        _app: &AppHandle,
+        _key: SubTabKey,
+        _target: &ValidatedTarget,
+        _initial_zoom: f64,
+        _bounds: BrowserBounds,
+        _visible: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     pub async fn load_file_url(
-        webview: &tauri::Webview,
+        app: &AppHandle,
+        key: SubTabKey,
         file_path: &Path,
         _read_root: &Path,
     ) -> Result<(), String> {
+        let webview = child_webview(app, key)?;
         let url = tauri::Url::from_file_path(file_path)
             .map_err(|()| "could not convert artifact path to file URL".to_owned())?;
         webview.navigate(url).map_err(|e| e.to_string())
     }
 
-    pub async fn go_back(webview: &tauri::Webview) -> Result<(), String> {
-        webview.eval("history.back()").map_err(|e| e.to_string())
+    pub async fn go_back(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
+        child_webview(app, key)?
+            .eval("history.back()")
+            .map_err(|e| e.to_string())
     }
 
-    pub async fn go_forward(webview: &tauri::Webview) -> Result<(), String> {
-        webview.eval("history.forward()").map_err(|e| e.to_string())
+    pub async fn go_forward(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
+        child_webview(app, key)?
+            .eval("history.forward()")
+            .map_err(|e| e.to_string())
     }
 
-    pub async fn stop_loading(webview: &tauri::Webview) -> Result<(), String> {
-        webview.eval("window.stop()").map_err(|e| e.to_string())
+    pub async fn reload(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
+        child_webview(app, key)?
+            .reload()
+            .map_err(|e| e.to_string())
     }
 
-    pub async fn query_nav_state(_webview: &tauri::Webview) -> NavState {
+    pub async fn stop_loading(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
+        child_webview(app, key)?
+            .eval("window.stop()")
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn query_nav_state(_app: &AppHandle, _key: SubTabKey) -> NavState {
         NavState::default()
     }
 
     pub fn register_webview(
         _app: &AppHandle,
         _child: &tauri::Webview,
-        _tab_id: TabId,
+        _key: SubTabKey,
         _initial_zoom: f64,
     ) {
     }
 
     pub fn unregister_webview(_child: &tauri::Webview) {}
 
-    pub async fn set_page_zoom(webview: &tauri::Webview, zoom: f64) -> Result<f64, String> {
+    pub async fn set_page_zoom(
+        app: &AppHandle,
+        key: SubTabKey,
+        zoom: f64,
+    ) -> Result<f64, String> {
         let clamped = clamp_zoom(zoom);
-        let _ = webview.set_zoom(clamped);
+        let _ = child_webview(app, key)?.set_zoom(clamped);
         Ok(clamped)
     }
 
     pub async fn capture_snapshot_data_url(
-        _webview: &tauri::Webview,
+        _app: &AppHandle,
+        _key: SubTabKey,
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
 
+    pub async fn current_url(app: &AppHandle, key: SubTabKey) -> Result<String, String> {
+        child_webview(app, key)?
+            .url()
+            .map(|u| u.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn eval_js(app: &AppHandle, key: SubTabKey, script: &str) -> Result<(), String> {
+        child_webview(app, key)?
+            .eval(script)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn eval_js_fire_and_forget(app: &AppHandle, key: SubTabKey, script: &str) {
+        if let Some(child) = app.get_webview(&webview_label(key.0, key.1)) {
+            let _ = child.eval(script);
+        }
+    }
+
+    pub async fn toggle_devtools(app: &AppHandle, key: SubTabKey) -> Result<bool, String> {
+        let child = child_webview(app, key)?;
+        if child.is_devtools_open() {
+            child.close_devtools();
+            Ok(false)
+        } else {
+            child.open_devtools();
+            Ok(true)
+        }
+    }
+
+    pub fn apply_webkit_content_blocker(
+        _app: &AppHandle,
+        _key: SubTabKey,
+        _list_id: &str,
+        _enabled: bool,
+        _script_source: Option<&str>,
+        _rules_json: String,
+    ) {
+    }
+
     pub async fn find_in_page(
-        webview: &tauri::Webview,
+        app: &AppHandle,
+        key: SubTabKey,
         query: &str,
         forward: bool,
         match_case: bool,
     ) -> Result<BrowserFindResult, String> {
         if query.is_empty() {
-            clear_find(webview).await?;
+            clear_find(app, key).await?;
             return Ok(BrowserFindResult::default());
         }
         let encoded_query = serde_json::to_string(query).map_err(|e| e.to_string())?;
@@ -1194,35 +2406,40 @@ mod imp {
         let script = format!(
             "(function(){{ if (typeof window.find === 'function') {{ window.find({encoded_query}, {match_case}, {backwards}, true, false, false, false); }} }})()"
         );
-        webview.eval(script).map_err(|e| e.to_string())?;
+        child_webview(app, key)?
+            .eval(script)
+            .map_err(|e| e.to_string())?;
         Ok(BrowserFindResult {
             found: true,
             total: 0,
         })
     }
 
-    pub async fn clear_find(webview: &tauri::Webview) -> Result<(), String> {
-        webview
+    pub async fn clear_find(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
+        child_webview(app, key)?
             .eval("var s = window.getSelection && window.getSelection(); if (s) s.removeAllRanges();")
             .map_err(|e| e.to_string())
     }
 
-    pub async fn detect_password_field(_webview: &tauri::Webview) -> bool {
+    pub async fn detect_password_field(_app: &AppHandle, _key: SubTabKey) -> bool {
         false
     }
 }
 
 pub use imp::{
-    capture_snapshot_data_url, clear_find, detect_password_field, find_in_page, go_back,
-    go_forward, query_nav_state, register_webview, set_page_zoom, stop_loading, unregister_webview,
+    apply_webkit_content_blocker, capture_snapshot_data_url, clear_find, close_popup_webview,
+    current_url, detect_password_field, eval_js, eval_js_fire_and_forget, find_in_page, go_back,
+    go_forward, has_popup_webview, navigate_popup, query_nav_state, register_webview, reload,
+    set_page_zoom, set_popup_bounds, stop_loading, toggle_devtools, unregister_webview,
 };
 
 pub async fn load_file_url(
-    webview: &tauri::Webview,
+    app: &AppHandle,
+    key: super::SubTabKey,
     file_path: &Path,
     read_root: &Path,
 ) -> Result<(), String> {
-    imp::load_file_url(webview, file_path, read_root).await
+    imp::load_file_url(app, key, file_path, read_root).await
 }
 
 #[cfg(test)]
@@ -1244,8 +2461,14 @@ mod tests {
         assert_eq!(map_browser_shortcut("L", true, false, false, false), Some("focusAddress"));
         assert_eq!(map_browser_shortcut("r", true, false, false, false), Some("reload"));
         assert_eq!(map_browser_shortcut("f", true, false, false, false), Some("find"));
+        assert_eq!(map_browser_shortcut("t", true, false, false, false), Some("newSubTab"));
+        assert_eq!(map_browser_shortcut("T", true, false, false, false), Some("newSubTab"));
         assert_eq!(map_browser_shortcut("[", true, false, false, false), Some("back"));
         assert_eq!(map_browser_shortcut("]", true, false, false, false), Some("forward"));
+        assert_eq!(map_browser_shortcut("[", true, true, false, false), Some("prevSubTab"));
+        assert_eq!(map_browser_shortcut("{", true, true, false, false), Some("prevSubTab"));
+        assert_eq!(map_browser_shortcut("]", true, true, false, false), Some("nextSubTab"));
+        assert_eq!(map_browser_shortcut("}", true, true, false, false), Some("nextSubTab"));
         assert_eq!(map_browser_shortcut("=", true, false, false, false), Some("zoomIn"));
         assert_eq!(map_browser_shortcut("+", true, true, false, false), Some("zoomIn"));
         assert_eq!(map_browser_shortcut("-", true, false, false, false), Some("zoomOut"));
@@ -1254,6 +2477,7 @@ mod tests {
 
         assert_eq!(map_browser_shortcut("c", true, false, false, false), None);
         assert_eq!(map_browser_shortcut("r", true, true, false, false), None);
+        assert_eq!(map_browser_shortcut("t", true, true, false, false), None);
         assert_eq!(map_browser_shortcut("l", false, false, false, false), None);
         assert_eq!(map_browser_shortcut("l", true, false, true, false), None);
     }

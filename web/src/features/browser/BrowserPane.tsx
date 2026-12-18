@@ -37,6 +37,7 @@ import {
   untrack,
 } from "solid-js";
 import { BrowserAddressBar } from "./BrowserAddressBar";
+import { BrowserTabStrip } from "./BrowserTabStrip";
 
 const BrowserCredentialsDialog = lazy(
   () => import("./BrowserCredentialsDialog"),
@@ -44,19 +45,38 @@ const BrowserCredentialsDialog = lazy(
 );
 
 const BROWSER_STATE_EVENT = "terax:browser-state";
+const BROWSER_SUBTAB_OPENED_EVENT = "terax:browser-subtab-opened";
+const BROWSER_SUBTAB_CLOSED_EVENT = "terax:browser-subtab-closed";
 const BROWSER_SHORTCUT_EVENT = "terax:browser-shortcut";
 const BROWSER_SAVE_LOGIN_EVENT = "terax:browser-save-login-prompt";
 const BROWSER_DOWNLOAD_EVENT = "terax:browser-download";
 
 type SaveLoginPromptPayload = {
   tabId: number;
+  subTabId: number;
   origin: string;
   username: string;
+};
+
+type SubTabOpenedPayload = {
+  tabId: number;
+  subTabId: number;
+  openerSubTabId: number;
+  url: string;
+  title: string;
+  nativeAttached: boolean;
+  snapshot: BrowserStateSnapshot_Serialize | null;
+};
+
+type SubTabClosedPayload = {
+  tabId: number;
+  subTabId: number;
 };
 
 type DownloadEventPayload = {
   id: string;
   tabId: number;
+  subTabId: number;
   filename: string;
   path: string;
   status: string;
@@ -64,7 +84,18 @@ type DownloadEventPayload = {
 
 type ShortcutEventPayload = {
   tabId: number;
+  subTabId: number;
   action: string;
+};
+
+type BrowserSubTab = {
+  subTabId: number;
+  openerSubTabId: number | null;
+  snapshot: BrowserStateSnapshot_Serialize | null;
+  pendingUrl: string | null;
+  error: string | null;
+  hasWebview: boolean;
+  savePrompt: { origin: string; username: string } | null;
 };
 
 function formatOriginHost(origin: string): string {
@@ -146,16 +177,29 @@ export function BrowserPane(props: {
   const native = isTauri();
   const occluded = createOverlayOccluded();
 
-  const [snapshot, setSnapshot] =
-    createSignal<BrowserStateSnapshot_Serialize | null>(null);
-  const [pendingUrl, setPendingUrl] = createSignal<string | null>(null);
-  const [error, setError] = createSignal<string | null>(null);
+  const initialSubTabId = 1;
+  let nextLocalSubTabId = 2;
+
+  const initialTab: BrowserSubTab = {
+    subTabId: initialSubTabId,
+    openerSubTabId: null,
+    snapshot: null,
+    pendingUrl: untrack(() => props.url) || null,
+    error: null,
+    hasWebview: false,
+    savePrompt: null,
+  };
+  let liveSubTabs: BrowserSubTab[] = [initialTab];
+  let liveActiveSubTabId = initialSubTabId;
+
+  const [subTabs, setSubTabs] = createSignal<BrowserSubTab[]>(liveSubTabs);
+  const [activeSubTabId, setActiveSubTabId] =
+    createSignal<number>(initialSubTabId);
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
   const [findResult, setFindResult] = createSignal<BrowserFindResult | null>(
     null,
   );
-  const [hasWebview, setHasWebview] = createSignal(false);
   const [credentialsOpen, setCredentialsOpen] = createSignal(false);
   const [dialogPreferSaved, setDialogPreferSaved] = createSignal(false);
   const [dialogDetectKind, setDialogDetectKind] = createSignal<
@@ -167,10 +211,6 @@ export function BrowserPane(props: {
   const [dismissedAutofillOrigin, setDismissedAutofillOrigin] = createSignal<
     string | null
   >(null);
-  const [savePrompt, setSavePrompt] = createSignal<{
-    origin: string;
-    username: string;
-  } | null>(null);
   const [downloads, setDownloads] = createSignal<DownloadEventPayload[]>([]);
   const [snapshotBackdrop, setSnapshotBackdrop] = createSignal<string | null>(
     null,
@@ -183,9 +223,32 @@ export function BrowserPane(props: {
       ruleCount: 0,
     });
 
-  const liveUrl = createMemo(
-    () => snapshot()?.url ?? pendingUrl() ?? props.url,
+  const activeSubTab = createMemo(
+    () =>
+      subTabs().find((tab) => tab.subTabId === activeSubTabId()) ??
+      subTabs()[0],
   );
+  const snapshot = createMemo(() => activeSubTab()?.snapshot ?? null);
+  const error = createMemo(() => activeSubTab()?.error ?? null);
+  const hasWebview = createMemo(() => activeSubTab()?.hasWebview ?? false);
+  const savePrompt = createMemo(() => activeSubTab()?.savePrompt ?? null);
+  const tabSummaries = createMemo(() =>
+    subTabs().map((tab) => ({
+      subTabId: tab.subTabId,
+      url: tab.snapshot?.url ?? tab.pendingUrl ?? "",
+      title: tab.snapshot?.title ?? "",
+      favicon: tab.snapshot?.favicon ?? null,
+      loading: tab.snapshot?.loading ?? false,
+    })),
+  );
+
+  const liveUrl = createMemo(() => {
+    const active = activeSubTab();
+    if (!active) return props.url;
+    if (active.snapshot) return active.snapshot.url;
+    if (active.pendingUrl !== null) return active.pendingUrl;
+    return active.subTabId === initialSubTabId ? props.url : "";
+  });
   const urlMeta = createMemo(() => parseUrlOriginHost(liveUrl()));
   const currentOrigin = createMemo(() => urlMeta().origin);
   const currentHost = createMemo(() => urlMeta().host);
@@ -204,7 +267,7 @@ export function BrowserPane(props: {
   const hasPasswordField = createMemo(
     () => snapshot()?.hasPasswordField ?? false,
   );
-  const hasTarget = createMemo(() => Boolean(liveUrl()));
+  const hasTarget = createMemo(() => Boolean(liveUrl()) || hasWebview());
   const artifactPath = createMemo(
     () => snapshot()?.artifactPath ?? fileUrlToPath(liveUrl()),
   );
@@ -250,30 +313,70 @@ export function BrowserPane(props: {
   let lastSyncedUrl = "";
   let lastSyncedTitle = "";
   let lastBoundsKey = "";
-  let openGeneration = 0;
+  const createdWebviews = new Set<number>();
+  const liveSubTabIds = new Set<number>([initialSubTabId]);
+  const openGenerationBySubTab = new Map<number, number>();
   let findGeneration = 0;
   let wasOccluded = false;
   let occludeGeneration = 0;
   let focusAddressInput: (() => void) | undefined;
 
+  function commitSubTabs(updater: (prev: BrowserSubTab[]) => BrowserSubTab[]) {
+    liveSubTabs = updater(liveSubTabs);
+    setSubTabs(liveSubTabs);
+  }
+
+  function commitActiveSubTabId(nextId: number) {
+    liveActiveSubTabId = nextId;
+    setActiveSubTabId(nextId);
+  }
+
+  function updateSubTab(
+    targetSubTabId: number,
+    updater: (tab: BrowserSubTab) => BrowserSubTab,
+  ) {
+    commitSubTabs((prev) =>
+      prev.map((tab) => (tab.subTabId === targetSubTabId ? updater(tab) : tab)),
+    );
+  }
+
+  function syncWorkspaceTabState(url: string, title: string | null) {
+    const resolvedTitle = title ?? "";
+    if (url !== lastSyncedUrl || resolvedTitle !== lastSyncedTitle) {
+      lastSyncedUrl = url;
+      lastSyncedTitle = resolvedTitle;
+      props.onStateChange(url, title);
+    }
+  }
+
   function applySnapshot(next: BrowserStateSnapshot_Serialize) {
-    setSnapshot(next);
-    setError(null);
-    if (next.url !== lastSyncedUrl || next.title !== lastSyncedTitle) {
-      lastSyncedUrl = next.url;
-      lastSyncedTitle = next.title;
-      props.onStateChange(next.url, next.title || null);
+    createdWebviews.add(next.subTabId);
+    updateSubTab(next.subTabId, (tab) => ({
+      ...tab,
+      snapshot: next,
+      error: null,
+      hasWebview: true,
+    }));
+    if (next.subTabId === liveActiveSubTabId) {
+      syncWorkspaceTabState(next.url, next.title || null);
     }
   }
 
   function applyZoom(nextZoom: number) {
-    if (!native || !untrack(hasWebview)) return;
+    const subId = liveActiveSubTabId;
+    if (!native || !createdWebviews.has(subId)) {
+      return;
+    }
     const target = Math.max(0.5, Math.min(3, Math.round(nextZoom * 100) / 100));
     void browserCommands
-      .browserSetZoom(props.tabId, target)
+      .browserSetZoom(props.tabId, subId, target)
       .then((applied) => {
         const value = applied ?? target;
-        setSnapshot((prev) => (prev ? { ...prev, zoom: value } : prev));
+        updateSubTab(subId, (tab) =>
+          tab.snapshot
+            ? { ...tab, snapshot: { ...tab.snapshot, zoom: value } }
+            : tab,
+        );
       })
       .catch(() => {});
   }
@@ -289,27 +392,45 @@ export function BrowserPane(props: {
     setCredentialsOpen(true);
   }
 
-  function syncBoundsNow(show: boolean) {
+  function hideSubTabWebview(targetSubTabId: number) {
+    if (!native || !createdWebviews.has(targetSubTabId)) return;
     const bounds = readElementBounds(viewport);
-    const effectiveShow =
-      show && (bounds.width ?? 0) >= 1 && (bounds.height ?? 0) >= 1;
-    const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height},${effectiveShow}`;
-    if (key === lastBoundsKey) return;
-    lastBoundsKey = key;
     void browserCommands
-      .browserSetBounds(props.tabId, bounds, effectiveShow)
+      .browserSetBounds(props.tabId, targetSubTabId, bounds, false)
       .catch(() => {});
   }
 
-  function syncBounds() {
-    if (!native || !untrack(hasWebview)) return;
+  function syncBoundsNow(show: boolean, subId = liveActiveSubTabId) {
+    const bounds = readElementBounds(viewport);
+    const effectiveShow =
+      show && (bounds.width ?? 0) >= 1 && (bounds.height ?? 0) >= 1;
+    const key = `${subId}:${bounds.x},${bounds.y},${bounds.width},${bounds.height},${effectiveShow}`;
+    if (key === lastBoundsKey) return;
+    lastBoundsKey = key;
+    void browserCommands
+      .browserSetBounds(props.tabId, subId, bounds, effectiveShow)
+      .catch(() => {});
+  }
+
+  function syncBounds(targetSubId?: number) {
+    const subId = targetSubId ?? liveActiveSubTabId;
+    if (!native || !createdWebviews.has(subId)) {
+      return;
+    }
     const isOccluded = untrack(effectiveOccluded);
-    const tabVisible = untrack(() => props.visible && hasTarget());
+    const targetTab = liveSubTabs.find((t) => t.subTabId === subId);
+    const tabHasTarget =
+      Boolean(
+        targetTab?.snapshot?.url ??
+          targetTab?.pendingUrl ??
+          (subId === initialSubTabId ? props.url : ""),
+      ) || createdWebviews.has(subId);
+    const tabVisible = untrack(() => props.visible) && tabHasTarget;
     if (isOccluded && !wasOccluded && tabVisible) {
       wasOccluded = true;
       const gen = ++occludeGeneration;
       const capture = browserCommands
-        .browserCaptureSnapshot(props.tabId)
+        .browserCaptureSnapshot(props.tabId, subId)
         .catch(() => null);
       const timeout = new Promise<null>((resolve) =>
         setTimeout(() => resolve(null), 120),
@@ -317,7 +438,7 @@ export function BrowserPane(props: {
       void Promise.race([capture, timeout]).then((dataUrl) => {
         if (gen !== occludeGeneration) return;
         if (dataUrl) setSnapshotBackdrop(dataUrl);
-        syncBoundsNow(false);
+        syncBoundsNow(false, subId);
       });
       return;
     }
@@ -326,43 +447,198 @@ export function BrowserPane(props: {
       ++occludeGeneration;
       setSnapshotBackdrop(null);
     }
-    syncBoundsNow(untrack(nativeVisible));
+    syncBoundsNow(tabVisible && !isOccluded, subId);
   }
 
-  async function openTarget(targetUrl: string) {
-    if (!targetUrl) return;
-    setError(null);
-    setPendingUrl(targetUrl);
-    lastSyncedUrl = targetUrl;
-    if (!native) {
-      props.onStateChange(targetUrl, null);
+  function resetFindBarUi() {
+    ++findGeneration;
+    setFindOpen(false);
+    setFindQuery("");
+    setFindResult(null);
+  }
+
+  function selectSubTab(nextId: number) {
+    const prevId = liveActiveSubTabId;
+    if (nextId === prevId) return;
+    const nextTab = liveSubTabs.find((t) => t.subTabId === nextId);
+    if (!nextTab) return;
+
+    if (untrack(findOpen)) {
+      closeFindBar();
+    } else {
+      resetFindBarUi();
+    }
+    hideSubTabWebview(prevId);
+    lastBoundsKey = "";
+    commitActiveSubTabId(nextId);
+
+    const nextUrl = nextTab.snapshot?.url ?? nextTab.pendingUrl ?? "";
+    const nextTitle = nextTab.snapshot?.title || null;
+    syncWorkspaceTabState(nextUrl, nextTitle);
+
+    if (nextTab.hasWebview || createdWebviews.has(nextId)) {
+      queueMicrotask(() => syncBounds(nextId));
+    } else if (!nextUrl) {
+      queueMicrotask(() => focusAddressInput?.());
+    }
+  }
+
+  function createNewSubTab() {
+    const prevId = liveActiveSubTabId;
+    const subTabId = nextLocalSubTabId++;
+    liveSubTabIds.add(subTabId);
+    hideSubTabWebview(prevId);
+    resetFindBarUi();
+    lastBoundsKey = "";
+    const blankTab: BrowserSubTab = {
+      subTabId,
+      openerSubTabId: prevId,
+      snapshot: null,
+      pendingUrl: null,
+      error: null,
+      hasWebview: false,
+      savePrompt: null,
+    };
+    commitSubTabs((prev) => [...prev, blankTab]);
+    commitActiveSubTabId(subTabId);
+    syncWorkspaceTabState("", "New Tab");
+    queueMicrotask(() => focusAddressInput?.());
+  }
+
+  function cycleSubTab(delta: -1 | 1) {
+    const list = liveSubTabs;
+    if (list.length <= 1) return;
+    const currentIdx = list.findIndex(
+      (tab) => tab.subTabId === liveActiveSubTabId,
+    );
+    const base = currentIdx >= 0 ? currentIdx : 0;
+    const nextIdx = (base + delta + list.length) % list.length;
+    const target = list[nextIdx];
+    if (target) selectSubTab(target.subTabId);
+  }
+
+  function closeSubTab(targetId: number, fromBackendClose = false) {
+    const list = liveSubTabs;
+    const idx = list.findIndex((tab) => tab.subTabId === targetId);
+    if (idx === -1) return;
+    const target = list[idx];
+    if (!target) return;
+
+    if (list.length <= 1) {
+      if (native) {
+        void commands
+          .workspaceClosePlan({ kind: "tab", tabId: props.tabId })
+          .then((plan) => commands.workspaceClose(plan))
+          .catch(() => {});
+      }
       return;
     }
-    const generation = ++openGeneration;
+
+    const hadWebview = target.hasWebview || createdWebviews.has(targetId);
+    liveSubTabIds.delete(targetId);
+    createdWebviews.delete(targetId);
+    if (native && !fromBackendClose && hadWebview) {
+      void browserCommands
+        .browserCloseSubtab(props.tabId, targetId)
+        .catch(() => {});
+    }
+
+    const nextList = list.filter((tab) => tab.subTabId !== targetId);
+    const wasActive = liveActiveSubTabId === targetId;
+
+    if (!wasActive) {
+      commitSubTabs(() => nextList);
+      return;
+    }
+
+    resetFindBarUi();
+    lastBoundsKey = "";
+    const openerStillOpen =
+      target.openerSubTabId !== null &&
+      nextList.some((tab) => tab.subTabId === target.openerSubTabId);
+    const fallbackTab =
+      nextList[idx] ?? nextList[Math.max(0, idx - 1)] ?? nextList[0];
+    const nextActiveId = openerStillOpen
+      ? (target.openerSubTabId as number)
+      : fallbackTab.subTabId;
+    const nextActive = nextList.find((tab) => tab.subTabId === nextActiveId);
+
+    commitSubTabs(() => nextList);
+    commitActiveSubTabId(nextActiveId);
+    if (nextActive) {
+      const nextUrl = nextActive.snapshot?.url ?? nextActive.pendingUrl ?? "";
+      const nextTitle = nextActive.snapshot?.title || null;
+      syncWorkspaceTabState(nextUrl, nextTitle);
+      if (nextActive.hasWebview || createdWebviews.has(nextActiveId)) {
+        queueMicrotask(() => syncBounds(nextActiveId));
+      } else if (!nextUrl) {
+        queueMicrotask(() => focusAddressInput?.());
+      }
+    }
+  }
+
+  async function openTarget(
+    targetUrl: string,
+    targetSubTabId = liveActiveSubTabId,
+  ) {
+    if (!targetUrl) return;
+    updateSubTab(targetSubTabId, (tab) => ({
+      ...tab,
+      pendingUrl: targetUrl,
+      error: null,
+    }));
+    if (targetSubTabId === liveActiveSubTabId) {
+      lastSyncedUrl = targetUrl;
+    }
+    if (!native) {
+      if (targetSubTabId === liveActiveSubTabId) {
+        props.onStateChange(targetUrl, null);
+      }
+      return;
+    }
+    const generation = (openGenerationBySubTab.get(targetSubTabId) ?? 0) + 1;
+    openGenerationBySubTab.set(targetSubTabId, generation);
     const bounds = readElementBounds(viewport);
-    const show = untrack(() => props.visible && !effectiveOccluded());
+    const isTargetActive = () => liveActiveSubTabId === targetSubTabId;
+    const show = untrack(
+      () => props.visible && !effectiveOccluded() && isTargetActive(),
+    );
     const localPath = fileUrlToPath(targetUrl);
     try {
       const next = localPath
         ? await browserCommands.browserOpenArtifact(
             props.tabId,
+            targetSubTabId,
             localPath,
             bounds,
             show,
           )
         : await browserCommands.browserNavigate(
             props.tabId,
+            targetSubTabId,
             targetUrl,
             bounds,
             show,
           );
-      if (generation !== openGeneration) return;
-      setHasWebview(true);
+      const stillOpen = liveSubTabIds.has(targetSubTabId);
+      if (
+        openGenerationBySubTab.get(targetSubTabId) !== generation ||
+        !stillOpen
+      ) {
+        return;
+      }
       applySnapshot(next);
-      syncBounds();
+      if (isTargetActive()) {
+        syncBounds(targetSubTabId);
+      } else {
+        hideSubTabWebview(targetSubTabId);
+      }
     } catch (reason) {
-      if (generation !== openGeneration) return;
-      setError(String(reason));
+      if (openGenerationBySubTab.get(targetSubTabId) !== generation) return;
+      updateSubTab(targetSubTabId, (tab) => ({
+        ...tab,
+        error: String(reason),
+      }));
     }
   }
 
@@ -376,25 +652,24 @@ export function BrowserPane(props: {
   }
 
   function closeFindBar() {
-    ++findGeneration;
-    setFindOpen(false);
-    setFindQuery("");
-    setFindResult(null);
-    if (native && untrack(hasWebview)) {
-      void browserCommands.browserFindClear(props.tabId).catch(() => {});
+    const subId = liveActiveSubTabId;
+    resetFindBarUi();
+    if (native && createdWebviews.has(subId)) {
+      void browserCommands.browserFindClear(props.tabId, subId).catch(() => {});
     }
   }
 
   function runFind(query: string, forward: boolean) {
-    if (!native || !untrack(hasWebview)) return;
+    const subId = liveActiveSubTabId;
+    if (!native || !createdWebviews.has(subId)) return;
     const gen = ++findGeneration;
     if (!query) {
       setFindResult(null);
-      void browserCommands.browserFindClear(props.tabId).catch(() => {});
+      void browserCommands.browserFindClear(props.tabId, subId).catch(() => {});
       return;
     }
     void browserCommands
-      .browserFind(props.tabId, query, forward, false)
+      .browserFind(props.tabId, subId, query, forward, false)
       .then((res) => {
         if (gen !== findGeneration) return;
         setFindResult(res);
@@ -403,21 +678,31 @@ export function BrowserPane(props: {
   }
 
   function handleShortcut(action: string) {
+    const subId = liveActiveSubTabId;
     switch (action) {
       case "focusAddress":
         focusAddressInput?.();
         break;
+      case "newSubTab":
+        createNewSubTab();
+        break;
+      case "prevSubTab":
+        cycleSubTab(-1);
+        break;
+      case "nextSubTab":
+        cycleSubTab(1);
+        break;
       case "reload":
-        void browserCommands.browserReload(props.tabId).catch(() => {});
+        void browserCommands.browserReload(props.tabId, subId).catch(() => {});
         break;
       case "find":
         openFindBar();
         break;
       case "back":
-        void browserCommands.browserBack(props.tabId).catch(() => {});
+        void browserCommands.browserBack(props.tabId, subId).catch(() => {});
         break;
       case "forward":
-        void browserCommands.browserForward(props.tabId).catch(() => {});
+        void browserCommands.browserForward(props.tabId, subId).catch(() => {});
         break;
       case "zoomIn":
         applyZoom(untrack(zoom) + 0.1);
@@ -429,10 +714,7 @@ export function BrowserPane(props: {
         applyZoom(1);
         break;
       case "closeTab":
-        void commands
-          .workspaceClosePlan({ kind: "tab", tabId: props.tabId })
-          .then((plan) => commands.workspaceClose(plan))
-          .catch(() => {});
+        closeSubTab(subId);
         break;
       default:
         break;
@@ -451,8 +733,10 @@ export function BrowserPane(props: {
         },
         clearQuery: () => {
           setFindQuery("");
-          if (native && untrack(hasWebview)) {
-            void browserCommands.browserFindClear(props.tabId).catch(() => {});
+          if (native && createdWebviews.has(liveActiveSubTabId)) {
+            void browserCommands
+              .browserFindClear(props.tabId, liveActiveSubTabId)
+              .catch(() => {});
           }
         },
         findNext: (query) => runFind(query, true),
@@ -476,6 +760,8 @@ export function BrowserPane(props: {
       })
       .catch(() => {});
     let stopStateListener: (() => void) | undefined;
+    let stopSubTabOpenedListener: (() => void) | undefined;
+    let stopSubTabClosedListener: (() => void) | undefined;
     let stopShortcutListener: (() => void) | undefined;
     let stopSaveLoginListener: (() => void) | undefined;
     let stopDownloadListener: (() => void) | undefined;
@@ -484,13 +770,85 @@ export function BrowserPane(props: {
       BROWSER_STATE_EVENT,
       ({ payload }) => {
         if (disposed || payload.tabId !== props.tabId) return;
-        setHasWebview(true);
+        const exists =
+          liveSubTabIds.has(payload.subTabId) ||
+          untrack(subTabs).some((tab) => tab.subTabId === payload.subTabId);
+        if (!exists) return;
         applySnapshot(payload);
       },
     )
       .then((unlisten) => {
         if (disposed) unlisten();
         else stopStateListener = unlisten;
+      })
+      .catch(() => {});
+
+    void listen<SubTabOpenedPayload>(
+      BROWSER_SUBTAB_OPENED_EVENT,
+      ({ payload }) => {
+        if (disposed || payload.tabId !== props.tabId) return;
+        if (liveSubTabs.some((tab) => tab.subTabId === payload.subTabId)) {
+          selectSubTab(payload.subTabId);
+          return;
+        }
+        const prevActiveId = liveActiveSubTabId;
+        hideSubTabWebview(prevActiveId);
+        resetFindBarUi();
+        lastBoundsKey = "";
+
+        if (payload.nativeAttached) {
+          createdWebviews.add(payload.subTabId);
+        }
+        liveSubTabIds.add(payload.subTabId);
+        const newTab: BrowserSubTab = {
+          subTabId: payload.subTabId,
+          openerSubTabId: payload.openerSubTabId,
+          snapshot: payload.snapshot,
+          pendingUrl: payload.url || null,
+          error: null,
+          hasWebview: payload.nativeAttached,
+          savePrompt: null,
+        };
+        commitSubTabs((prev) => {
+          const openerIdx = prev.findIndex(
+            (t) => t.subTabId === payload.openerSubTabId,
+          );
+          if (openerIdx === -1) return [...prev, newTab];
+          const copy = prev.slice();
+          copy.splice(openerIdx + 1, 0, newTab);
+          return copy;
+        });
+        commitActiveSubTabId(payload.subTabId);
+
+        const nextUrl = payload.snapshot?.url ?? payload.url ?? "";
+        const nextTitle = payload.snapshot?.title ?? (payload.title || null);
+        syncWorkspaceTabState(nextUrl, nextTitle);
+
+        if (payload.nativeAttached) {
+          queueMicrotask(() => syncBounds(payload.subTabId));
+        } else if (payload.url) {
+          void openTarget(payload.url, payload.subTabId);
+        } else {
+          queueMicrotask(() => focusAddressInput?.());
+        }
+      },
+    )
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stopSubTabOpenedListener = unlisten;
+      })
+      .catch(() => {});
+
+    void listen<SubTabClosedPayload>(
+      BROWSER_SUBTAB_CLOSED_EVENT,
+      ({ payload }) => {
+        if (disposed || payload.tabId !== props.tabId) return;
+        closeSubTab(payload.subTabId, true);
+      },
+    )
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stopSubTabClosedListener = unlisten;
       })
       .catch(() => {});
 
@@ -508,7 +866,10 @@ export function BrowserPane(props: {
       BROWSER_SAVE_LOGIN_EVENT,
       ({ payload }) => {
         if (disposed || payload.tabId !== props.tabId) return;
-        setSavePrompt({ origin: payload.origin, username: payload.username });
+        updateSubTab(payload.subTabId, (tab) => ({
+          ...tab,
+          savePrompt: { origin: payload.origin, username: payload.username },
+        }));
       },
     )
       .then((unlisten) => {
@@ -568,6 +929,8 @@ export function BrowserPane(props: {
       disposed = true;
       ++occludeGeneration;
       stopStateListener?.();
+      stopSubTabOpenedListener?.();
+      stopSubTabClosedListener?.();
       stopShortcutListener?.();
       stopSaveLoginListener?.();
       stopDownloadListener?.();
@@ -576,7 +939,10 @@ export function BrowserPane(props: {
       window.removeEventListener("resize", scheduleSync);
       window.removeEventListener("transitionend", scheduleSync, true);
       if (rafId !== null) cancelAnimationFrame(rafId);
-      if (untrack(hasWebview)) {
+      if (
+        createdWebviews.size > 0 ||
+        untrack(subTabs).some((tab) => tab.hasWebview)
+      ) {
         void browserCommands.browserClose(props.tabId).catch(() => {});
       }
     };
@@ -586,7 +952,7 @@ export function BrowserPane(props: {
     () => props.url,
     (nextUrl) => {
       if (!nextUrl || nextUrl === lastSyncedUrl) return;
-      void openTarget(nextUrl);
+      void openTarget(nextUrl, liveActiveSubTabId);
     },
   );
 
@@ -608,6 +974,7 @@ export function BrowserPane(props: {
     () =>
       [
         nativeVisible(),
+        activeSubTabId(),
         findOpen(),
         showGoogleAuthBanner(),
         showAutofillBanner(),
@@ -615,7 +982,7 @@ export function BrowserPane(props: {
         downloads().length > 0,
       ] as const,
     () => {
-      queueMicrotask(syncBounds);
+      queueMicrotask(() => syncBounds());
     },
   );
 
@@ -631,15 +998,18 @@ export function BrowserPane(props: {
   );
 
   createEffect(
-    () => artifactPath(),
-    (path) => {
-      if (!native || !path) return;
+    () =>
+      artifactPath() ? { path: artifactPath(), subId: activeSubTabId() } : null,
+    (entry) => {
+      if (!native || !entry?.path) return;
       return watchPreviewFile(
-        path,
+        entry.path,
         untrack(() => props.workspace),
         () => {},
         () => {
-          void browserCommands.browserReload(props.tabId).catch(() => {});
+          void browserCommands
+            .browserReload(props.tabId, entry.subId)
+            .catch(() => {});
         },
       );
     },
@@ -653,8 +1023,16 @@ export function BrowserPane(props: {
         "pointer-events": props.visible ? "auto" : "none",
       }}
     >
+      <BrowserTabStrip
+        tabs={tabSummaries()}
+        activeSubTabId={activeSubTabId()}
+        onSelect={(subTabId) => selectSubTab(subTabId)}
+        onClose={(subTabId) => closeSubTab(subTabId)}
+        onNewTab={() => createNewSubTab()}
+      />
       <BrowserAddressBar
         tabId={props.tabId}
+        subTabId={activeSubTabId()}
         native={native}
         visible={props.visible}
         url={liveUrl()}
@@ -671,34 +1049,50 @@ export function BrowserPane(props: {
         adblockSitePaused={adblockStatus().sitePaused}
         adblockSiteHost={adblockStatus().siteHost}
         adblockRuleCount={adblockStatus().ruleCount}
-        onNavigate={(nextUrl) => void openTarget(nextUrl)}
+        onNavigate={(nextUrl) =>
+          void openTarget(nextUrl, untrack(activeSubTabId))
+        }
         onBack={() =>
-          void browserCommands.browserBack(props.tabId).catch(() => {})
+          void browserCommands
+            .browserBack(props.tabId, untrack(activeSubTabId))
+            .catch(() => {})
         }
         onForward={() =>
-          void browserCommands.browserForward(props.tabId).catch(() => {})
+          void browserCommands
+            .browserForward(props.tabId, untrack(activeSubTabId))
+            .catch(() => {})
         }
         onReload={() =>
-          void browserCommands.browserReload(props.tabId).catch(() => {})
+          void browserCommands
+            .browserReload(props.tabId, untrack(activeSubTabId))
+            .catch(() => {})
         }
         onStop={() =>
-          void browserCommands.browserStop(props.tabId).catch(() => {})
+          void browserCommands
+            .browserStop(props.tabId, untrack(activeSubTabId))
+            .catch(() => {})
         }
         onToggleFind={() => (findOpen() ? closeFindBar() : openFindBar())}
         onResetZoom={() => applyZoom(1)}
         onRegisterAddressFocus={(fn) => {
           focusAddressInput = fn;
         }}
-        onToggleDevtools={() =>
+        onToggleDevtools={() => {
+          const subId = untrack(activeSubTabId);
           void browserCommands
-            .browserToggleDevtools(props.tabId)
+            .browserToggleDevtools(props.tabId, subId)
             .then((open) => {
-              setSnapshot((prev) =>
-                prev ? { ...prev, devtoolsOpen: open } : prev,
+              updateSubTab(subId, (tab) =>
+                tab.snapshot
+                  ? {
+                      ...tab,
+                      snapshot: { ...tab.snapshot, devtoolsOpen: open },
+                    }
+                  : tab,
               );
             })
-            .catch(() => {})
-        }
+            .catch(() => {});
+        }}
         onOpenCredentials={() => openCredentials()}
         onSwitchTab={(targetTabId) =>
           void commands
@@ -706,18 +1100,22 @@ export function BrowserPane(props: {
             .catch(() => {})
         }
         onToggleAdblock={() => {
+          const subId = untrack(activeSubTabId);
           const next = !adblockStatus().enabled;
           void browserCommands
             .browserAdblockSetEnabled(next, liveUrl() || null)
             .then((status) => {
               setAdblockStatus(status);
               if (hasWebview()) {
-                void browserCommands.browserReload(props.tabId).catch(() => {});
+                void browserCommands
+                  .browserReload(props.tabId, subId)
+                  .catch(() => {});
               }
             })
             .catch(() => {});
         }}
         onToggleAdblockSite={() => {
+          const subId = untrack(activeSubTabId);
           const current = liveUrl();
           if (!current) return;
           void browserCommands
@@ -725,12 +1123,15 @@ export function BrowserPane(props: {
             .then((status) => {
               setAdblockStatus(status);
               if (hasWebview()) {
-                void browserCommands.browserReload(props.tabId).catch(() => {});
+                void browserCommands
+                  .browserReload(props.tabId, subId)
+                  .catch(() => {});
               }
             })
             .catch(() => {});
         }}
         onClearSiteData={(clearAll) => {
+          const subId = untrack(activeSubTabId);
           const current = liveUrl();
           void browserCommands
             .browserClearSiteData(clearAll ? null : current || null, clearAll)
@@ -741,9 +1142,12 @@ export function BrowserPane(props: {
                 void openTarget(
                   resolveGoogleContinueUrl(current) ??
                     "https://accounts.google.com/",
+                  subId,
                 );
               } else {
-                void browserCommands.browserReload(props.tabId).catch(() => {});
+                void browserCommands
+                  .browserReload(props.tabId, subId)
+                  .catch(() => {});
               }
             })
             .catch(() => {});
@@ -835,6 +1239,7 @@ export function BrowserPane(props: {
               size="sm"
               class="h-6 px-2 text-[11px]"
               onClick={() => {
+                const subId = untrack(activeSubTabId);
                 const current = liveUrl();
                 void browserCommands
                   .browserClearSiteData(current, false)
@@ -843,6 +1248,7 @@ export function BrowserPane(props: {
                     void openTarget(
                       resolveGoogleContinueUrl(current) ??
                         "https://accounts.google.com/",
+                      subId,
                     );
                   })
                   .catch(() => {});
@@ -910,10 +1316,11 @@ export function BrowserPane(props: {
               size="sm"
               class="h-6 px-2 text-[11px]"
               onClick={() => {
+                const subId = untrack(activeSubTabId);
                 const login = matchingLogins()[0];
                 if (!login) return;
                 void browserCommands
-                  .browserFillLogin(props.tabId, login.id)
+                  .browserFillLogin(props.tabId, subId, login.id)
                   .then(() => setDismissedAutofillOrigin(currentOrigin()))
                   .catch(() => {});
               }}
@@ -974,11 +1381,15 @@ export function BrowserPane(props: {
                 size="sm"
                 class="h-6 px-2.5 text-[11px]"
                 onClick={() => {
+                  const subId = untrack(activeSubTabId);
                   void browserCommands
-                    .browserConfirmSaveLogin(props.tabId)
+                    .browserConfirmSaveLogin(props.tabId, subId)
                     .then(() => {
                       refreshSavedLogins();
-                      setSavePrompt(null);
+                      updateSubTab(subId, (tab) => ({
+                        ...tab,
+                        savePrompt: null,
+                      }));
                     })
                     .catch(() => {});
                 }}
@@ -991,9 +1402,15 @@ export function BrowserPane(props: {
                 variant="ghost"
                 class="h-6 px-2 text-[11px]"
                 onClick={() => {
+                  const subId = untrack(activeSubTabId);
                   void browserCommands
-                    .browserDismissSaveLogin(props.tabId)
-                    .finally(() => setSavePrompt(null));
+                    .browserDismissSaveLogin(props.tabId, subId)
+                    .finally(() =>
+                      updateSubTab(subId, (tab) => ({
+                        ...tab,
+                        savePrompt: null,
+                      })),
+                    );
                 }}
               >
                 Not now
@@ -1106,6 +1523,7 @@ export function BrowserPane(props: {
         <Loading>
           <BrowserCredentialsDialog
             tabId={props.tabId}
+            subTabId={activeSubTabId()}
             currentOrigin={currentOrigin()}
             preferSavedTab={dialogPreferSaved()}
             initialDetectKind={dialogDetectKind()}
@@ -1115,6 +1533,7 @@ export function BrowserPane(props: {
             onImported={(notice) => {
               refreshSavedLogins();
               const host = currentHost();
+              const subId = untrack(activeSubTabId);
               if (notice.importedCookies > 0 && hasWebview()) {
                 const hasGoogleCookies = notice.domains.some(
                   (dom) =>
@@ -1131,7 +1550,7 @@ export function BrowserPane(props: {
                   const dest =
                     resolveGoogleContinueUrl(liveUrl()) ??
                     "https://www.google.com/";
-                  void openTarget(dest);
+                  void openTarget(dest, subId);
                 } else if (
                   host &&
                   notice.domains.some(
@@ -1141,7 +1560,7 @@ export function BrowserPane(props: {
                   )
                 ) {
                   void browserCommands
-                    .browserReload(props.tabId)
+                    .browserReload(props.tabId, subId)
                     .catch(() => {});
                 }
               }

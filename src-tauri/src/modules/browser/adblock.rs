@@ -8,7 +8,6 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, State, Url, Webview};
-use terax_state::workspace::TabId;
 
 const ADBLOCK_LIST_ID: &str = "terux-adblock-v1";
 
@@ -71,6 +70,8 @@ const YOUTUBE_COSMETIC_SELECTOR: &str = "ytd-ad-slot-renderer, ytd-promoted-spar
 /// when paused via `sessionStorage.__terux_ab = "0"`.
 pub const YOUTUBE_ADBLOCK_SCRIPT: &str = r#"/*terux-yt-adblock*/
 (function(){
+  if (window.__teruxYtAbInstalled) return;
+  window.__teruxYtAbInstalled = true;
   if (!/(^|\.)youtube\.com$|^youtu\.be$/i.test(location.hostname)) return;
   try {
     if (window.sessionStorage && window.sessionStorage.getItem("__terux_ab") === "0") return;
@@ -204,26 +205,26 @@ pub struct BrowserAdblockStatus {
     pub rule_count: u32,
 }
 
-/// Manages persisted ad-blocker settings and per-tab YouTube script attachment.
+/// Manages persisted ad-blocker settings and per-sub-tab YouTube script attachment.
 #[derive(Default)]
 pub struct BrowserAdblockState {
     config: Mutex<Option<AdblockConfig>>,
-    yt_script_tabs: Mutex<HashSet<TabId>>,
+    yt_script_subtabs: Mutex<HashSet<super::SubTabKey>>,
 }
 
 impl BrowserAdblockState {
-    pub fn mark_yt_script_attached(&self, tab_id: TabId) {
-        self.yt_script_tabs
+    pub fn mark_yt_script_attached(&self, key: super::SubTabKey) {
+        self.yt_script_subtabs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tab_id);
+            .insert(key);
     }
 
-    pub fn on_tab_closed(&self, tab_id: TabId) {
-        self.yt_script_tabs
+    pub fn on_subtab_closed(&self, key: super::SubTabKey) {
+        self.yt_script_subtabs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&tab_id);
+            .remove(&key);
     }
 }
 
@@ -467,139 +468,20 @@ pub fn status_for_config(cfg: &AdblockConfig, url: Option<&str>) -> BrowserAdblo
     }
 }
 
-/// Update `sessionStorage.__terux_ab` for YouTube runtime script gating.
-pub fn sync_page_flag(child: &Webview, active: bool) {
+/// Update `sessionStorage.__terux_ab` for YouTube runtime script gating on one sub-tab.
+pub fn sync_page_flag_for_subtab(app: &AppHandle, key: super::SubTabKey, active: bool) {
     let script = if active {
         "try{if(window.sessionStorage)window.sessionStorage.removeItem('__terux_ab');}catch(_){}"
     } else {
         "try{if(window.sessionStorage)window.sessionStorage.setItem('__terux_ab','0');}catch(_){}"
     };
-    let _ = child.eval(script);
+    super::platform::eval_js_fire_and_forget(app, key, script);
 }
 
-#[cfg(target_os = "macos")]
-mod imp {
-    use std::panic::AssertUnwindSafe;
-    use std::ptr::NonNull;
-
-    use block2::RcBlock;
-    use objc2::rc::{Allocated, Retained};
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::{msg_send, sel};
-    use objc2_foundation::NSString;
-    use tauri::Webview;
-
-    use super::{ADBLOCK_LIST_ID, BrowserAdblockState, YOUTUBE_ADBLOCK_SCRIPT};
-    use terax_state::workspace::TabId;
-
-    pub fn apply_webkit_rules(
-        child: &Webview,
-        tab_id: TabId,
-        state: &BrowserAdblockState,
-        enabled: bool,
-        rules_json: String,
-    ) {
-        let should_attach_script = enabled
-            && state
-                .yt_script_tabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(tab_id);
-
-        let _ = child.with_webview(move |platform| {
-            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-                let wk = &*platform.inner().cast::<AnyObject>();
-                let config: *mut AnyObject = msg_send![wk, configuration];
-                let Some(config_ref) =
-                    NonNull::new(config).and_then(|p| Retained::retain(p.as_ptr()))
-                else {
-                    return;
-                };
-                let ucc: *mut AnyObject = msg_send![&*config_ref, userContentController];
-                let Some(ucc_ref) =
-                    NonNull::new(ucc).and_then(|p| Retained::retain(p.as_ptr()))
-                else {
-                    return;
-                };
-
-                // Only removes WKContentRuleList instances; preserves wry's internal user scripts.
-                let _: () = msg_send![&*ucc_ref, removeAllContentRuleLists];
-
-                if !enabled {
-                    return;
-                }
-
-                if should_attach_script {
-                    if let Some(script_cls) = AnyClass::get(c"WKUserScript") {
-                        let ns_src = NSString::from_str(YOUTUBE_ADBLOCK_SCRIPT);
-                        let alloc: Allocated<AnyObject> = msg_send![script_cls, alloc];
-                        let script: Retained<AnyObject> = msg_send![
-                            alloc,
-                            initWithSource: &*ns_src,
-                            injectionTime: 0_isize,
-                            forMainFrameOnly: true
-                        ];
-                        let _: () = msg_send![&*ucc_ref, addUserScript: &*script];
-                    }
-                }
-
-                let Some(store_cls) = AnyClass::get(c"WKContentRuleListStore") else {
-                    return;
-                };
-                let responds: bool = msg_send![store_cls, respondsToSelector: sel!(defaultStore)];
-                if !responds {
-                    return;
-                }
-                let store: *mut AnyObject = msg_send![store_cls, defaultStore];
-                let Some(store_ref) =
-                    NonNull::new(store).and_then(|p| Retained::retain(p.as_ptr()))
-                else {
-                    return;
-                };
-
-                let ns_id = NSString::from_str(ADBLOCK_LIST_ID);
-                let ns_rules = NSString::from_str(&rules_json);
-                let block_ucc = ucc_ref.clone();
-                let block = RcBlock::new(move |rule_list: *mut AnyObject, _err: *mut AnyObject| {
-                    if !rule_list.is_null() {
-                        let _ = objc2::exception::catch(AssertUnwindSafe(|| {
-                            let _: () = msg_send![&*block_ucc, addContentRuleList: rule_list];
-                        }));
-                    }
-                });
-                let _: () = msg_send![
-                    &*store_ref,
-                    compileContentRuleListForIdentifier: &*ns_id,
-                    encodedContentRuleList: &*ns_rules,
-                    completionHandler: &*block
-                ];
-            }));
-        });
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use tauri::Webview;
-    use terax_state::workspace::TabId;
-
-    use super::BrowserAdblockState;
-
-    pub fn apply_webkit_rules(
-        _child: &Webview,
-        _tab_id: TabId,
-        _state: &BrowserAdblockState,
-        _enabled: bool,
-        _rules_json: String,
-    ) {
-    }
-}
-
-/// Apply current ad-blocker rules and YouTube script flag to one browser child webview.
-pub fn apply_to_webview(
+/// Apply current ad-blocker rules and YouTube script flag to one browser sub-tab.
+pub fn apply_to_subtab(
     app: &AppHandle,
-    child: &Webview,
-    tab_id: TabId,
+    key: super::SubTabKey,
     state: &BrowserAdblockState,
     current_url: Option<&str>,
 ) {
@@ -611,9 +493,22 @@ pub fn apply_to_webview(
     } else {
         true
     };
-    sync_page_flag(child, active_for_site);
+    sync_page_flag_for_subtab(app, key, active_for_site);
+    let should_attach_script = cfg.enabled
+        && state
+            .yt_script_subtabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
     let (rules_json, _) = content_blocker_rules_json(&cfg.allowlisted_hosts);
-    imp::apply_webkit_rules(child, tab_id, state, cfg.enabled, rules_json);
+    super::platform::apply_webkit_content_blocker(
+        app,
+        key,
+        ADBLOCK_LIST_ID,
+        cfg.enabled,
+        should_attach_script.then_some(YOUTUBE_ADBLOCK_SCRIPT),
+        rules_json,
+    );
 }
 
 fn apply_to_all_tabs(
@@ -622,15 +517,12 @@ fn apply_to_all_tabs(
     adblock_state: &BrowserAdblockState,
 ) {
     for snap in browser_state.list() {
-        if let Some(child) = app.get_webview(&super::webview_label(snap.tab_id)) {
-            apply_to_webview(
-                app,
-                &child,
-                snap.tab_id,
-                adblock_state,
-                Some(snap.url.as_str()),
-            );
-        }
+        apply_to_subtab(
+            app,
+            (snap.tab_id, snap.sub_tab_id),
+            adblock_state,
+            Some(snap.url.as_str()),
+        );
     }
 }
 

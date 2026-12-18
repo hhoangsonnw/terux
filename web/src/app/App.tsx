@@ -92,7 +92,6 @@ import {
   Message01Icon,
 } from "@hugeicons/core-free-icons";
 import { isTauri } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
 import {
   createEffect,
@@ -813,23 +812,7 @@ export function App(props: {
       openNewWindow();
     };
     window.addEventListener("keydown", onKeyDown, true);
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    if (native) {
-      void listen<{ url: string }>("terax:browser-new-tab", ({ payload }) => {
-        if (!disposed && payload.url) {
-          open({ kind: "browser", url: payload.url });
-        }
-      })
-        .then((stop) => {
-          if (disposed) stop();
-          else unlisten = stop;
-        })
-        .catch(() => {});
-    }
     return () => {
-      disposed = true;
-      unlisten?.();
       window.removeEventListener("keydown", onKeyDown, true);
     };
   });

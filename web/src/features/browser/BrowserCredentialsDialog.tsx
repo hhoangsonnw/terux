@@ -43,6 +43,7 @@ function formatSavedHost(origin: string): string {
 
 export function BrowserCredentialsDialog(props: {
   tabId: number;
+  subTabId: number;
   currentOrigin: string | null;
   preferSavedTab?: boolean;
   initialDetectKind?: DetectKind;
@@ -356,7 +357,11 @@ export function BrowserCredentialsDialog(props: {
     if (fillingId()) return;
     setFillingId(login.id);
     try {
-      await browserCommands.browserFillLogin(props.tabId, login.id);
+      await browserCommands.browserFillLogin(
+        props.tabId,
+        props.subTabId,
+        login.id,
+      );
       if (disposed) return;
       toast.success(`Filled credentials for ${formatSavedHost(login.origin)}`);
       props.onClose();

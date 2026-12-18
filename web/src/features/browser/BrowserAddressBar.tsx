@@ -80,6 +80,7 @@ function kindBadge(kind: string): string {
 
 export function BrowserAddressBar(props: {
   tabId: number;
+  subTabId?: number;
   native: boolean;
   url: string;
   visible: boolean;
@@ -113,7 +114,10 @@ export function BrowserAddressBar(props: {
 }) {
   let input!: HTMLInputElement;
   const listboxId = createUniqueId();
-  const [draft, setDraft] = createSignal(() => props.url);
+  const [draft, setDraft] = createSignal(() => {
+    void props.subTabId;
+    return props.url;
+  });
   const [notice, setNotice] = createSignal<string | null>(null);
   const [checkingPort, setCheckingPort] = createSignal<number | null>(null);
   const [faviconFailedUrl, setFaviconFailedUrl] = createSignal<string | null>(

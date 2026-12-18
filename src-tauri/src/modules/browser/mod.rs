@@ -9,10 +9,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder};
+use tauri::webview::{
+    DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionResponse, WebviewBuilder,
+};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Runtime, State, Webview,
     WebviewUrl,
@@ -20,14 +22,22 @@ use tauri::{
 use terax_state::workspace::TabId;
 
 use crate::modules::workspace::WorkspaceRegistry;
-use policy::{ValidatedTarget, default_favicon_url, validate_artifact_path, validate_target};
+use policy::{
+    PopupOpenDisposition, ValidatedTarget, classify_new_window_request, default_favicon_url,
+    validate_artifact_path, validate_target,
+};
 
+pub type SubTabId = u32;
+pub type SubTabKey = (TabId, SubTabId);
+
+pub const FIRST_POPUP_SUB_TAB_ID: SubTabId = 1_000_000;
 pub const BROWSER_STATE_EVENT: &str = "terax:browser-state";
-pub const BROWSER_NEW_TAB_EVENT: &str = "terax:browser-new-tab";
+pub const BROWSER_SUBTAB_OPENED_EVENT: &str = "terax:browser-subtab-opened";
+pub const BROWSER_SUBTAB_CLOSED_EVENT: &str = "terax:browser-subtab-closed";
 pub const BROWSER_DOWNLOAD_EVENT: &str = "terax:browser-download";
 
-pub fn webview_label(tab_id: TabId) -> String {
-    format!("browser-{tab_id}")
+pub fn webview_label(tab_id: TabId, sub_tab_id: SubTabId) -> String {
+    format!("browser-{tab_id}-{sub_tab_id}")
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, specta::Type)]
@@ -69,6 +79,7 @@ impl BrowserBounds {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserStateSnapshot {
     pub tab_id: TabId,
+    pub sub_tab_id: SubTabId,
     pub url: String,
     pub title: String,
     pub favicon: Option<String>,
@@ -83,8 +94,21 @@ pub struct BrowserStateSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BrowserNewTabEvent {
-    url: String,
+pub struct BrowserSubTabOpenedEvent {
+    pub tab_id: TabId,
+    pub sub_tab_id: SubTabId,
+    pub opener_sub_tab_id: SubTabId,
+    pub url: String,
+    pub title: String,
+    pub native_attached: bool,
+    pub snapshot: Option<BrowserStateSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSubTabClosedEvent {
+    pub tab_id: TabId,
+    pub sub_tab_id: SubTabId,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +116,7 @@ struct BrowserNewTabEvent {
 pub struct BrowserDownloadEvent {
     pub id: String,
     pub tab_id: TabId,
+    pub sub_tab_id: SubTabId,
     pub filename: String,
     pub path: String,
     pub status: String,
@@ -111,7 +136,7 @@ struct DownloadRecord {
 
 #[derive(Default)]
 pub struct BrowserDownloadsState {
-    active: Mutex<HashMap<(TabId, String), DownloadRecord>>,
+    active: Mutex<HashMap<(SubTabKey, String), DownloadRecord>>,
     seq: AtomicU64,
 }
 
@@ -293,7 +318,12 @@ fn default_downloads_dir() -> PathBuf {
 }
 
 impl BrowserDownloadsState {
-    fn begin_download(&self, tab_id: TabId, url: &tauri::Url, destination: &mut PathBuf) -> BrowserDownloadEvent {
+    fn begin_download(
+        &self,
+        key: SubTabKey,
+        url: &tauri::Url,
+        destination: &mut PathBuf,
+    ) -> BrowserDownloadEvent {
         let suggested = destination
             .file_name()
             .and_then(|n| n.to_str())
@@ -323,11 +353,12 @@ impl BrowserDownloadsState {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((tab_id, url.to_string()), record);
+            .insert((key, url.to_string()), record);
 
         BrowserDownloadEvent {
             id,
-            tab_id,
+            tab_id: key.0,
+            sub_tab_id: key.1,
             filename,
             path: target.to_string_lossy().into_owned(),
             status: "downloading".to_string(),
@@ -336,7 +367,7 @@ impl BrowserDownloadsState {
 
     fn finish_download(
         &self,
-        tab_id: TabId,
+        key: SubTabKey,
         url: &tauri::Url,
         reported_path: Option<PathBuf>,
         success: bool,
@@ -345,7 +376,7 @@ impl BrowserDownloadsState {
             .active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(tab_id, url.to_string()));
+            .remove(&(key, url.to_string()));
         let (id, filename, path) = match existing {
             Some(rec) => (
                 rec.id,
@@ -369,7 +400,8 @@ impl BrowserDownloadsState {
         };
         BrowserDownloadEvent {
             id,
-            tab_id,
+            tab_id: key.0,
+            sub_tab_id: key.1,
             filename,
             path,
             status: if success {
@@ -382,20 +414,81 @@ impl BrowserDownloadsState {
 }
 
 #[derive(Debug, Clone)]
-struct BrowserEntry {
-    snapshot: BrowserStateSnapshot,
+pub(crate) struct BrowserEntry {
+    pub(crate) snapshot: BrowserStateSnapshot,
     artifact_read_root: Option<PathBuf>,
 }
 
-#[derive(Default)]
 pub struct BrowserState {
-    entries: Mutex<HashMap<TabId, BrowserEntry>>,
+    entries: Mutex<HashMap<SubTabKey, BrowserEntry>>,
+    next_popup_sub_tab_id: AtomicU32,
+}
+
+impl Default for BrowserState {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            next_popup_sub_tab_id: AtomicU32::new(FIRST_POPUP_SUB_TAB_ID),
+        }
+    }
 }
 
 impl BrowserState {
+    pub fn alloc_popup_sub_tab_id(&self) -> SubTabId {
+        self.next_popup_sub_tab_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn upsert_popup_initial(
+        &self,
+        key: SubTabKey,
+        raw_url: &str,
+        initial_zoom: f64,
+    ) -> BrowserStateSnapshot {
+        let (url, title, favicon) = match tauri::Url::parse(raw_url.trim()) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                let title = parsed
+                    .host_str()
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or("Popup")
+                    .to_owned();
+                let favicon = default_favicon_url(&parsed);
+                (parsed.to_string(), title, favicon)
+            }
+            _ => (String::new(), "Popup".to_owned(), None),
+        };
+        let clamped_zoom = platform::clamp_zoom(initial_zoom);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key).or_insert_with(|| BrowserEntry {
+            snapshot: BrowserStateSnapshot {
+                tab_id: key.0,
+                sub_tab_id: key.1,
+                url: url.clone(),
+                title: title.clone(),
+                favicon: favicon.clone(),
+                loading: true,
+                can_go_back: false,
+                can_go_forward: false,
+                devtools_open: false,
+                artifact_path: None,
+                zoom: clamped_zoom,
+                has_password_field: false,
+            },
+            artifact_read_root: None,
+        });
+        entry.snapshot.url = url;
+        entry.snapshot.title = title;
+        entry.snapshot.favicon = favicon;
+        entry.snapshot.loading = true;
+        entry.snapshot.artifact_path = None;
+        entry.snapshot.zoom = clamped_zoom;
+        entry.snapshot.has_password_field = false;
+        entry.artifact_read_root = None;
+        entry.snapshot.clone()
+    }
+
     fn upsert_target(
         &self,
-        tab_id: TabId,
+        key: SubTabKey,
         target: &ValidatedTarget,
         initial_zoom: f64,
     ) -> BrowserStateSnapshot {
@@ -428,9 +521,10 @@ impl BrowserState {
         };
         let clamped_zoom = platform::clamp_zoom(initial_zoom);
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(tab_id).or_insert_with(|| BrowserEntry {
+        let entry = guard.entry(key).or_insert_with(|| BrowserEntry {
             snapshot: BrowserStateSnapshot {
-                tab_id,
+                tab_id: key.0,
+                sub_tab_id: key.1,
                 url: url.clone(),
                 title: title.clone(),
                 favicon: favicon.clone(),
@@ -455,34 +549,34 @@ impl BrowserState {
         entry.snapshot.clone()
     }
 
-    pub fn read_root(&self, tab_id: TabId) -> Option<PathBuf> {
+    pub fn read_root(&self, key: SubTabKey) -> Option<PathBuf> {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard
-            .get(&tab_id)
+            .get(&key)
             .and_then(|entry| entry.artifact_read_root.clone())
     }
 
-    pub fn snapshot(&self, tab_id: TabId) -> Option<BrowserStateSnapshot> {
+    pub fn snapshot(&self, key: SubTabKey) -> Option<BrowserStateSnapshot> {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(&tab_id).map(|entry| entry.snapshot.clone())
+        guard.get(&key).map(|entry| entry.snapshot.clone())
     }
 
     pub fn list(&self) -> Vec<BrowserStateSnapshot> {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = guard.values().map(|e| e.snapshot.clone()).collect();
-        out.sort_by_key(|s| s.tab_id);
+        out.sort_by_key(|s| (s.tab_id, s.sub_tab_id));
         out
     }
 
-    fn update_and_emit(
+    pub(crate) fn update_and_emit(
         &self,
         app: &AppHandle,
-        tab_id: TabId,
+        key: SubTabKey,
         update: impl FnOnce(&mut BrowserEntry),
     ) -> Option<BrowserStateSnapshot> {
         let snapshot = {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.get_mut(&tab_id)?;
+            let entry = guard.get_mut(&key)?;
             update(entry);
             entry.snapshot.clone()
         };
@@ -490,50 +584,65 @@ impl BrowserState {
         Some(snapshot)
     }
 
-    pub fn close_tab(&self, app: &AppHandle, tab_id: TabId) {
+    pub fn close_subtab(&self, app: &AppHandle, key: SubTabKey) {
         {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&tab_id);
+            guard.remove(&key);
         }
-        if let Some(child) = app.get_webview(&webview_label(tab_id)) {
+        if let Some(child) = app.get_webview(&webview_label(key.0, key.1)) {
             platform::unregister_webview(&child);
             let _ = child.hide();
             let _ = child.close();
         }
+        platform::close_popup_webview(app, key);
         if let Some(creds_state) = app.try_state::<credentials::BrowserCredentialsState>() {
-            creds_state.clear_pending_for_tab(tab_id);
+            creds_state.clear_pending_for_subtab(key);
         }
         if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
-            adblock_state.on_tab_closed(tab_id);
+            adblock_state.on_subtab_closed(key);
         }
     }
 
-    pub fn retain_tabs(&self, app: &AppHandle, live_tab_ids: &HashSet<TabId>) {
-        let stale: Vec<TabId> = {
+    pub fn close_tab(&self, app: &AppHandle, tab_id: TabId) {
+        let keys: Vec<SubTabKey> = {
             let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .keys()
                 .copied()
-                .filter(|id| !live_tab_ids.contains(id))
+                .filter(|k| k.0 == tab_id)
                 .collect()
         };
-        for id in stale {
-            self.close_tab(app, id);
+        for key in keys {
+            self.close_subtab(app, key);
+        }
+    }
+
+    pub fn retain_tabs(&self, app: &AppHandle, live_tab_ids: &HashSet<TabId>) {
+        let stale: Vec<SubTabKey> = {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .keys()
+                .copied()
+                .filter(|k| !live_tab_ids.contains(&k.0))
+                .collect()
+        };
+        for key in stale {
+            self.close_subtab(app, key);
         }
     }
 
     pub fn close_all(&self, app: &AppHandle) {
-        let ids: Vec<TabId> = {
+        let keys: Vec<SubTabKey> = {
             let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             guard.keys().copied().collect()
         };
-        for id in ids {
-            self.close_tab(app, id);
+        for key in keys {
+            self.close_subtab(app, key);
         }
     }
 }
 
-fn emit_state(app: &AppHandle, snapshot: &BrowserStateSnapshot) {
+pub(crate) fn emit_state(app: &AppHandle, snapshot: &BrowserStateSnapshot) {
     let _ = app.emit_to("main", BROWSER_STATE_EVENT, snapshot);
 }
 
@@ -542,11 +651,6 @@ fn require_main(webview: &Webview) -> Result<(), String> {
         return Err("browser control belongs to the main webview".into());
     }
     Ok(())
-}
-
-fn child_webview(app: &AppHandle, tab_id: TabId) -> Result<Webview, String> {
-    app.get_webview(&webview_label(tab_id))
-        .ok_or_else(|| format!("browser tab {tab_id} has no active webview"))
 }
 
 fn apply_bounds(child: &Webview, bounds: BrowserBounds, visible: bool) -> Result<(), String> {
@@ -561,15 +665,17 @@ fn apply_bounds(child: &Webview, bounds: BrowserBounds, visible: bool) -> Result
 async fn open_validated_target(
     webview: Webview,
     tab_id: TabId,
+    sub_tab_id: SubTabId,
     target: ValidatedTarget,
     bounds: BrowserBounds,
     visible: bool,
 ) -> Result<BrowserStateSnapshot, String> {
     require_main(&webview)?;
     let app = webview.app_handle().clone();
+    let key = (tab_id, sub_tab_id);
     // Auto-heal any legacy leading-dot host cookie collisions once before loading pages.
     credentials::wk_cookies::sanitize_cookie_store_once(&app).await;
-    let label = webview_label(tab_id);
+    let label = webview_label(tab_id, sub_tab_id);
     let target_url_str = match &target {
         ValidatedTarget::Web(url) => url.as_str(),
         ValidatedTarget::Artifact { url, .. } => url.as_str(),
@@ -579,7 +685,7 @@ async fn open_validated_target(
         .map_or(1.0, |zs| zs.zoom_for_url(&app, target_url_str));
     let snapshot = app
         .state::<BrowserState>()
-        .upsert_target(tab_id, &target, initial_zoom);
+        .upsert_target(key, &target, initial_zoom);
     emit_state(&app, &snapshot);
 
     if let Some(existing) = app.get_webview(&label) {
@@ -589,10 +695,15 @@ async fn open_validated_target(
                 file_path,
                 read_root,
                 ..
-            } => platform::load_file_url(&existing, file_path, read_root).await?,
+            } => platform::load_file_url(&app, key, file_path, read_root).await?,
         }
-        let _ = platform::set_page_zoom(&existing, initial_zoom).await;
+        let _ = platform::set_page_zoom(&app, key, initial_zoom).await;
         apply_bounds(&existing, bounds, visible)?;
+        return Ok(snapshot);
+    }
+
+    if platform::has_popup_webview(key) {
+        platform::navigate_popup(&app, key, &target, initial_zoom, bounds, visible).await?;
         return Ok(snapshot);
     }
 
@@ -617,7 +728,7 @@ async fn open_validated_target(
     if adblock::is_enabled_for_app(&app) {
         builder = builder.initialization_script(adblock::YOUTUBE_ADBLOCK_SCRIPT);
         if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
-            adblock_state.mark_yt_script_attached(tab_id);
+            adblock_state.mark_yt_script_attached(key);
         }
     }
     #[cfg(target_os = "macos")]
@@ -631,7 +742,7 @@ async fn open_validated_target(
 
     let builder = builder
         .on_navigation(move |url| {
-            let root = nav_app.state::<BrowserState>().read_root(tab_id);
+            let root = nav_app.state::<BrowserState>().read_root(key);
             policy::is_navigation_allowed(url, root.as_deref())
         })
         .on_document_title_changed(move |_child, title| {
@@ -641,7 +752,7 @@ async fn open_validated_target(
             }
             if let Some(snapshot) = title_app
                 .state::<BrowserState>()
-                .update_and_emit(&title_app, tab_id, |entry| {
+                .update_and_emit(&title_app, key, |entry| {
                     entry.snapshot.title = trimmed.clone();
                 })
             {
@@ -658,7 +769,11 @@ async fn open_validated_target(
                 return;
             }
             if url.scheme() == "http" || url.scheme() == "https" {
-                adblock::sync_page_flag(&child, adblock::is_effective_for_app(&load_app, url.as_str()));
+                adblock::sync_page_flag_for_subtab(
+                    &load_app,
+                    key,
+                    adblock::is_effective_for_app(&load_app, url.as_str()),
+                );
             }
             let loading = matches!(event, PageLoadEvent::Started);
             let favicon = default_favicon_url(&url);
@@ -675,7 +790,7 @@ async fn open_validated_target(
                 .map_or(1.0, |zs| zs.zoom_for_url(&load_app, &updated_url));
             let updated_snapshot = load_app
                 .state::<BrowserState>()
-                .update_and_emit(&load_app, tab_id, |entry| {
+                .update_and_emit(&load_app, key, |entry| {
                     entry.snapshot.url = updated_url;
                     entry.snapshot.loading = loading;
                     entry.snapshot.favicon = favicon;
@@ -706,13 +821,14 @@ async fn open_validated_target(
                 let app_handle = load_app.clone();
                 let child_handle = child.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = platform::set_page_zoom(&child_handle, host_zoom).await;
-                    let nav = platform::query_nav_state(&child_handle).await;
-                    let has_password_field = platform::detect_password_field(&child_handle).await;
+                    let _ = platform::set_page_zoom(&app_handle, key, host_zoom).await;
+                    let nav = platform::query_nav_state(&app_handle, key).await;
+                    let has_password_field =
+                        platform::detect_password_field(&app_handle, key).await;
                     let devtools_open = child_handle.is_devtools_open();
                     app_handle
                         .state::<BrowserState>()
-                        .update_and_emit(&app_handle, tab_id, |entry| {
+                        .update_and_emit(&app_handle, key, |entry| {
                             entry.snapshot.can_go_back = nav.can_go_back;
                             entry.snapshot.can_go_forward = nav.can_go_forward;
                             entry.snapshot.loading = nav.loading;
@@ -723,20 +839,36 @@ async fn open_validated_target(
                 });
             }
         })
+        .on_permission_request(|_wv, _kind| PermissionResponse::Default)
         .on_new_window(move |url, features| {
             let has_size = features.size().is_some();
-            if policy::should_allow_popup(&url, has_size) {
-                return NewWindowResponse::Allow;
-            }
-            if policy::validate_web_url(url.as_str()).is_ok() {
-                let _ = new_win_app.emit_to(
-                    "main",
-                    BROWSER_NEW_TAB_EVENT,
-                    BrowserNewTabEvent {
-                        url: url.to_string(),
-                    },
-                );
-            }
+            let nav_type = if has_size { -1 } else { 0 };
+            let target_url = match classify_new_window_request(url.as_str(), nav_type, has_size) {
+                PopupOpenDisposition::Deny => return NewWindowResponse::Deny,
+                PopupOpenDisposition::RelatedSubTab => url.to_string(),
+                PopupOpenDisposition::StandaloneSubTab(parsed) => parsed.to_string(),
+            };
+            let new_sub_tab_id = new_win_app
+                .state::<BrowserState>()
+                .alloc_popup_sub_tab_id();
+            let title = url
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .unwrap_or("New Tab")
+                .to_owned();
+            let _ = new_win_app.emit_to(
+                "main",
+                BROWSER_SUBTAB_OPENED_EVENT,
+                BrowserSubTabOpenedEvent {
+                    tab_id: key.0,
+                    sub_tab_id: new_sub_tab_id,
+                    opener_sub_tab_id: key.1,
+                    url: target_url,
+                    title,
+                    native_attached: false,
+                    snapshot: None,
+                },
+            );
             NewWindowResponse::Deny
         })
         .on_download(move |_child, event| {
@@ -745,12 +877,12 @@ async fn open_validated_target(
             };
             match event {
                 DownloadEvent::Requested { url, destination } => {
-                    let payload = dl_state.begin_download(tab_id, &url, destination);
+                    let payload = dl_state.begin_download(key, &url, destination);
                     let _ = dl_app.emit_to("main", BROWSER_DOWNLOAD_EVENT, payload);
                     true
                 }
                 DownloadEvent::Finished { url, path, success } => {
-                    let payload = dl_state.finish_download(tab_id, &url, path, success);
+                    let payload = dl_state.finish_download(key, &url, path, success);
                     let _ = dl_app.emit_to("main", BROWSER_DOWNLOAD_EVENT, payload);
                     true
                 }
@@ -767,15 +899,9 @@ async fn open_validated_target(
         )
         .map_err(|e| e.to_string())?;
 
-    platform::register_webview(&app, &child, tab_id, initial_zoom);
+    platform::register_webview(&app, &child, key, initial_zoom);
     if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
-        adblock::apply_to_webview(
-            &app,
-            &child,
-            tab_id,
-            &adblock_state,
-            Some(snapshot.url.as_str()),
-        );
+        adblock::apply_to_subtab(&app, key, &adblock_state, Some(snapshot.url.as_str()));
     }
     if !visible || !bounds.is_non_empty() {
         let _ = child.hide();
@@ -787,8 +913,8 @@ async fn open_validated_target(
         ..
     } = &target
     {
-        if let Err(err) = platform::load_file_url(&child, file_path, read_root).await {
-            app.state::<BrowserState>().close_tab(&app, tab_id);
+        if let Err(err) = platform::load_file_url(&app, key, file_path, read_root).await {
+            app.state::<BrowserState>().close_subtab(&app, key);
             return Err(err);
         }
     }
@@ -801,6 +927,7 @@ async fn open_validated_target(
 pub async fn browser_navigate(
     webview: Webview,
     tab_id: TabId,
+    sub_tab_id: SubTabId,
     url: String,
     bounds: BrowserBounds,
     visible: bool,
@@ -808,7 +935,8 @@ pub async fn browser_navigate(
     require_main(&webview)?;
     let app = webview.app_handle().clone();
     let target = validate_target(&url, &app.state::<WorkspaceRegistry>())?;
-    let snapshot = open_validated_target(webview, tab_id, target, bounds, visible).await?;
+    let snapshot =
+        open_validated_target(webview, tab_id, sub_tab_id, target, bounds, visible).await?;
     if snapshot.artifact_path.is_none() {
         if let Some(history) = app.try_state::<omnibox::BrowserHistoryState>() {
             omnibox::record_navigation(&app, &history, &snapshot.url, Some(&snapshot.title));
@@ -822,6 +950,7 @@ pub async fn browser_navigate(
 pub async fn browser_open_artifact(
     webview: Webview,
     tab_id: TabId,
+    sub_tab_id: SubTabId,
     path: String,
     bounds: BrowserBounds,
     visible: bool,
@@ -829,7 +958,7 @@ pub async fn browser_open_artifact(
     require_main(&webview)?;
     let app = webview.app_handle().clone();
     let target = validate_artifact_path(&path, &app.state::<WorkspaceRegistry>())?;
-    open_validated_target(webview, tab_id, target, bounds, visible).await
+    open_validated_target(webview, tab_id, sub_tab_id, target, bounds, visible).await
 }
 
 #[tauri::command]
@@ -837,40 +966,55 @@ pub async fn browser_open_artifact(
 pub async fn browser_set_bounds(
     webview: Webview,
     tab_id: TabId,
+    sub_tab_id: SubTabId,
     bounds: BrowserBounds,
     visible: bool,
 ) -> Result<(), String> {
     require_main(&webview)?;
-    let Some(child) = webview.app_handle().get_webview(&webview_label(tab_id)) else {
-        return Ok(());
-    };
-    apply_bounds(&child, bounds, visible)
+    let app = webview.app_handle();
+    if let Some(child) = app.get_webview(&webview_label(tab_id, sub_tab_id)) {
+        return apply_bounds(&child, bounds, visible);
+    }
+    if platform::has_popup_webview((tab_id, sub_tab_id)) {
+        return platform::set_popup_bounds(app, (tab_id, sub_tab_id), bounds, visible);
+    }
+    Ok(())
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn browser_back(webview: Webview, tab_id: TabId) -> Result<(), String> {
+pub async fn browser_back(
+    webview: Webview,
+    tab_id: TabId,
+    sub_tab_id: SubTabId,
+) -> Result<(), String> {
     require_main(&webview)?;
-    let child = child_webview(webview.app_handle(), tab_id)?;
-    platform::go_back(&child).await
+    platform::go_back(webview.app_handle(), (tab_id, sub_tab_id)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn browser_forward(webview: Webview, tab_id: TabId) -> Result<(), String> {
+pub async fn browser_forward(
+    webview: Webview,
+    tab_id: TabId,
+    sub_tab_id: SubTabId,
+) -> Result<(), String> {
     require_main(&webview)?;
-    let child = child_webview(webview.app_handle(), tab_id)?;
-    platform::go_forward(&child).await
+    platform::go_forward(webview.app_handle(), (tab_id, sub_tab_id)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn browser_reload(webview: Webview, tab_id: TabId) -> Result<(), String> {
+pub async fn browser_reload(
+    webview: Webview,
+    tab_id: TabId,
+    sub_tab_id: SubTabId,
+) -> Result<(), String> {
     require_main(&webview)?;
     let app = webview.app_handle().clone();
-    let child = child_webview(&app, tab_id)?;
+    let key = (tab_id, sub_tab_id);
     // Re-load local HTML/SVG/PDF files cleanly so external disk changes always re-read from disk.
-    if let Some(snapshot) = app.state::<BrowserState>().snapshot(tab_id) {
+    if let Some(snapshot) = app.state::<BrowserState>().snapshot(key) {
         if let Some(artifact) = snapshot.artifact_path {
             if let Ok(ValidatedTarget::Artifact {
                 file_path,
@@ -878,22 +1022,26 @@ pub async fn browser_reload(webview: Webview, tab_id: TabId) -> Result<(), Strin
                 ..
             }) = validate_artifact_path(&artifact, &app.state::<WorkspaceRegistry>())
             {
-                return platform::load_file_url(&child, &file_path, &read_root).await;
+                return platform::load_file_url(&app, key, &file_path, &read_root).await;
             }
         }
     }
-    child.reload().map_err(|e| e.to_string())
+    platform::reload(&app, key).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn browser_stop(webview: Webview, tab_id: TabId) -> Result<(), String> {
+pub async fn browser_stop(
+    webview: Webview,
+    tab_id: TabId,
+    sub_tab_id: SubTabId,
+) -> Result<(), String> {
     require_main(&webview)?;
     let app = webview.app_handle().clone();
-    let child = child_webview(&app, tab_id)?;
-    platform::stop_loading(&child).await?;
+    let key = (tab_id, sub_tab_id);
+    platform::stop_loading(&app, key).await?;
     app.state::<BrowserState>()
-        .update_and_emit(&app, tab_id, |entry| {
+        .update_and_emit(&app, key, |entry| {
             entry.snapshot.loading = false;
         });
     Ok(())
@@ -904,23 +1052,38 @@ pub async fn browser_stop(webview: Webview, tab_id: TabId) -> Result<(), String>
 pub async fn browser_find(
     webview: Webview,
     tab_id: TabId,
+    sub_tab_id: SubTabId,
     query: String,
     forward: bool,
     match_case: bool,
 ) -> Result<platform::BrowserFindResult, String> {
     require_main(&webview)?;
-    let child = child_webview(webview.app_handle(), tab_id)?;
-    platform::find_in_page(&child, &query, forward, match_case).await
+    platform::find_in_page(
+        webview.app_handle(),
+        (tab_id, sub_tab_id),
+        &query,
+        forward,
+        match_case,
+    )
+    .await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn browser_find_clear(webview: Webview, tab_id: TabId) -> Result<(), String> {
+pub async fn browser_find_clear(
+    webview: Webview,
+    tab_id: TabId,
+    sub_tab_id: SubTabId,
+) -> Result<(), String> {
     require_main(&webview)?;
-    let Some(child) = webview.app_handle().get_webview(&webview_label(tab_id)) else {
+    let app = webview.app_handle();
+    let key = (tab_id, sub_tab_id);
+    if app.get_webview(&webview_label(tab_id, sub_tab_id)).is_none()
+        && !platform::has_popup_webview(key)
+    {
         return Ok(());
-    };
-    platform::clear_find(&child).await
+    }
+    platform::clear_find(app, key).await
 }
 
 #[tauri::command]
@@ -930,16 +1093,17 @@ pub async fn browser_set_zoom(
     browser_state: State<'_, BrowserState>,
     zoom_state: State<'_, BrowserZoomState>,
     tab_id: TabId,
+    sub_tab_id: SubTabId,
     zoom: f64,
 ) -> Result<f64, String> {
     require_main(&webview)?;
     let app = webview.app_handle();
-    let child = child_webview(app, tab_id)?;
-    let applied = platform::set_page_zoom(&child, zoom).await?;
-    if let Some(snap) = browser_state.snapshot(tab_id) {
+    let key = (tab_id, sub_tab_id);
+    let applied = platform::set_page_zoom(app, key, zoom).await?;
+    if let Some(snap) = browser_state.snapshot(key) {
         let _ = zoom_state.set_zoom_for_url(app, &snap.url, applied);
     }
-    browser_state.update_and_emit(app, tab_id, |entry| {
+    browser_state.update_and_emit(app, key, |entry| {
         entry.snapshot.zoom = applied;
     });
     Ok(applied)
@@ -950,32 +1114,50 @@ pub async fn browser_set_zoom(
 pub async fn browser_capture_snapshot(
     webview: Webview,
     tab_id: TabId,
+    sub_tab_id: SubTabId,
 ) -> Result<Option<String>, String> {
     require_main(&webview)?;
-    let Some(child) = webview.app_handle().get_webview(&webview_label(tab_id)) else {
+    let app = webview.app_handle();
+    let key = (tab_id, sub_tab_id);
+    if app.get_webview(&webview_label(tab_id, sub_tab_id)).is_none()
+        && !platform::has_popup_webview(key)
+    {
         return Ok(None);
-    };
-    platform::capture_snapshot_data_url(&child).await
+    }
+    platform::capture_snapshot_data_url(app, key).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn browser_toggle_devtools(webview: Webview, tab_id: TabId) -> Result<bool, String> {
+pub async fn browser_toggle_devtools(
+    webview: Webview,
+    tab_id: TabId,
+    sub_tab_id: SubTabId,
+) -> Result<bool, String> {
     require_main(&webview)?;
     let app = webview.app_handle().clone();
-    let child = child_webview(&app, tab_id)?;
-    let next_open = if child.is_devtools_open() {
-        child.close_devtools();
-        false
-    } else {
-        child.open_devtools();
-        true
-    };
+    let key = (tab_id, sub_tab_id);
+    let next_open = platform::toggle_devtools(&app, key).await?;
     app.state::<BrowserState>()
-        .update_and_emit(&app, tab_id, |entry| {
+        .update_and_emit(&app, key, |entry| {
             entry.snapshot.devtools_open = next_open;
         });
     Ok(next_open)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn browser_close_subtab(
+    webview: Webview,
+    tab_id: TabId,
+    sub_tab_id: SubTabId,
+) -> Result<(), String> {
+    require_main(&webview)?;
+    webview
+        .app_handle()
+        .state::<BrowserState>()
+        .close_subtab(webview.app_handle(), (tab_id, sub_tab_id));
+    Ok(())
 }
 
 #[tauri::command]
@@ -994,12 +1176,13 @@ pub async fn browser_close(webview: Webview, tab_id: TabId) -> Result<(), String
 pub async fn browser_state(
     webview: Webview,
     tab_id: TabId,
+    sub_tab_id: SubTabId,
 ) -> Result<Option<BrowserStateSnapshot>, String> {
     require_main(&webview)?;
     Ok(webview
         .app_handle()
         .state::<BrowserState>()
-        .snapshot(tab_id))
+        .snapshot((tab_id, sub_tab_id)))
 }
 
 #[cfg(test)]
@@ -1010,8 +1193,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        load_zoom_map_at, save_zoom_map_at, set_zoom_for_host_in_map, unique_download_path,
-        zoom_for_host_in_map,
+        BrowserState, FIRST_POPUP_SUB_TAB_ID, ValidatedTarget, load_zoom_map_at, save_zoom_map_at,
+        set_zoom_for_host_in_map, unique_download_path, zoom_for_host_in_map,
     };
 
     #[test]
@@ -1051,5 +1234,62 @@ mod tests {
 
         let fallback = unique_download_path(tmp.path(), "");
         assert_eq!(fallback, tmp.path().join("download"));
+    }
+
+    #[test]
+    fn tracks_and_isolates_multiple_subtabs_per_browser_window() {
+        let state = BrowserState::default();
+        let popup_one = state.alloc_popup_sub_tab_id();
+        let popup_two = state.alloc_popup_sub_tab_id();
+        assert_eq!(popup_one, FIRST_POPUP_SUB_TAB_ID);
+        assert_eq!(popup_two, FIRST_POPUP_SUB_TAB_ID + 1);
+
+        let docs_target = ValidatedTarget::Web(tauri::Url::parse("https://docs.rs/").unwrap());
+        let git_target = ValidatedTarget::Web(tauri::Url::parse("https://github.com/").unwrap());
+        let other_window =
+            ValidatedTarget::Web(tauri::Url::parse("https://example.org/").unwrap());
+
+        let s1 = state.upsert_target((42, 1), &docs_target, 1.0);
+        let s2 = state.upsert_target((42, 2), &git_target, 1.25);
+        let s_popup = state.upsert_popup_initial(
+            (42, popup_one),
+            "https://www.messenger.com/groupcall/room-1",
+            1.0,
+        );
+        let s_blank = state.upsert_popup_initial((42, popup_two), "about:blank", 1.1);
+        let s_other = state.upsert_target((99, 1), &other_window, 1.0);
+
+        assert_eq!(s1.sub_tab_id, 1);
+        assert_eq!(s2.sub_tab_id, 2);
+        assert_eq!(s2.zoom, 1.25);
+        assert_eq!(s_popup.title, "www.messenger.com");
+        assert_eq!(s_blank.url, "");
+        assert_eq!(s_blank.title, "Popup");
+        assert_eq!(s_other.tab_id, 99);
+
+        assert_eq!(
+            state.snapshot((42, 1)).expect("subtab 1").url,
+            "https://docs.rs/"
+        );
+        assert_eq!(
+            state.snapshot((42, 2)).expect("subtab 2").url,
+            "https://github.com/"
+        );
+
+        let keys: Vec<(u32, u32)> = state
+            .list()
+            .into_iter()
+            .map(|s| (s.tab_id, s.sub_tab_id))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (42, 1),
+                (42, 2),
+                (42, FIRST_POPUP_SUB_TAB_ID),
+                (42, FIRST_POPUP_SUB_TAB_ID + 1),
+                (99, 1),
+            ]
+        );
     }
 }

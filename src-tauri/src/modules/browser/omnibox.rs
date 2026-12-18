@@ -529,7 +529,7 @@ pub fn build_local_suggestions(
                 tab.title.clone()
             };
             out.push(BrowserOmniboxSuggestion {
-                id: format!("tab:{}", tab.tab_id),
+                id: format!("tab:{}:{}", tab.tab_id, tab.sub_tab_id),
                 kind: "open_tab".to_string(),
                 label: title,
                 secondary: Some(tab.url.clone()),
@@ -586,7 +586,7 @@ pub fn build_local_suggestions(
             tab.title.clone()
         };
         out.push(BrowserOmniboxSuggestion {
-            id: format!("tab:{}", tab.tab_id),
+            id: format!("tab:{}:{}", tab.tab_id, tab.sub_tab_id),
             kind: "open_tab".to_string(),
             label: title,
             secondary: Some(tab.url.clone()),
@@ -826,6 +826,7 @@ mod tests {
     fn sample_tab(tab_id: u32, title: &str, url: &str) -> BrowserStateSnapshot {
         BrowserStateSnapshot {
             tab_id,
+            sub_tab_id: 1,
             url: url.into(),
             title: title.into(),
             favicon: None,

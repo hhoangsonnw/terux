@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   browserSetZoom: vi.fn(),
   browserCaptureSnapshot: vi.fn(),
   browserToggleDevtools: vi.fn(),
+  browserCloseSubtab: vi.fn(),
   browserClose: vi.fn(),
   browserDetectCredentialSources: vi.fn(),
   browserImportLogins: vi.fn(),
@@ -61,6 +62,7 @@ vi.mock("@/core/browserBindings", () => ({
     browserSetZoom: mocks.browserSetZoom,
     browserCaptureSnapshot: mocks.browserCaptureSnapshot,
     browserToggleDevtools: mocks.browserToggleDevtools,
+    browserCloseSubtab: mocks.browserCloseSubtab,
     browserClose: mocks.browserClose,
     browserDetectCredentialSources: mocks.browserDetectCredentialSources,
     browserImportLogins: mocks.browserImportLogins,
@@ -129,6 +131,7 @@ function makeSnapshot(
 ): BrowserStateSnapshot_Serialize {
   return {
     tabId: 42,
+    subTabId: 1,
     url: "https://example.com/",
     title: "Example Domain",
     favicon: "https://example.com/favicon.ico",
@@ -164,10 +167,11 @@ beforeEach(() => {
   mocks.browserFind.mockResolvedValue({ found: true, total: 3 });
   mocks.browserFindClear.mockResolvedValue(null);
   mocks.browserSetZoom.mockImplementation(
-    async (_tabId: number, z: number | null) => z ?? 1,
+    async (_tabId: number, _subTabId: number, z: number | null) => z ?? 1,
   );
   mocks.browserCaptureSnapshot.mockResolvedValue(null);
   mocks.browserToggleDevtools.mockResolvedValue(true);
+  mocks.browserCloseSubtab.mockResolvedValue(null);
   mocks.browserClose.mockResolvedValue(null);
   mocks.browserDetectCredentialSources.mockResolvedValue([]);
   mocks.browserImportLogins.mockResolvedValue({
@@ -279,6 +283,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserNavigate).toHaveBeenCalledWith(
         42,
+        1,
         "https://example.com",
         { x: 20, y: 80, width: 900, height: 600 },
         true,
@@ -293,14 +298,14 @@ describe("BrowserPane", () => {
     flush();
 
     fireEvent.click(ui.getByRole("button", { name: "Back" }));
-    expect(mocks.browserBack).toHaveBeenCalledWith(42);
+    expect(mocks.browserBack).toHaveBeenCalledWith(42, 1);
 
     fireEvent.click(ui.getByRole("button", { name: "Reload" }));
-    expect(mocks.browserReload).toHaveBeenCalledWith(42);
+    expect(mocks.browserReload).toHaveBeenCalledWith(42, 1);
 
     fireEvent.click(ui.getByRole("button", { name: "Toggle Web Inspector" }));
     await vi.waitFor(() =>
-      expect(mocks.browserToggleDevtools).toHaveBeenCalledWith(42),
+      expect(mocks.browserToggleDevtools).toHaveBeenCalledWith(42, 1),
     );
 
     registered?.openSearch?.();
@@ -310,13 +315,14 @@ describe("BrowserPane", () => {
     }) as HTMLInputElement;
     fireEvent.input(findBox, { target: { value: "hello" } });
     flush();
-    expect(mocks.browserFind).toHaveBeenCalledWith(42, "hello", true, false);
+    expect(mocks.browserFind).toHaveBeenCalledWith(42, 1, "hello", true, false);
     await screen.findByText("3 matches");
     mocks.browserFind.mockResolvedValueOnce({ found: false, total: 0 });
     fireEvent.keyDown(findBox, { key: "Enter", shiftKey: true });
     flush();
     expect(mocks.browserFind).toHaveBeenLastCalledWith(
       42,
+      1,
       "hello",
       false,
       false,
@@ -324,7 +330,7 @@ describe("BrowserPane", () => {
     await screen.findByText("No matches");
     fireEvent.keyDown(findBox, { key: "Escape" });
     flush();
-    expect(mocks.browserFindClear).toHaveBeenCalledWith(42);
+    expect(mocks.browserFindClear).toHaveBeenCalledWith(42, 1);
     expect(ui.queryByRole("textbox", { name: "Find in page" })).toBeNull();
 
     cleanup();
@@ -346,6 +352,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserOpenArtifact).toHaveBeenCalledWith(
         42,
+        1,
         "/workspace/report.html",
         { x: 20, y: 80, width: 900, height: 600 },
         true,
@@ -354,7 +361,7 @@ describe("BrowserPane", () => {
 
     await vi.waitFor(() => expect(mocks.watchCallback).not.toBeNull());
     mocks.watchCallback?.();
-    expect(mocks.browserReload).toHaveBeenCalledWith(42);
+    expect(mocks.browserReload).toHaveBeenCalledWith(42, 1);
 
     const dialog = document.createElement("div");
     dialog.setAttribute("role", "dialog");
@@ -366,6 +373,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
         42,
+        1,
         { x: 20, y: 80, width: 900, height: 600 },
         false,
       ),
@@ -378,6 +386,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
         42,
+        1,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
       ),
@@ -453,6 +462,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserNavigate).toHaveBeenCalledWith(
         42,
+        1,
         "https://www.google.com/search?q=rust%20tokio%20tutorial",
         { x: 20, y: 80, width: 900, height: 600 },
         true,
@@ -474,6 +484,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserNavigate).toHaveBeenLastCalledWith(
         42,
+        1,
         "https://github.com/login",
         { x: 20, y: 80, width: 900, height: 600 },
         true,
@@ -537,7 +548,7 @@ describe("BrowserPane", () => {
       ),
     );
     await vi.waitFor(() =>
-      expect(mocks.browserReload).toHaveBeenCalledWith(42),
+      expect(mocks.browserReload).toHaveBeenCalledWith(42, 1),
     );
 
     fireEvent.click(screen.getByRole("button", { name: /Saved in Terux/ }));
@@ -546,6 +557,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserFillLogin).toHaveBeenCalledWith(
         42,
+        1,
         "login-github-alice",
       ),
     );
@@ -658,6 +670,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserNavigate).toHaveBeenCalledWith(
         42,
+        1,
         "https://www.google.com/search?q=rust%20tokio%20guide",
         { x: 20, y: 80, width: 900, height: 600 },
         true,
@@ -723,7 +736,7 @@ describe("BrowserPane", () => {
       ),
     );
     await vi.waitFor(() =>
-      expect(mocks.browserReload).toHaveBeenCalledWith(42),
+      expect(mocks.browserReload).toHaveBeenCalledWith(42, 1),
     );
 
     fireEvent.click(shield);
@@ -798,7 +811,7 @@ describe("BrowserPane", () => {
     const resetZoomBtn = await ui.findByRole("button", { name: "Reset zoom" });
     expect(resetZoomBtn.textContent).toContain("120%");
     fireEvent.click(resetZoomBtn);
-    expect(mocks.browserSetZoom).toHaveBeenCalledWith(42, 1);
+    expect(mocks.browserSetZoom).toHaveBeenCalledWith(42, 1, 1);
 
     // Google sign-in recovery banner offers Open in Browser and Import Session directly to Signed-in Sessions.
     await ui.findByRole("region", { name: "Google sign-in assistance" });
@@ -810,7 +823,7 @@ describe("BrowserPane", () => {
     fireEvent.click(ui.getByRole("button", { name: "Import Session" }));
     await screen.findByText(/12 cookies/);
     await vi.waitFor(() =>
-      expect(mocks.browserCaptureSnapshot).toHaveBeenCalledWith(42),
+      expect(mocks.browserCaptureSnapshot).toHaveBeenCalledWith(42, 1),
     );
     const frozenImg = (await ui.findByAltText(
       "Frozen page preview",
@@ -843,13 +856,14 @@ describe("BrowserPane", () => {
     });
     fireEvent.click(fillBarBtn);
     await vi.waitFor(() =>
-      expect(mocks.browserFillLogin).toHaveBeenCalledWith(42, "login-app"),
+      expect(mocks.browserFillLogin).toHaveBeenCalledWith(42, 1, "login-app"),
     );
 
     // Submitted login event prompts to save and persists via browserConfirmSaveLogin.
     mocks.listeners.get("terax:browser-save-login-prompt")?.({
       payload: {
         tabId: 42,
+        subTabId: 1,
         origin: "https://app.example.com",
         username: "newuser@example.com",
       },
@@ -860,7 +874,7 @@ describe("BrowserPane", () => {
     expect(savePromptBar.textContent).toContain("newuser@example.com");
     fireEvent.click(ui.getByRole("button", { name: "Save" }));
     await vi.waitFor(() =>
-      expect(mocks.browserConfirmSaveLogin).toHaveBeenCalledWith(42),
+      expect(mocks.browserConfirmSaveLogin).toHaveBeenCalledWith(42, 1),
     );
 
     // Download events update the downloads tray and reveal completed file in Finder.
@@ -868,6 +882,7 @@ describe("BrowserPane", () => {
       payload: {
         id: "dl-1",
         tabId: 42,
+        subTabId: 1,
         filename: "archive.zip",
         path: "/Users/alice/Downloads/archive.zip",
         status: "downloading",
@@ -878,6 +893,7 @@ describe("BrowserPane", () => {
       payload: {
         id: "dl-1",
         tabId: 42,
+        subTabId: 1,
         filename: "archive.zip",
         path: "/Users/alice/Downloads/archive.zip",
         status: "completed",
@@ -893,15 +909,17 @@ describe("BrowserPane", () => {
 
     // Native WKWebView shortcut events dispatch reload, zoomIn, find, focusAddress, and closeTab.
     const shortcutCb = mocks.listeners.get("terax:browser-shortcut");
-    shortcutCb?.({ payload: { tabId: 42, action: "reload" } });
-    expect(mocks.browserReload).toHaveBeenCalledWith(42);
-    shortcutCb?.({ payload: { tabId: 42, action: "zoomIn" } });
-    expect(mocks.browserSetZoom).toHaveBeenCalledWith(42, 1.1);
-    shortcutCb?.({ payload: { tabId: 42, action: "find" } });
+    shortcutCb?.({ payload: { tabId: 42, subTabId: 1, action: "reload" } });
+    expect(mocks.browserReload).toHaveBeenCalledWith(42, 1);
+    shortcutCb?.({ payload: { tabId: 42, subTabId: 1, action: "zoomIn" } });
+    expect(mocks.browserSetZoom).toHaveBeenCalledWith(42, 1, 1.1);
+    shortcutCb?.({ payload: { tabId: 42, subTabId: 1, action: "find" } });
     await ui.findByRole("textbox", { name: "Find in page" });
-    shortcutCb?.({ payload: { tabId: 42, action: "focusAddress" } });
+    shortcutCb?.({
+      payload: { tabId: 42, subTabId: 1, action: "focusAddress" },
+    });
     expect(document.activeElement).toBe(ui.getByLabelText("Browser address"));
-    shortcutCb?.({ payload: { tabId: 42, action: "closeTab" } });
+    shortcutCb?.({ payload: { tabId: 42, subTabId: 1, action: "closeTab" } });
     await vi.waitFor(() =>
       expect(mocks.workspaceClosePlan).toHaveBeenCalledWith({
         kind: "tab",
@@ -973,6 +991,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserNavigate).toHaveBeenCalledWith(
         42,
+        1,
         "https://accounts.google.com/",
         { x: 20, y: 80, width: 900, height: 600 },
         true,
@@ -1000,6 +1019,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserNavigate).toHaveBeenCalledWith(
         42,
+        1,
         "https://www.google.com/",
         { x: 20, y: 80, width: 900, height: 600 },
         false,
@@ -1011,6 +1031,7 @@ describe("BrowserPane", () => {
     await vi.waitFor(() =>
       expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
         42,
+        1,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
       ),
@@ -1029,6 +1050,227 @@ describe("BrowserPane", () => {
         "https://www.google.com/",
         false,
       ),
+    );
+  });
+
+  it("manages multiple sub-tabs via mini header, keeps popups/Messenger calls inside the same window, and handles Cmd+T/Cmd+W", async () => {
+    mocks.browserNavigate.mockImplementation(
+      async (tabId: number, subTabId: number, url: string) =>
+        makeSnapshot({
+          tabId,
+          subTabId,
+          url,
+          title: url.includes("docs.rs") ? "Docs.rs" : "Messenger",
+        }),
+    );
+
+    const onStateChange = vi.fn();
+    const ui = render(() => (
+      <BrowserPane
+        tabId={42}
+        url="https://docs.rs/"
+        visible={true}
+        workspace={{ kind: "local" }}
+        onStateChange={onStateChange}
+      />
+    ));
+
+    await vi.waitFor(() =>
+      expect(mocks.browserNavigate).toHaveBeenCalledWith(
+        42,
+        1,
+        "https://docs.rs/",
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(onStateChange).toHaveBeenCalledWith("https://docs.rs/", "Docs.rs"),
+    );
+
+    // 1. Clicking + creates sub-tab 2, hides sub-tab 1, resets & focuses address bar, and navigates sub-tab 2.
+    fireEvent.click(ui.getByRole("button", { name: "New browser tab" }));
+    flush();
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenCalledWith(
+        42,
+        1,
+        { x: 20, y: 80, width: 900, height: 600 },
+        false,
+      ),
+    );
+    const address = ui.getByLabelText("Browser address") as HTMLInputElement;
+    expect(address.value).toBe("");
+    expect(document.activeElement).toBe(address);
+
+    fireEvent.input(address, {
+      target: { value: "https://www.messenger.com/" },
+    });
+    flush();
+    fireEvent.keyDown(address, { key: "Enter" });
+    await vi.waitFor(() =>
+      expect(mocks.browserNavigate).toHaveBeenCalledWith(
+        42,
+        2,
+        "https://www.messenger.com/",
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+
+    // 2. Switching back to sub-tab 1 updates address bar, hides sub-tab 2, and shows sub-tab 1 without reloading.
+    const navCallsBeforeSwitch = mocks.browserNavigate.mock.calls.length;
+    fireEvent.click(ui.getByRole("tab", { name: "Docs.rs" }));
+    flush();
+    expect(address.value).toBe("https://docs.rs/");
+    expect(mocks.browserNavigate.mock.calls.length).toBe(navCallsBeforeSwitch);
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenCalledWith(
+        42,
+        2,
+        { x: 20, y: 80, width: 900, height: 600 },
+        false,
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        42,
+        1,
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+
+    // Switch back to Messenger sub-tab 2 before triggering a call popup.
+    fireEvent.click(ui.getByRole("tab", { name: "Messenger" }));
+    flush();
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        42,
+        2,
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+
+    // 3. Messenger call window.open() popup attaches as a native sub-tab inside this BrowserPane.
+    const popupId = 1_000_000;
+    const popupSnap = makeSnapshot({
+      subTabId: popupId,
+      url: "https://www.messenger.com/groupcall/room-1",
+      title: "Messenger Call",
+    });
+    mocks.listeners.get("terax:browser-subtab-opened")?.({
+      payload: {
+        tabId: 42,
+        subTabId: popupId,
+        openerSubTabId: 2,
+        url: popupSnap.url,
+        title: popupSnap.title,
+        nativeAttached: true,
+        snapshot: popupSnap,
+      },
+    });
+    await ui.findByRole("tab", { name: "Messenger Call" });
+    expect(mocks.browserNavigate.mock.calls.length).toBe(navCallsBeforeSwitch);
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        42,
+        popupId,
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+    const tabsAfterPopup = ui.getAllByRole("tab");
+    expect(tabsAfterPopup.map((el) => el.textContent?.trim())).toEqual([
+      "Docs.rs",
+      "Messenger",
+      "Messenger Call",
+    ]);
+
+    // 4. When call popup calls window.close(), backend emits subtab-closed and focus returns to opener tab 2.
+    mocks.listeners.get("terax:browser-subtab-closed")?.({
+      payload: { tabId: 42, subTabId: popupId },
+    });
+    flush();
+    expect(ui.queryByRole("tab", { name: "Messenger Call" })).toBeNull();
+    expect(
+      ui.getByRole("tab", { name: "Messenger" }).getAttribute("aria-selected"),
+    ).toBe("true");
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        42,
+        2,
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+
+    // 5. Plain <a target="_blank"> attaches via non-native subtab event and navigates inside the window.
+    const blankTabId = 1_000_001;
+    mocks.browserNavigate.mockResolvedValueOnce(
+      makeSnapshot({
+        subTabId: blankTabId,
+        url: "https://tauri.app/",
+        title: "Tauri",
+      }),
+    );
+    mocks.listeners.get("terax:browser-subtab-opened")?.({
+      payload: {
+        tabId: 42,
+        subTabId: blankTabId,
+        openerSubTabId: 2,
+        url: "https://tauri.app/",
+        title: "tauri.app",
+        nativeAttached: false,
+        snapshot: null,
+      },
+    });
+    await vi.waitFor(() =>
+      expect(mocks.browserNavigate).toHaveBeenCalledWith(
+        42,
+        blankTabId,
+        "https://tauri.app/",
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+    await ui.findByRole("tab", { name: "Tauri" });
+
+    // 6. Cmd+T opens a sub-tab; Cmd+Shift+[ cycles; Cmd+W closes inner sub-tabs before closing the workspace tab.
+    const shortcutCb = mocks.listeners.get("terax:browser-shortcut");
+    shortcutCb?.({
+      payload: { tabId: 42, subTabId: blankTabId, action: "newSubTab" },
+    });
+    flush();
+    expect(ui.getAllByRole("tab")).toHaveLength(4);
+
+    shortcutCb?.({ payload: { tabId: 42, subTabId: 3, action: "prevSubTab" } });
+    flush();
+    expect(
+      ui.getByRole("tab", { name: "Tauri" }).getAttribute("aria-selected"),
+    ).toBe("true");
+
+    shortcutCb?.({
+      payload: { tabId: 42, subTabId: blankTabId, action: "closeTab" },
+    });
+    flush();
+    expect(mocks.browserCloseSubtab).toHaveBeenCalledWith(42, blankTabId);
+    expect(mocks.workspaceClosePlan).not.toHaveBeenCalled();
+
+    fireEvent.click(ui.getByRole("button", { name: "Close tab New Tab" }));
+    fireEvent.click(ui.getByRole("button", { name: "Close tab Messenger" }));
+    flush();
+    expect(ui.getAllByRole("tab")).toHaveLength(1);
+    expect(mocks.workspaceClosePlan).not.toHaveBeenCalled();
+
+    // Closing the final inner sub-tab closes the parent workspace Browser tab.
+    shortcutCb?.({ payload: { tabId: 42, subTabId: 1, action: "closeTab" } });
+    await vi.waitFor(() =>
+      expect(mocks.workspaceClosePlan).toHaveBeenCalledWith({
+        kind: "tab",
+        tabId: 42,
+      }),
     );
   });
 });
