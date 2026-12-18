@@ -450,6 +450,11 @@ export function buildWorktreeAgentTrees(
         cleanSessionPreview(session.lastMessage) ||
         agentName;
 
+      const attachParent =
+        worker && worker.status === "active" && session.state !== "exited"
+          ? worker.parentPaneId
+          : null;
+
       candidates.push({
         key: paneId !== null ? `pane:${paneId}` : `entity:${entityKey}`,
         paneId,
@@ -471,13 +476,15 @@ export function buildWorktreeAgentTrees(
         subagents: toSubagentRows(session.subagents),
         children: [],
         worktreeNorm,
-        parentPaneId: worker?.parentPaneId ?? null,
+        parentPaneId: attachParent,
       });
     }
   }
 
   for (const worker of tree.workers) {
     if (coveredPaneIds.has(worker.paneId)) continue;
+    if (tree.panes.length > 0 && !paneById.has(worker.paneId)) continue;
+    if (worker.status === "stopped") continue;
     coveredPaneIds.add(worker.paneId);
 
     const paneLoc = paneById.get(worker.paneId);
@@ -513,7 +520,7 @@ export function buildWorktreeAgentTrees(
       subagents: [],
       children: [],
       worktreeNorm,
-      parentPaneId: worker.parentPaneId,
+      parentPaneId: worker.status === "active" ? worker.parentPaneId : null,
     });
   }
 

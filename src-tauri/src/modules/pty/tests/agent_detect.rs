@@ -236,7 +236,7 @@ fn repeated_generic_attention_is_one_transition_until_the_window_passes() {
     let mut d = timed();
     run(&mut d, &osc("133;C;codex"));
     assert_eq!(
-        run(&mut d, &osc("9;turn complete")),
+        run(&mut d, &osc("9;waiting for input")),
         vec![Transition::Attention]
     );
     // A TUI that rings OSC 9 on every redraw must not flood the frontend.
@@ -247,7 +247,7 @@ fn repeated_generic_attention_is_one_transition_until_the_window_passes() {
     // The next turn of an agent without hooks arrives much later.
     advance(ATTENTION_REPEAT);
     assert_eq!(
-        run(&mut d, &osc("9;turn complete")),
+        run(&mut d, &osc("9;waiting for input")),
         vec![Transition::Attention]
     );
 }
@@ -279,7 +279,7 @@ fn a_hook_marker_and_its_generic_twin_are_one_attention() {
     advance(ATTENTION_REPEAT);
     assert_eq!(
         run(&mut d, &osc("9;Agent turn complete")),
-        vec![Transition::Attention]
+        vec![Transition::Finished]
     );
 }
 
@@ -568,6 +568,30 @@ fn osc_notifications_are_attention_not_notifications_while_an_agent_runs() {
     run(&mut d, &osc("133;C;codex"));
     let signals = run_all(&mut d, &osc("9;needs you"));
     assert_eq!(signals, vec![Signal::Transition(Transition::Attention)]);
+}
+
+#[test]
+fn osc9_turn_complete_while_armed_emits_finished_not_attention() {
+    let mut d = timed();
+    run(&mut d, &osc("133;C;codex"));
+    assert_eq!(
+        run_all(&mut d, &osc("9;Agent turn complete")),
+        vec![Signal::Transition(Transition::Finished)]
+    );
+
+    let mut d2 = timed();
+    run(&mut d2, &osc("133;C;codex"));
+    assert_eq!(
+        run_all(&mut d2, &osc("9;Agent turn complete: implemented fix")),
+        vec![Signal::Transition(Transition::Finished)]
+    );
+
+    let mut d3 = timed();
+    run(&mut d3, &osc("133;C;codex"));
+    assert_eq!(
+        run_all(&mut d3, &osc("9;Approval needed")),
+        vec![Signal::Transition(Transition::Attention)]
+    );
 }
 
 #[test]

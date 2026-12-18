@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
-use terax_orchestration::{OrchError, OrchHub, RunStatus};
+use terax_orchestration::{OrchError, OrchHub};
 
-use crate::modules::{fs, workspace_state};
+use crate::modules::{fs, pty::PtyState, workspace_state};
 
 use super::OrchestrationService;
 
@@ -44,7 +44,7 @@ pub struct OrchestrationAgentTree {
 
 pub(crate) fn collect_worker_nodes(
     hub: &OrchHub,
-    open_pane_ids: &HashSet<u32>,
+    live_pane_ids: &HashSet<u32>,
 ) -> Result<Vec<OrchestrationWorkerNode>, OrchError> {
     hub.read(|store| {
         let raw_workers = store.worker_list_non_released()?;
@@ -52,29 +52,23 @@ pub(crate) fn collect_worker_nodes(
             return Ok(Vec::new());
         }
 
-        let mut run_statuses: HashMap<String, RunStatus> = HashMap::new();
         let mut nodes = Vec::with_capacity(raw_workers.len());
         for worker in raw_workers {
-            let run_status = if let Some(&cached) = run_statuses.get(&worker.run_id) {
-                cached
-            } else {
-                let run = store.run_get(&worker.run_id)?;
-                run_statuses.insert(worker.run_id.clone(), run.status);
-                run.status
-            };
-
-            if run_status != RunStatus::Open && !open_pane_ids.contains(&worker.pane_id) {
+            if !live_pane_ids.contains(&worker.pane_id) {
                 continue;
             }
 
             let dispatch = store.dispatch_get(&worker.dispatch_id)?;
             let task = store.task_get(&dispatch.task_id)?;
+            let parent_pane_id = worker
+                .parent_pane_id
+                .filter(|parent| live_pane_ids.contains(parent));
             nodes.push(OrchestrationWorkerNode {
                 worker_id: worker.id,
                 run_id: worker.run_id,
                 dispatch_id: worker.dispatch_id,
                 pane_id: worker.pane_id,
-                parent_pane_id: worker.parent_pane_id,
+                parent_pane_id,
                 tab_id: worker.tab_id,
                 space_id: worker.space_id,
                 worktree_path: worker.worktree_path,
@@ -91,10 +85,17 @@ pub(crate) fn collect_worker_nodes(
 
 fn build_agent_tree_for_app(app: &AppHandle) -> Result<OrchestrationAgentTree, String> {
     let records = workspace_state::list_terminal_panes(app, None)?;
+    let pty_state = app.try_state::<PtyState>();
     let mut panes = Vec::with_capacity(records.len());
-    let mut open_pane_ids = HashSet::with_capacity(records.len());
+    let mut live_pane_ids = HashSet::with_capacity(records.len());
     for record in records {
-        open_pane_ids.insert(record.pane_id);
+        if pty_state
+            .as_ref()
+            .and_then(|ptys| ptys.pane_meta("main", record.pane_id))
+            .is_some_and(|meta| meta.alive)
+        {
+            live_pane_ids.insert(record.pane_id);
+        }
         panes.push(OrchestrationPaneNode {
             pane_id: record.pane_id,
             tab_id: record.tab_id,
@@ -119,7 +120,7 @@ fn build_agent_tree_for_app(app: &AppHandle) -> Result<OrchestrationAgentTree, S
     };
 
     let workers = match maybe_hub {
-        Some(hub) => collect_worker_nodes(&hub, &open_pane_ids).map_err(|err| err.to_string())?,
+        Some(hub) => collect_worker_nodes(&hub, &live_pane_ids).map_err(|err| err.to_string())?,
         None => Vec::new(),
     };
 

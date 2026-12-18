@@ -657,7 +657,12 @@ impl AgentDetector {
         emit: &mut F,
     ) {
         if self.link.is_armed() {
-            self.generic_attention(emit);
+            let transition = if is_turn_complete_notification(notification.as_ref()) {
+                Transition::Finished
+            } else {
+                Transition::Attention
+            };
+            self.generic_attention(transition, emit);
         } else if let Some(notification) = notification {
             self.notify(notification, emit);
         }
@@ -686,7 +691,7 @@ impl AgentDetector {
     /// is the same moment of attention unless enough time has passed for it to
     /// plausibly be the next turn (agents without hooks never report
     /// `working`, so the status alone cannot tell the two apart).
-    fn generic_attention<F: FnMut(Signal)>(&mut self, emit: &mut F) {
+    fn generic_attention<F: FnMut(Signal)>(&mut self, transition: Transition, emit: &mut F) {
         if !self.link.is_armed() || self.link.is_hooked() {
             return;
         }
@@ -700,7 +705,7 @@ impl AgentDetector {
         }
         self.status = Status::Waiting;
         self.last_attention = Some(now);
-        emit(Signal::Transition(Transition::Attention));
+        emit(Signal::Transition(transition));
     }
 
     /// Kitty notification protocol: `99;<metadata>;<payload>`, possibly sent
@@ -1344,6 +1349,25 @@ fn strip_launcher_extension(name: &str) -> &str {
         }
     }
     name
+}
+
+fn is_turn_complete_notification(notification: Option<&TerminalNotification>) -> bool {
+    let Some(notification) = notification else {
+        return false;
+    };
+    let matches_phrase = |raw: &str| {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower == "agent turn complete"
+            || lower.starts_with("agent turn complete:")
+            || lower == "turn complete"
+            || lower.starts_with("turn complete:")
+            || lower == "task complete"
+            || lower.starts_with("task complete:")
+            || lower == "response complete"
+            || lower.starts_with("response complete:")
+    };
+    notification.title.as_deref().is_some_and(matches_phrase)
+        || matches_phrase(&notification.body)
 }
 
 fn is_conemu_command(pt: &[u8]) -> bool {

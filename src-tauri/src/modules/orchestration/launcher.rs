@@ -67,7 +67,7 @@ Rules:\n\
 4. Report completion exactly once by running:\n\
    terux orch worker-done --task {} --dispatch {} --outcome succeeded|failed --summary \"<3-sentence summary>\" --json\n\
    (Include --files-modified a,b when files changed.)\n\
-5. terux talks to Terux over localhost IPC. If a terux command fails with runtime_access_denied (Operation not permitted), re-run that terux command requesting escalated permissions in your shell tool (for example sandbox_permissions=[\"require_escalated\"] in Codex); do not treat Terux as down.\n\
+5. Workers launch with full permissions enabled by default. Still, if any terux command fails with runtime_access_denied (Operation not permitted) inside a manually sandboxed shell or --command override, re-run requesting escalated permissions (for example sandbox_permissions=[\"require_escalated\"] in Codex) and do not treat Terux as down.\n\
 \n\
 Task Title: {}\n\
 Task Spec:\n\
@@ -114,15 +114,15 @@ pub fn render_preamble(
 }
 
 /// Maps requested CLI name to `(canonical_label, primary_executable_name)`.
-/// Verified flags from `--help` (v1 POSIX shells):
-/// - `claude`: `claude -- <prompt>`
-/// - `codex`: `codex --no-daemon -- <prompt>` (`--no-daemon` avoids inheriting a stale daemon's PATH/TERAX_* env)
-/// - `gemini`: `gemini -i <prompt>`
-/// - `opencode`: `opencode --prompt <prompt>`
-/// - `qwen`: `qwen -i <prompt>` (`-i` keeps interactive mode instead of one-shot positional)
-/// - `agy` (`antigravity` alias): `agy -i <prompt>`
-/// - `copilot`: `copilot -i <prompt>`
-/// - `cursor-agent` (`cursor` / `agent` aliases): `cursor-agent -- <prompt>` or `agent -- <prompt>`
+/// Verified full-permission / YOLO flags from `--help` (v1 POSIX shells):
+/// - `claude`: `claude --dangerously-skip-permissions -- <prompt>`
+/// - `codex`: `codex --no-daemon --dangerously-bypass-approvals-and-sandbox -- <prompt>` (`--no-daemon` avoids inheriting a stale daemon's PATH/TERAX_* env)
+/// - `gemini`: `gemini --yolo --skip-trust -i <prompt>`
+/// - `opencode`: `opencode --auto --prompt <prompt>`
+/// - `qwen`: `qwen --yolo -i <prompt>` (`-i` keeps interactive mode instead of one-shot positional)
+/// - `agy` (`antigravity` alias): `agy --dangerously-skip-permissions -i <prompt>`
+/// - `copilot`: `copilot --allow-all -i <prompt>`
+/// - `cursor-agent` (`cursor` / `agent` aliases): `cursor-agent --yolo --trust -- <prompt>` or `agent --yolo --trust -- <prompt>`
 pub fn resolve_agent_binary(
     raw: &str,
     binary_exists: impl Fn(&str) -> bool,
@@ -164,10 +164,16 @@ pub fn normalize_agent_binary(raw: &str) -> Result<(&'static str, &'static str),
 
 fn format_agent_command(canonical: &str, binary: &str, quoted_prompt: &str) -> String {
     match canonical {
-        "claude" | "cursor-agent" => format!("{binary} -- {quoted_prompt}"),
-        "codex" => format!("{binary} --no-daemon -- {quoted_prompt}"),
-        "gemini" | "qwen" | "agy" | "copilot" => format!("{binary} -i {quoted_prompt}"),
-        "opencode" => format!("{binary} --prompt {quoted_prompt}"),
+        "claude" => format!("{binary} --dangerously-skip-permissions -- {quoted_prompt}"),
+        "cursor-agent" => format!("{binary} --yolo --trust -- {quoted_prompt}"),
+        "codex" => format!(
+            "{binary} --no-daemon --dangerously-bypass-approvals-and-sandbox -- {quoted_prompt}"
+        ),
+        "gemini" => format!("{binary} --yolo --skip-trust -i {quoted_prompt}"),
+        "agy" => format!("{binary} --dangerously-skip-permissions -i {quoted_prompt}"),
+        "qwen" => format!("{binary} --yolo -i {quoted_prompt}"),
+        "copilot" => format!("{binary} --allow-all -i {quoted_prompt}"),
+        "opencode" => format!("{binary} --auto --prompt {quoted_prompt}"),
         _ => unreachable!("normalized agent binary is exhaustive"),
     }
 }

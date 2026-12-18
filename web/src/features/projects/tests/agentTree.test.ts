@@ -267,7 +267,7 @@ describe("agentTree", () => {
           worktreePath: "/wt/child",
           agent: "command",
           taskTitle: "Run migration",
-          status: "succeeded",
+          status: "active",
         }),
         makeWorker({
           dispatchId: "dsp_3",
@@ -278,7 +278,7 @@ describe("agentTree", () => {
           worktreePath: "/wt/child",
           agent: "command",
           taskTitle: "Depth 3 check",
-          status: "failed",
+          status: "active",
         }),
       ],
     };
@@ -305,12 +305,151 @@ describe("agentTree", () => {
 
     const depth2 = depth1.children[0];
     expect(depth2.label).toBe("Run migration");
-    expect(depth2.badge).toBe("Finished");
+    expect(depth2.badge).toBe("Running");
     expect(depth2.children).toHaveLength(1);
 
     const depth3 = depth2.children[0];
     expect(depth3.label).toBe("Depth 3 check");
-    expect(depth3.badge).toBe("Failed");
+    expect(depth3.badge).toBe("Running");
+  });
+
+  it("detaches finished child workers, honors live done state, and ignores dead or stopped ghost workers", () => {
+    const spaces = [
+      makeSpace("sp-main", "/repos/app"),
+      makeSpace("sp-child", "/wt/child"),
+    ];
+    const agents: Record<string, AgentEntity_Serialize> = {
+      "1": makeAgentEntity({
+        ptyId: 1,
+        leafId: 10,
+        tabId: 100,
+        agent: "claude",
+        state: "working",
+        provenance: "hook",
+      }),
+      "2": makeAgentEntity({
+        ptyId: 2,
+        leafId: 21,
+        tabId: 201,
+        agent: "codex",
+        state: "done",
+        provenance: "osc",
+      }),
+      "3": makeAgentEntity({
+        ptyId: 3,
+        leafId: 22,
+        tabId: 202,
+        agent: "codex",
+        state: "idle",
+        provenance: "hook",
+      }),
+      "4": makeAgentEntity({
+        ptyId: 4,
+        leafId: 23,
+        tabId: 203,
+        agent: "codex",
+        state: "exited",
+        provenance: "process",
+      }),
+    };
+    const tree: OrchestrationAgentTree_Serialize = {
+      panes: [
+        { paneId: 10, tabId: 100, spaceId: "sp-main", title: null },
+        { paneId: 21, tabId: 201, spaceId: "sp-child", title: null },
+        { paneId: 22, tabId: 202, spaceId: "sp-child", title: null },
+        { paneId: 23, tabId: 203, spaceId: "sp-child", title: null },
+        { paneId: 24, tabId: 204, spaceId: "sp-child", title: null },
+        { paneId: 25, tabId: 205, spaceId: "sp-child", title: null },
+      ],
+      workers: [
+        makeWorker({
+          dispatchId: "dsp_done_live",
+          paneId: 21,
+          parentPaneId: 10,
+          tabId: 201,
+          spaceId: "sp-child",
+          worktreePath: "/wt/child",
+          agent: "codex",
+          taskTitle: "Turn complete worker",
+          status: "active",
+        }),
+        makeWorker({
+          dispatchId: "dsp_settled",
+          paneId: 22,
+          parentPaneId: 10,
+          tabId: 202,
+          spaceId: "sp-child",
+          worktreePath: "/wt/child",
+          agent: "codex",
+          taskTitle: "Settled worker",
+          status: "succeeded",
+        }),
+        makeWorker({
+          dispatchId: "dsp_exited",
+          paneId: 23,
+          parentPaneId: 10,
+          tabId: 203,
+          spaceId: "sp-child",
+          worktreePath: "/wt/child",
+          agent: "codex",
+          taskTitle: "Exited worker",
+          status: "active",
+        }),
+        makeWorker({
+          dispatchId: "dsp_failed_fallback",
+          paneId: 24,
+          parentPaneId: 10,
+          tabId: 204,
+          spaceId: "sp-child",
+          worktreePath: "/wt/child",
+          agent: "codex",
+          taskTitle: "Failed fallback worker",
+          status: "failed",
+        }),
+        makeWorker({
+          dispatchId: "dsp_stopped_fallback",
+          paneId: 25,
+          parentPaneId: 10,
+          tabId: 205,
+          spaceId: "sp-child",
+          worktreePath: "/wt/child",
+          agent: "codex",
+          taskTitle: "Stopped fallback worker",
+          status: "stopped",
+        }),
+        makeWorker({
+          dispatchId: "dsp_ghost",
+          paneId: 99,
+          parentPaneId: 10,
+          tabId: 999,
+          spaceId: "sp-child",
+          worktreePath: "/wt/child",
+          agent: "codex",
+          taskTitle: "Ghost missing pane",
+          status: "active",
+        }),
+      ],
+    };
+
+    const result = buildWorktreeAgentTrees(
+      ["/repos/app", "/wt/child"],
+      spaces,
+      agents,
+      tree,
+    );
+
+    const mainNodes = result.byWorktreePath.get("/repos/app") ?? [];
+    expect(mainNodes).toHaveLength(1);
+    expect(mainNodes[0].children.map((n) => [n.label, n.badge])).toEqual([
+      ["Turn complete worker", "Finished"],
+    ]);
+
+    const childNodes = result.byWorktreePath.get("/wt/child") ?? [];
+    expect(childNodes.map((n) => [n.label, n.badge])).toEqual([
+      ["Settled worker", "Finished"],
+      ["Exited worker", "Exited"],
+      ["Failed fallback worker", "Failed"],
+    ]);
   });
 
   it("breaks cycles safely when parentPaneId forms a loop", () => {

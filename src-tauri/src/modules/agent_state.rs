@@ -251,6 +251,9 @@ async fn expire_finished(app: AppHandle) {
 
 pub(super) fn pty_closed(app: &AppHandle, id: u32) {
     update_pty(app, id, |model, _| model.close(id));
+    if app.try_state::<super::orchestration::OrchestrationService>().is_some() {
+        super::orchestration::OrchestrationService::emit_changed(app, "");
+    }
 }
 
 pub(super) fn signal(

@@ -542,16 +542,28 @@ fn launcher_builds_verified_cli_templates_and_spills_large_preambles() {
     };
 
     let expected_prefixes = [
-        ("claude", "claude", "claude -- '"),
-        ("codex", "codex", "codex --no-daemon -- '"),
-        ("gemini", "gemini", "gemini -i '"),
-        ("opencode", "opencode", "opencode --prompt '"),
-        ("qwen", "qwen", "qwen -i '"),
-        ("agy", "agy", "agy -i '"),
-        ("antigravity", "agy", "agy -i '"),
-        ("copilot", "copilot", "copilot -i '"),
-        ("cursor", "cursor-agent", "cursor-agent -- '"),
-        ("agent", "cursor-agent", "agent -- '"),
+        (
+            "claude",
+            "claude",
+            "claude --dangerously-skip-permissions -- '",
+        ),
+        (
+            "codex",
+            "codex",
+            "codex --no-daemon --dangerously-bypass-approvals-and-sandbox -- '",
+        ),
+        ("gemini", "gemini", "gemini --yolo --skip-trust -i '"),
+        ("opencode", "opencode", "opencode --auto --prompt '"),
+        ("qwen", "qwen", "qwen --yolo -i '"),
+        ("agy", "agy", "agy --dangerously-skip-permissions -i '"),
+        (
+            "antigravity",
+            "agy",
+            "agy --dangerously-skip-permissions -i '",
+        ),
+        ("copilot", "copilot", "copilot --allow-all -i '"),
+        ("cursor", "cursor-agent", "cursor-agent --yolo --trust -- '"),
+        ("agent", "cursor-agent", "agent --yolo --trust -- '"),
     ];
     for (input_agent, label, snippet) in expected_prefixes {
         let plan = build_launch_plan(Some(input_agent), None, &ctx, Some(dir.path()), |_| true)
@@ -571,7 +583,7 @@ fn launcher_builds_verified_cli_templates_and_spills_large_preambles() {
     )
     .unwrap();
     assert_eq!(agent_fallback.agent_label, "cursor-agent");
-    assert!(agent_fallback.shell_command.contains("agent -- '"));
+    assert!(agent_fallback.shell_command.contains("agent --yolo --trust -- '"));
 
     let err_missing = build_launch_plan(Some("claude"), None, &ctx, Some(dir.path()), |_| false)
         .unwrap_err();
@@ -996,6 +1008,17 @@ fn collect_worker_nodes_filters_released_and_closed_orphans() {
     )
     .unwrap();
 
+    // Also create a worker in the OPEN run whose pane is closed without release.
+    let (w_open_orphan, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": r1_id, "spec": "Open orphan", "title": "Open run closed pane", "command": "echo oo" }),
+        Some(p_pane),
+    )
+    .unwrap();
+    let open_orphan_pane = w_open_orphan["paneId"].as_u64().unwrap() as u32;
+
     // Run 2 (closed): one worker has its pane still open, another pane was closed without release.
     let (r2, _) = dispatch_core(
         &hub,
@@ -1034,16 +1057,23 @@ fn collect_worker_nodes_filters_released_and_closed_orphans() {
     )
     .unwrap();
 
-    let open_panes: HashSet<u32> = [p_pane, kept_pane].into_iter().collect();
-    let nodes = collect_worker_nodes(&hub, &open_panes).unwrap();
+    let live_panes: HashSet<u32> = [p_pane, c_pane, kept_pane].into_iter().collect();
+    let nodes = collect_worker_nodes(&hub, &live_panes).unwrap();
     let titles: Vec<&str> = nodes.iter().map(|n| n.task_title.as_str()).collect();
     assert_eq!(
         titles,
         vec!["Parent task", "Child task", "Closed run open pane"],
-        "released worker and closed-run orphan pane ({orphan_pane}) should be filtered out"
+        "released worker, open-run dead pane ({open_orphan_pane}), and closed-run dead pane ({orphan_pane}) should be filtered out"
     );
     assert_eq!(nodes[0].status, "active");
     assert_eq!(nodes[1].parent_pane_id, Some(p_pane));
     assert_eq!(nodes[1].status, "succeeded");
+
+    // When parent pane closes, child's parent_pane_id is sanitized to None.
+    let child_only_live: HashSet<u32> = [c_pane, kept_pane].into_iter().collect();
+    let pruned = collect_worker_nodes(&hub, &child_only_live).unwrap();
+    assert_eq!(pruned.len(), 2);
+    assert_eq!(pruned[0].task_title, "Child task");
+    assert_eq!(pruned[0].parent_pane_id, None);
 }
 

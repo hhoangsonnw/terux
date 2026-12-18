@@ -234,8 +234,9 @@ export function ProjectsView(props: Props) {
   });
 
   const liveAgentPaneKey = createMemo(() => {
+    const spaceKey = props.spaces.map((s) => s.id).join(",");
     const entities = terminalAgents();
-    if (!entities) return "";
+    if (!entities) return spaceKey;
     const ids: number[] = [];
     const seen = new Set<number>();
     for (const entity of Object.values(entities)) {
@@ -248,7 +249,7 @@ export function ProjectsView(props: Props) {
       }
     }
     ids.sort((a, b) => a - b);
-    return ids.join(",");
+    return `${spaceKey}|${ids.join(",")}`;
   });
 
   const reactiveVisibleWorktreePaths = createMemo(() => {
