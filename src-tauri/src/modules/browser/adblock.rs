@@ -59,7 +59,8 @@ const YOUTUBE_AD_PATHS: &[&str] = &[
     "youtube\\.com/ptracking",
     "youtube\\.com/get_midroll_info",
     "youtube\\.com/youtubei/v1/log_event",
-    "googlevideo\\.com/.*[&?](?:oad|ctier)=",
+    "googlevideo\\.com/.*[&?]oad=",
+    "googlevideo\\.com/.*[&?]ctier=",
 ];
 
 const GENERAL_COSMETIC_SELECTOR: &str = "ins.adsbygoogle, iframe[id^=\"google_ads_iframe\"], div[id^=\"div-gpt-ad\"], [data-google-query-id]";
@@ -604,7 +605,13 @@ mod tests {
         let arr = parsed.as_array().expect("rule array");
         assert_eq!(arr.len(), count as usize);
         for rule in arr {
-            assert!(rule["trigger"]["url-filter"].is_string());
+            let url_filter = rule["trigger"]["url-filter"]
+                .as_str()
+                .expect("url-filter string");
+            assert!(
+                !url_filter.contains('|') && !url_filter.contains("(?:"),
+                "WebKit Content Blocker rejects regex disjunctions: {url_filter}"
+            );
             assert!(rule["action"]["type"].is_string());
             if rule["trigger"]["load-type"].is_array() {
                 let rtypes = rule["trigger"]["resource-type"]
