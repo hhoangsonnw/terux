@@ -7,6 +7,12 @@ use terax_state::workspace::TabId;
 pub const BROWSER_SHORTCUT_EVENT: &str = "terax:browser-shortcut";
 pub const BROWSER_SAVE_LOGIN_EVENT: &str = "terax:browser-save-login-prompt";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenshotFormat {
+    Png,
+    Jpeg,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NavState {
     pub can_go_back: bool,
@@ -111,8 +117,8 @@ mod imp {
     };
 
     use super::{
-        BROWSER_SHORTCUT_EVENT, BrowserFindResult, BrowserShortcutEvent, NavState, clamp_zoom,
-        map_browser_shortcut,
+        BROWSER_SHORTCUT_EVENT, BrowserFindResult, BrowserShortcutEvent, NavState, ScreenshotFormat,
+        clamp_zoom, map_browser_shortcut,
     };
 
     const LOGIN_HANDLER_NAME: &str = "teruxLoginSubmit";
@@ -2478,14 +2484,16 @@ mod imp {
             .map_err(|_| "webview disposed during setPageZoom".to_owned())?
     }
 
-    async fn capture_wk_snapshot(
+    async fn capture_wk_snapshot_bytes(
         app: &AppHandle,
         key: SubTabKey,
+        format: ScreenshotFormat,
         max_width: Option<f64>,
         jpeg_quality: Option<f64>,
+        after_screen_updates: bool,
         timeout_ms: u64,
-    ) -> Result<Option<String>, String> {
-        let (tx, rx) = oneshot::channel::<Option<String>>();
+    ) -> Result<Option<Vec<u8>>, String> {
+        let (tx, rx) = oneshot::channel::<Option<Vec<u8>>>();
         let tx_cell = RefCell::new(Some(tx));
         with_target_wk(app, key, move |wk_opt| {
             let Some(wk) = wk_opt else {
@@ -2507,7 +2515,7 @@ mod imp {
                 }
                 let cb_tx = Rc::new(tx_cell);
                 let block = RcBlock::new(move |image: *mut AnyObject, _err: *mut AnyObject| {
-                    let data_url = if image.is_null() {
+                    let encoded = if image.is_null() {
                         None
                     } else {
                         objc2::exception::catch(AssertUnwindSafe(|| {
@@ -2520,59 +2528,73 @@ mod imp {
                             if rep.is_null() {
                                 return None;
                             }
-                            let props: Retained<NSDictionary<NSString, AnyObject>> =
-                                if let Some(quality) = jpeg_quality {
-                                    let k = NSString::from_str("NSImageCompressionFactor");
-                                    let v = NSNumber::numberWithDouble(quality);
-                                    let v_obj: &AnyObject =
-                                        &*(Retained::as_ptr(&v).cast::<AnyObject>());
-                                    NSDictionary::from_slices(&[&*k], &[v_obj])
-                                } else {
-                                    NSDictionary::from_slices::<NSString>(&[], &[])
-                                };
-                            // NSBitmapImageFileType::JPEG = 3
-                            let jpeg: *mut AnyObject = msg_send![
+                            let (file_type, props): (
+                                usize,
+                                Retained<NSDictionary<NSString, AnyObject>>,
+                            ) = match format {
+                                // NSBitmapImageFileType::PNG = 4
+                                ScreenshotFormat::Png => {
+                                    (4_usize, NSDictionary::from_slices::<NSString>(&[], &[]))
+                                }
+                                // NSBitmapImageFileType::JPEG = 3
+                                ScreenshotFormat::Jpeg => {
+                                    let props = if let Some(quality) = jpeg_quality {
+                                        let k = NSString::from_str("NSImageCompressionFactor");
+                                        let v = NSNumber::numberWithDouble(quality);
+                                        let v_obj: &AnyObject =
+                                            &*(Retained::as_ptr(&v).cast::<AnyObject>());
+                                        NSDictionary::from_slices(&[&*k], &[v_obj])
+                                    } else {
+                                        NSDictionary::from_slices::<NSString>(&[], &[])
+                                    };
+                                    (3_usize, props)
+                                }
+                            };
+                            let rep_data: *mut AnyObject = msg_send![
                                 rep,
-                                representationUsingType: 3_usize,
+                                representationUsingType: file_type,
                                 properties: &*props
                             ];
-                            if jpeg.is_null() {
+                            if rep_data.is_null() {
                                 return None;
                             }
-                            let bytes: *const u8 = msg_send![jpeg, bytes];
-                            let len: usize = msg_send![jpeg, length];
+                            let bytes: *const u8 = msg_send![rep_data, bytes];
+                            let len: usize = msg_send![rep_data, length];
                             if bytes.is_null() || len == 0 {
                                 return None;
                             }
-                            let slice = slice::from_raw_parts(bytes, len);
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
-                            Some(format!("data:image/jpeg;base64,{b64}"))
+                            Some(slice::from_raw_parts(bytes, len).to_vec())
                         }))
                         .ok()
                         .flatten()
                     };
                     if let Some(tx) = cb_tx.borrow_mut().take() {
-                        let _ = tx.send(data_url);
+                        let _ = tx.send(encoded);
                     }
                 });
-                let cfg_ref = max_width.and_then(|width_px| {
-                    AnyClass::get(c"WKSnapshotConfiguration").map(|cls| {
-                        let alloc: Allocated<AnyObject> = msg_send![cls, alloc];
-                        let cfg: Retained<AnyObject> = msg_send![alloc, init];
-                        let num = NSNumber::numberWithDouble(width_px);
-                        let has_w: bool =
-                            msg_send![&*cfg, respondsToSelector: sel!(setSnapshotWidth:)];
-                        if has_w {
-                            let _: () = msg_send![&*cfg, setSnapshotWidth: &*num];
-                        }
-                        let has_after: bool =
-                            msg_send![&*cfg, respondsToSelector: sel!(setAfterScreenUpdates:)];
-                        if has_after {
-                            let _: () = msg_send![&*cfg, setAfterScreenUpdates: false];
-                        }
-                        cfg
+                let cfg_ref = (max_width.is_some() || after_screen_updates)
+                    .then(|| {
+                        AnyClass::get(c"WKSnapshotConfiguration").map(|cls| {
+                            let alloc: Allocated<AnyObject> = msg_send![cls, alloc];
+                            let cfg: Retained<AnyObject> = msg_send![alloc, init];
+                            if let Some(width_px) = max_width {
+                                let num = NSNumber::numberWithDouble(width_px);
+                                let has_w: bool =
+                                    msg_send![&*cfg, respondsToSelector: sel!(setSnapshotWidth:)];
+                                if has_w {
+                                    let _: () = msg_send![&*cfg, setSnapshotWidth: &*num];
+                                }
+                            }
+                            let has_after: bool =
+                                msg_send![&*cfg, respondsToSelector: sel!(setAfterScreenUpdates:)];
+                            if has_after {
+                                let _: () =
+                                    msg_send![&*cfg, setAfterScreenUpdates: after_screen_updates];
+                            }
+                            cfg
+                        })
                     })
-                });
+                    .flatten();
                 let cfg_ptr: *const AnyObject = cfg_ref
                     .as_deref()
                     .map_or(std::ptr::null(), |c| c as *const AnyObject);
@@ -2595,17 +2617,63 @@ mod imp {
         app: &AppHandle,
         key: SubTabKey,
     ) -> Result<Option<String>, String> {
-        capture_wk_snapshot(app, key, Some(960.0), Some(0.55), 80).await
+        let bytes = capture_wk_snapshot_bytes(
+            app,
+            key,
+            ScreenshotFormat::Jpeg,
+            Some(960.0),
+            Some(0.55),
+            false,
+            80,
+        )
+        .await?;
+        Ok(bytes.map(|raw| {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+            format!("data:image/jpeg;base64,{b64}")
+        }))
     }
 
     pub async fn capture_compact_sleep_thumbnail(
         app: &AppHandle,
         key: SubTabKey,
     ) -> Option<String> {
-        capture_wk_snapshot(app, key, Some(640.0), Some(0.5), 150)
-            .await
-            .ok()
-            .flatten()
+        capture_wk_snapshot_bytes(
+            app,
+            key,
+            ScreenshotFormat::Jpeg,
+            Some(640.0),
+            Some(0.5),
+            false,
+            150,
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|raw| {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+            format!("data:image/jpeg;base64,{b64}")
+        })
+    }
+
+    pub async fn capture_screenshot_bytes(
+        app: &AppHandle,
+        key: SubTabKey,
+        format: ScreenshotFormat,
+        max_width: Option<f64>,
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        let jpeg_quality = (format == ScreenshotFormat::Jpeg).then_some(0.85);
+        capture_wk_snapshot_bytes(
+            app,
+            key,
+            format,
+            max_width,
+            jpeg_quality,
+            true,
+            timeout_ms.clamp(500, 30_000),
+        )
+        .await?
+        .ok_or_else(|| "failed to capture browser screenshot".to_owned())
     }
 
     async fn eval_js_i64(app: &AppHandle, key: SubTabKey, script: String) -> Option<i64> {
@@ -2681,6 +2749,80 @@ mod imp {
             let _ = tx.send(res);
         })?;
         rx.await
+            .map_err(|_| "webview disposed during evaluateJavaScript".to_owned())?
+    }
+
+    pub async fn eval_js_string(
+        app: &AppHandle,
+        key: SubTabKey,
+        script: &str,
+        timeout_ms: u64,
+    ) -> Result<String, String> {
+        let owned = script.to_owned();
+        let (tx, rx) = oneshot::channel::<Result<String, String>>();
+        with_target_wk(app, key, move |wk_opt| {
+            let cb_tx = Rc::new(RefCell::new(Some(tx)));
+            let Some(wk) = wk_opt else {
+                if let Some(tx) = cb_tx.borrow_mut().take() {
+                    let _ = tx.send(Err("webview was closed".to_owned()));
+                }
+                return;
+            };
+            let cb_tx_err = Rc::clone(&cb_tx);
+            let invoke_res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let ns_script = NSString::from_str(&owned);
+                let block = RcBlock::new(move |val: *mut AnyObject, err: *mut AnyObject| {
+                    let outcome = if !err.is_null() {
+                        let msg = objc2::exception::catch(AssertUnwindSafe(|| {
+                            let desc: *mut NSString = msg_send![err, localizedDescription];
+                            nsstring_to_rust(desc)
+                        }))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "JavaScript evaluation failed".to_owned());
+                        Err(msg)
+                    } else if val.is_null() {
+                        Ok(String::new())
+                    } else {
+                        let text = objc2::exception::catch(AssertUnwindSafe(|| {
+                            let is_str: bool = msg_send![val, respondsToSelector: sel!(UTF8String)];
+                            if is_str {
+                                return nsstring_to_rust(val.cast::<NSString>());
+                            }
+                            let has_sv: bool =
+                                msg_send![val, respondsToSelector: sel!(stringValue)];
+                            if has_sv {
+                                let sv: *mut NSString = msg_send![val, stringValue];
+                                return nsstring_to_rust(sv);
+                            }
+                            let desc: *mut NSString = msg_send![val, description];
+                            nsstring_to_rust(desc)
+                        }))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                        Ok(text)
+                    };
+                    if let Some(tx) = cb_tx.borrow_mut().take() {
+                        let _ = tx.send(outcome);
+                    }
+                });
+                let _: () = msg_send![
+                    wk,
+                    evaluateJavaScript: &*ns_script,
+                    completionHandler: &*block
+                ];
+            }));
+            if let Err(err) = invoke_res {
+                if let Some(tx) = cb_tx_err.borrow_mut().take() {
+                    let _ = tx.send(Err(objc_error("evaluateJavaScript", err)));
+                }
+            }
+        })?;
+        let clamped_ms = timeout_ms.clamp(200, 60_000);
+        tokio::time::timeout(Duration::from_millis(clamped_ms), rx)
+            .await
+            .map_err(|_| format!("JavaScript evaluation timed out after {clamped_ms} ms"))?
             .map_err(|_| "webview disposed during evaluateJavaScript".to_owned())?
     }
 
@@ -3367,6 +3509,16 @@ mod imp {
         Ok(None)
     }
 
+    pub async fn capture_screenshot_bytes(
+        _app: &AppHandle,
+        _key: SubTabKey,
+        _format: super::ScreenshotFormat,
+        _max_width: Option<f64>,
+        _timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        Err("browser screenshot capture requires macOS WKWebView".to_owned())
+    }
+
     pub async fn current_url(app: &AppHandle, key: SubTabKey) -> Result<String, String> {
         child_webview(app, key)?
             .url()
@@ -3378,6 +3530,89 @@ mod imp {
         child_webview(app, key)?
             .eval(script)
             .map_err(|e| e.to_string())
+    }
+
+    pub async fn eval_js_string(
+        _app: &AppHandle,
+        _key: SubTabKey,
+        _script: &str,
+        _timeout_ms: u64,
+    ) -> Result<String, String> {
+        Err("JavaScript evaluation with return value requires macOS WKWebView".to_owned())
+    }
+
+    pub async fn eval_js_string(
+        app: &AppHandle,
+        key: SubTabKey,
+        script: &str,
+        timeout_ms: u64,
+    ) -> Result<String, String> {
+        let owned = script.to_owned();
+        let (tx, rx) = oneshot::channel::<Result<String, String>>();
+        with_target_wk(app, key, move |wk_opt| {
+            let cb_tx = Rc::new(RefCell::new(Some(tx)));
+            let Some(wk) = wk_opt else {
+                if let Some(tx) = cb_tx.borrow_mut().take() {
+                    let _ = tx.send(Err("webview was closed".to_owned()));
+                }
+                return;
+            };
+            let cb_tx_err = Rc::clone(&cb_tx);
+            let invoke_res = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let ns_script = NSString::from_str(&owned);
+                let block = RcBlock::new(move |val: *mut AnyObject, err: *mut AnyObject| {
+                    let outcome = if !err.is_null() {
+                        let msg = objc2::exception::catch(AssertUnwindSafe(|| {
+                            let desc: *mut NSString = msg_send![err, localizedDescription];
+                            nsstring_to_rust(desc)
+                        }))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "JavaScript evaluation failed".to_owned());
+                        Err(msg)
+                    } else if val.is_null() {
+                        Ok(String::new())
+                    } else {
+                        let text = objc2::exception::catch(AssertUnwindSafe(|| {
+                            let is_str: bool = msg_send![val, respondsToSelector: sel!(UTF8String)];
+                            if is_str {
+                                return nsstring_to_rust(val.cast::<NSString>());
+                            }
+                            let has_sv: bool =
+                                msg_send![val, respondsToSelector: sel!(stringValue)];
+                            if has_sv {
+                                let sv: *mut NSString = msg_send![val, stringValue];
+                                return nsstring_to_rust(sv);
+                            }
+                            let desc: *mut NSString = msg_send![val, description];
+                            nsstring_to_rust(desc)
+                        }))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                        Ok(text)
+                    };
+                    if let Some(tx) = cb_tx.borrow_mut().take() {
+                        let _ = tx.send(outcome);
+                    }
+                });
+                let _: () = msg_send![
+                    wk,
+                    evaluateJavaScript: &*ns_script,
+                    completionHandler: &*block
+                ];
+            }));
+            if let Err(err) = invoke_res {
+                if let Some(tx) = cb_tx_err.borrow_mut().take() {
+                    let _ = tx.send(Err(objc_error("evaluateJavaScript", err)));
+                }
+            }
+        })?;
+        let clamped_ms = timeout_ms.clamp(200, 60_000);
+        tokio::time::timeout(Duration::from_millis(clamped_ms), rx)
+            .await
+            .map_err(|_| format!("JavaScript evaluation timed out after {clamped_ms} ms"))?
+            .map_err(|_| "webview disposed during evaluateJavaScript".to_owned())?
     }
 
     pub fn eval_js_fire_and_forget(app: &AppHandle, key: SubTabKey, script: &str) {
@@ -3444,12 +3679,13 @@ mod imp {
 }
 
 pub use imp::{
-    apply_webkit_content_blocker, capture_compact_sleep_thumbnail, capture_snapshot_data_url,
-    clear_find, close_native_webview, create_native_webview, current_url,
-    detect_password_field, discard_sleeping_state, eval_js, eval_js_fire_and_forget,
-    find_in_page, go_back, go_forward, has_native_webview, install_memory_pressure_monitor,
-    navigate_native, probe_live_media_flags, query_nav_state, read_scroll_position, reload,
-    set_native_bounds, set_page_zoom, sleep_native_webview, stop_loading, toggle_devtools,
+    apply_webkit_content_blocker, capture_compact_sleep_thumbnail, capture_screenshot_bytes,
+    capture_snapshot_data_url, clear_find, close_native_webview, create_native_webview,
+    current_url, detect_password_field, discard_sleeping_state, eval_js, eval_js_fire_and_forget,
+    eval_js_string, find_in_page, go_back, go_forward, has_native_webview,
+    install_memory_pressure_monitor, navigate_native, probe_live_media_flags, query_nav_state,
+    read_scroll_position, reload, set_native_bounds, set_page_zoom, sleep_native_webview,
+    stop_loading, toggle_devtools,
 };
 
 pub async fn load_file_url(

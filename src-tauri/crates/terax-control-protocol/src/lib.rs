@@ -27,6 +27,20 @@ pub const METHOD_TERMINAL_READ: &str = "terminal.read";
 pub const METHOD_TERMINAL_SEND: &str = "terminal.send";
 pub const METHOD_TERMINAL_WAIT: &str = "terminal.wait";
 pub const METHOD_TERMINAL_CLOSE: &str = "terminal.close";
+pub const METHOD_BROWSER_LIST: &str = "browser.list";
+pub const METHOD_BROWSER_OPEN: &str = "browser.open";
+pub const METHOD_BROWSER_GOTO: &str = "browser.goto";
+pub const METHOD_BROWSER_NAV: &str = "browser.nav";
+pub const METHOD_BROWSER_SNAPSHOT: &str = "browser.snapshot";
+pub const METHOD_BROWSER_CLICK: &str = "browser.click";
+pub const METHOD_BROWSER_FILL: &str = "browser.fill";
+pub const METHOD_BROWSER_TYPE: &str = "browser.type";
+pub const METHOD_BROWSER_SELECT: &str = "browser.select";
+pub const METHOD_BROWSER_SCROLL: &str = "browser.scroll";
+pub const METHOD_BROWSER_EVAL: &str = "browser.eval";
+pub const METHOD_BROWSER_WAIT: &str = "browser.wait";
+pub const METHOD_BROWSER_SCREENSHOT: &str = "browser.screenshot";
+pub const METHOD_BROWSER_CLOSE: &str = "browser.close";
 pub const SERVER_RESPONSE_ID: &str = "server";
 pub const METHODS: &[&str] = &[
     METHOD_PING,
@@ -48,6 +62,20 @@ pub const METHODS: &[&str] = &[
     METHOD_TERMINAL_SEND,
     METHOD_TERMINAL_WAIT,
     METHOD_TERMINAL_CLOSE,
+    METHOD_BROWSER_LIST,
+    METHOD_BROWSER_OPEN,
+    METHOD_BROWSER_GOTO,
+    METHOD_BROWSER_NAV,
+    METHOD_BROWSER_SNAPSHOT,
+    METHOD_BROWSER_CLICK,
+    METHOD_BROWSER_FILL,
+    METHOD_BROWSER_TYPE,
+    METHOD_BROWSER_SELECT,
+    METHOD_BROWSER_SCROLL,
+    METHOD_BROWSER_EVAL,
+    METHOD_BROWSER_WAIT,
+    METHOD_BROWSER_SCREENSHOT,
+    METHOD_BROWSER_CLOSE,
 ];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -237,6 +265,20 @@ mod tests {
                 "terminal.send",
                 "terminal.wait",
                 "terminal.close",
+                "browser.list",
+                "browser.open",
+                "browser.goto",
+                "browser.nav",
+                "browser.snapshot",
+                "browser.click",
+                "browser.fill",
+                "browser.type",
+                "browser.select",
+                "browser.scroll",
+                "browser.eval",
+                "browser.wait",
+                "browser.screenshot",
+                "browser.close",
             ]
         );
         let unique: std::collections::HashSet<&str> = METHODS.iter().copied().collect();

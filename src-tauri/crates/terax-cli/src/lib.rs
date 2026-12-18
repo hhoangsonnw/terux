@@ -10,11 +10,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use terax_control_protocol::{
     CallerContext, ControlDescriptor, ControlRequest, ControlResponse, MAX_RESPONSE_BYTES,
-    MAX_TIMEOUT_MS, METHOD_CAPABILITIES, METHOD_IDENTIFY, METHOD_OPEN, METHOD_PING,
-    METHOD_PROJECT_LIST, METHOD_SPACE_FOCUS, METHOD_SPACE_LIST, METHOD_TERMINAL_CLOSE,
-    METHOD_TERMINAL_CREATE, METHOD_TERMINAL_LIST, METHOD_TERMINAL_READ, METHOD_TERMINAL_SEND,
-    METHOD_TERMINAL_SPLIT, METHOD_TERMINAL_WAIT, METHOD_WORKTREE_ARCHIVE, METHOD_WORKTREE_CREATE,
-    METHOD_WORKTREE_LIST, METHOD_WORKTREE_OPEN, OpenParams, PROTOCOL_VERSION, SERVER_RESPONSE_ID,
+    MAX_TIMEOUT_MS, METHOD_BROWSER_CLICK, METHOD_BROWSER_CLOSE, METHOD_BROWSER_EVAL,
+    METHOD_BROWSER_FILL, METHOD_BROWSER_GOTO, METHOD_BROWSER_LIST, METHOD_BROWSER_NAV,
+    METHOD_BROWSER_OPEN, METHOD_BROWSER_SCREENSHOT, METHOD_BROWSER_SCROLL, METHOD_BROWSER_SELECT,
+    METHOD_BROWSER_SNAPSHOT, METHOD_BROWSER_TYPE, METHOD_BROWSER_WAIT, METHOD_CAPABILITIES,
+    METHOD_IDENTIFY, METHOD_OPEN, METHOD_PING, METHOD_PROJECT_LIST, METHOD_SPACE_FOCUS,
+    METHOD_SPACE_LIST, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_CREATE, METHOD_TERMINAL_LIST,
+    METHOD_TERMINAL_READ, METHOD_TERMINAL_SEND, METHOD_TERMINAL_SPLIT, METHOD_TERMINAL_WAIT,
+    METHOD_WORKTREE_ARCHIVE, METHOD_WORKTREE_CREATE, METHOD_WORKTREE_LIST, METHOD_WORKTREE_OPEN,
+    OpenParams, PROTOCOL_VERSION, SERVER_RESPONSE_ID,
 };
 
 pub mod hook;
@@ -199,12 +203,11 @@ fn parse_args(mut args: Vec<OsString>) -> Result<Config, CliError> {
         Some("worktree") => parse_worktree(args)?,
         Some("space") => parse_space(args)?,
         Some("terminal") => parse_terminal(args)?,
-        Some(group @ ("browser" | "skill")) => {
+        Some("browser") => parse_browser(args)?,
+        Some("skill") => {
             return Err(CliError::new(
                 "unsupported_command",
-                format!(
-                    "'{group}' commands are not enabled yet in this build; supported commands: ping, capabilities, identify, open, project, worktree, space, terminal, hook"
-                ),
+                "'skill' commands are not enabled yet in this build; supported commands: ping, capabilities, identify, open, project, worktree, space, terminal, browser, hook",
                 EXIT_USAGE,
             ));
         }
@@ -798,6 +801,599 @@ fn parse_terminal_close(args: Vec<OsString>) -> Result<Action, CliError> {
     })
 }
 
+fn parse_u32_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<u32, CliError> {
+    let raw = take_flag_value(args, index, flag)?;
+    raw.parse::<u32>()
+        .ok()
+        .ok_or_else(|| usage_error(format!("{flag} requires an unsigned integer")))
+}
+
+fn parse_positive_usize_flag(
+    args: &[OsString],
+    index: &mut usize,
+    flag: &str,
+) -> Result<usize, CliError> {
+    let raw = take_flag_value(args, index, flag)?;
+    raw.parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| usage_error(format!("{flag} requires a positive integer")))
+}
+
+fn parse_f64_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<f64, CliError> {
+    let raw = take_flag_value(args, index, flag)?;
+    raw.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| usage_error(format!("{flag} requires a finite number")))
+}
+
+fn parse_browser(mut args: Vec<OsString>) -> Result<Action, CliError> {
+    match take_subcommand(&mut args, "browser")?.as_str() {
+        "--help" => Ok(Action::Help),
+        "list" => parse_browser_list(args),
+        "open" => parse_browser_open(args),
+        "goto" => parse_browser_goto(args),
+        "back" => parse_browser_tab_subtab_only(
+            args,
+            METHOD_BROWSER_NAV,
+            Some("back"),
+            Some(15_000),
+            "browser back",
+        ),
+        "forward" => parse_browser_tab_subtab_only(
+            args,
+            METHOD_BROWSER_NAV,
+            Some("forward"),
+            Some(15_000),
+            "browser forward",
+        ),
+        "reload" => parse_browser_tab_subtab_only(
+            args,
+            METHOD_BROWSER_NAV,
+            Some("reload"),
+            Some(15_000),
+            "browser reload",
+        ),
+        "stop" => parse_browser_tab_subtab_only(
+            args,
+            METHOD_BROWSER_NAV,
+            Some("stop"),
+            Some(15_000),
+            "browser stop",
+        ),
+        "snapshot" => parse_browser_snapshot(args),
+        "click" => parse_browser_target_only(args, METHOD_BROWSER_CLICK, "browser click"),
+        "fill" => parse_browser_target_value(args, METHOD_BROWSER_FILL, "browser fill", "value", false),
+        "type" => parse_browser_target_value(args, METHOD_BROWSER_TYPE, "browser type", "text", true),
+        "select" => {
+            parse_browser_target_value(args, METHOD_BROWSER_SELECT, "browser select", "value", false)
+        }
+        "scroll" => parse_browser_scroll(args),
+        "eval" => parse_browser_eval(args),
+        "wait" => parse_browser_wait(args),
+        "screenshot" => parse_browser_screenshot(args),
+        "close" => parse_browser_tab_subtab_only(args, METHOD_BROWSER_CLOSE, None, None, "browser close"),
+        other => Err(CliError::new(
+            "unsupported_command",
+            format!(
+                "unsupported browser subcommand '{other}'; expected: list, open, goto, back, forward, reload, stop, snapshot, click, fill, type, select, scroll, eval, wait, screenshot, close"
+            ),
+            EXIT_USAGE,
+        )),
+    }
+}
+
+fn parse_browser_tab_subtab_only(
+    args: Vec<OsString>,
+    method: &'static str,
+    nav_action: Option<&'static str>,
+    timeout_ms: Option<u64>,
+    cmd: &str,
+) -> Result<Action, CliError> {
+    let mut tab_id: Option<u32> = None;
+    let mut sub_tab_id: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--tab") => tab_id = Some(parse_u32_flag(&args, &mut i, "--tab")?),
+            Some("--subtab") => sub_tab_id = Some(parse_u32_flag(&args, &mut i, "--subtab")?),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => return Err(usage_error(format!("unknown {cmd} option '{other}'"))),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let mut params = json!({
+        "tabId": tab_id,
+        "subTabId": sub_tab_id,
+    });
+    if let Some(action) = nav_action {
+        params["action"] = Value::String(action.to_owned());
+    }
+    Ok(Action::Request {
+        method,
+        params,
+        timeout_ms,
+    })
+}
+
+fn parse_browser_list(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut space_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--space") => space_id = Some(take_flag_value(&args, &mut i, "--space")?),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => return Err(usage_error(format!("unknown browser list option '{other}'"))),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    Ok(Action::Request {
+        method: METHOD_BROWSER_LIST,
+        params: json!({ "spaceId": space_id }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_browser_open(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut url: Option<String> = None;
+    let mut space_id: Option<String> = None;
+    let mut focus = true;
+    let mut wait_ready_ms: Option<u64> = None;
+    let mut options = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--") if options => options = false,
+            Some("--help" | "-h") if options => return Ok(Action::Help),
+            Some("--space") if options => {
+                space_id = Some(take_flag_value(&args, &mut i, "--space")?);
+            }
+            Some("--no-focus") if options => focus = false,
+            Some("--wait-ready-ms") if options => {
+                wait_ready_ms = Some(parse_u64_flag(&args, &mut i, "--wait-ready-ms")?);
+            }
+            Some(other) if options && other.starts_with('-') => {
+                return Err(usage_error(format!("unknown browser open option '{other}'")));
+            }
+            Some(other) if url.is_none() => url = Some(other.to_owned()),
+            Some(_) => return Err(usage_error("browser open accepts exactly one <url|path>")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let url = url.ok_or_else(|| usage_error("browser open requires <url|path>"))?;
+    let timeout_ms = match (wait_ready_ms, focus) {
+        (Some(ms), _) => Some((ms.min(30_000).saturating_add(5_000)).min(MAX_TIMEOUT_MS)),
+        (None, true) => Some(10_000),
+        (None, false) => None,
+    };
+    Ok(Action::Request {
+        method: METHOD_BROWSER_OPEN,
+        params: json!({
+            "url": url,
+            "spaceId": space_id,
+            "focus": focus,
+            "waitReadyMs": wait_ready_ms,
+        }),
+        timeout_ms,
+    })
+}
+
+fn parse_browser_goto(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut url: Option<String> = None;
+    let mut tab_id: Option<u32> = None;
+    let mut sub_tab_id: Option<u32> = None;
+    let mut options = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--") if options => options = false,
+            Some("--help" | "-h") if options => return Ok(Action::Help),
+            Some("--tab") if options => tab_id = Some(parse_u32_flag(&args, &mut i, "--tab")?),
+            Some("--subtab") if options => {
+                sub_tab_id = Some(parse_u32_flag(&args, &mut i, "--subtab")?);
+            }
+            Some(other) if options && other.starts_with('-') => {
+                return Err(usage_error(format!("unknown browser goto option '{other}'")));
+            }
+            Some(other) if url.is_none() => url = Some(other.to_owned()),
+            Some(_) => return Err(usage_error("browser goto accepts exactly one <url|path>")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let url = url.ok_or_else(|| usage_error("browser goto requires <url|path>"))?;
+    Ok(Action::Request {
+        method: METHOD_BROWSER_GOTO,
+        params: json!({
+            "url": url,
+            "tabId": tab_id,
+            "subTabId": sub_tab_id,
+        }),
+        timeout_ms: Some(15_000),
+    })
+}
+
+fn parse_browser_snapshot(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut tab_id: Option<u32> = None;
+    let mut sub_tab_id: Option<u32> = None;
+    let mut max_elements: Option<usize> = None;
+    let mut max_text_bytes: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--tab") => tab_id = Some(parse_u32_flag(&args, &mut i, "--tab")?),
+            Some("--subtab") => sub_tab_id = Some(parse_u32_flag(&args, &mut i, "--subtab")?),
+            Some("--max-elements") => {
+                max_elements = Some(parse_positive_usize_flag(&args, &mut i, "--max-elements")?);
+            }
+            Some("--max-text-bytes") => {
+                max_text_bytes =
+                    Some(parse_positive_usize_flag(&args, &mut i, "--max-text-bytes")?);
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => {
+                return Err(usage_error(format!(
+                    "unknown browser snapshot option '{other}'"
+                )));
+            }
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    Ok(Action::Request {
+        method: METHOD_BROWSER_SNAPSHOT,
+        params: json!({
+            "tabId": tab_id,
+            "subTabId": sub_tab_id,
+            "maxElements": max_elements,
+            "maxTextBytes": max_text_bytes,
+        }),
+        timeout_ms: Some(15_000),
+    })
+}
+
+fn parse_browser_target_only(
+    args: Vec<OsString>,
+    method: &'static str,
+    cmd: &str,
+) -> Result<Action, CliError> {
+    let mut target: Option<String> = None;
+    let mut tab_id: Option<u32> = None;
+    let mut sub_tab_id: Option<u32> = None;
+    let mut options = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--") if options => options = false,
+            Some("--help" | "-h") if options => return Ok(Action::Help),
+            Some("--tab") if options => tab_id = Some(parse_u32_flag(&args, &mut i, "--tab")?),
+            Some("--subtab") if options => {
+                sub_tab_id = Some(parse_u32_flag(&args, &mut i, "--subtab")?);
+            }
+            Some(other) if options && other.starts_with('-') => {
+                return Err(usage_error(format!("unknown {cmd} option '{other}'")));
+            }
+            Some(other) if target.is_none() => target = Some(other.to_owned()),
+            Some(_) => return Err(usage_error(format!("{cmd} accepts exactly one <ref|selector>"))),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let target = target.ok_or_else(|| usage_error(format!("{cmd} requires <ref|selector>")))?;
+    Ok(Action::Request {
+        method,
+        params: json!({
+            "target": target,
+            "tabId": tab_id,
+            "subTabId": sub_tab_id,
+        }),
+        timeout_ms: Some(15_000),
+    })
+}
+
+fn parse_browser_target_value(
+    args: Vec<OsString>,
+    method: &'static str,
+    cmd: &str,
+    value_key: &'static str,
+    allow_enter: bool,
+) -> Result<Action, CliError> {
+    let mut target: Option<String> = None;
+    let mut value: Option<String> = None;
+    let mut tab_id: Option<u32> = None;
+    let mut sub_tab_id: Option<u32> = None;
+    let mut enter = false;
+    let mut options = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--") if options => options = false,
+            Some("--help" | "-h") if options => return Ok(Action::Help),
+            Some("--tab") if options => tab_id = Some(parse_u32_flag(&args, &mut i, "--tab")?),
+            Some("--subtab") if options => {
+                sub_tab_id = Some(parse_u32_flag(&args, &mut i, "--subtab")?);
+            }
+            Some("--enter") if options && allow_enter => enter = true,
+            Some(other) if options && other.starts_with('-') => {
+                return Err(usage_error(format!("unknown {cmd} option '{other}'")));
+            }
+            Some(other) if target.is_none() => target = Some(other.to_owned()),
+            Some(other) if value.is_none() => value = Some(other.to_owned()),
+            Some(_) => {
+                return Err(usage_error(format!(
+                    "{cmd} accepts <ref|selector> and <{value_key}>"
+                )));
+            }
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let target = target.ok_or_else(|| usage_error(format!("{cmd} requires <ref|selector>")))?;
+    let value = value.ok_or_else(|| usage_error(format!("{cmd} requires <{value_key}>")))?;
+    let mut params = json!({
+        "target": target,
+        value_key: value,
+        "tabId": tab_id,
+        "subTabId": sub_tab_id,
+    });
+    if allow_enter {
+        params["enter"] = Value::Bool(enter);
+    }
+    Ok(Action::Request {
+        method,
+        params,
+        timeout_ms: Some(15_000),
+    })
+}
+
+fn parse_browser_scroll(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut to: Option<String> = None;
+    let mut x: Option<f64> = None;
+    let mut y: Option<f64> = None;
+    let mut delta_x: Option<f64> = None;
+    let mut delta_y: Option<f64> = None;
+    let mut tab_id: Option<u32> = None;
+    let mut sub_tab_id: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--to") => to = Some(take_flag_value(&args, &mut i, "--to")?),
+            Some("--x") => x = Some(parse_f64_flag(&args, &mut i, "--x")?),
+            Some("--y") => y = Some(parse_f64_flag(&args, &mut i, "--y")?),
+            Some("--delta-x") => delta_x = Some(parse_f64_flag(&args, &mut i, "--delta-x")?),
+            Some("--delta-y") => delta_y = Some(parse_f64_flag(&args, &mut i, "--delta-y")?),
+            Some("--tab") => tab_id = Some(parse_u32_flag(&args, &mut i, "--tab")?),
+            Some("--subtab") => sub_tab_id = Some(parse_u32_flag(&args, &mut i, "--subtab")?),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => {
+                return Err(usage_error(format!(
+                    "unknown browser scroll option '{other}'"
+                )));
+            }
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let has_abs = x.is_some() || y.is_some();
+    let has_delta = delta_x.is_some() || delta_y.is_some();
+    let mode_count = usize::from(to.is_some()) + usize::from(has_abs) + usize::from(has_delta);
+    if mode_count == 0 {
+        return Err(usage_error(
+            "browser scroll requires --to, --x/--y, or --delta-x/--delta-y",
+        ));
+    }
+    if mode_count > 1 {
+        return Err(usage_error(
+            "browser scroll accepts only one of --to, --x/--y, or --delta-x/--delta-y",
+        ));
+    }
+    Ok(Action::Request {
+        method: METHOD_BROWSER_SCROLL,
+        params: json!({
+            "tabId": tab_id,
+            "subTabId": sub_tab_id,
+            "to": to,
+            "x": x,
+            "y": y,
+            "deltaX": delta_x,
+            "deltaY": delta_y,
+        }),
+        timeout_ms: Some(15_000),
+    })
+}
+
+fn parse_browser_eval(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut script: Option<String> = None;
+    let mut tab_id: Option<u32> = None;
+    let mut sub_tab_id: Option<u32> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut options = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--") if options => options = false,
+            Some("--help" | "-h") if options => return Ok(Action::Help),
+            Some("--tab") if options => tab_id = Some(parse_u32_flag(&args, &mut i, "--tab")?),
+            Some("--subtab") if options => {
+                sub_tab_id = Some(parse_u32_flag(&args, &mut i, "--subtab")?);
+            }
+            Some("--timeout-ms") if options => {
+                timeout_ms = Some(parse_u64_flag(&args, &mut i, "--timeout-ms")?);
+            }
+            Some(other) if options && other.starts_with('-') => {
+                return Err(usage_error(format!("unknown browser eval option '{other}'")));
+            }
+            Some(other) if script.is_none() => script = Some(other.to_owned()),
+            Some(_) => return Err(usage_error("browser eval accepts exactly one <js>")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let script = script.ok_or_else(|| usage_error("browser eval requires <js>"))?;
+    let effective_wait = timeout_ms.unwrap_or(10_000);
+    let request_timeout_ms = (effective_wait.saturating_add(5_000)).min(MAX_TIMEOUT_MS);
+    Ok(Action::Request {
+        method: METHOD_BROWSER_EVAL,
+        params: json!({
+            "script": script,
+            "tabId": tab_id,
+            "subTabId": sub_tab_id,
+            "timeoutMs": timeout_ms,
+        }),
+        timeout_ms: Some(request_timeout_ms),
+    })
+}
+
+fn parse_browser_wait(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut condition: Option<String> = None;
+    let mut selector: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut tab_id: Option<u32> = None;
+    let mut sub_tab_id: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--for") => condition = Some(take_flag_value(&args, &mut i, "--for")?),
+            Some("--selector") => selector = Some(take_flag_value(&args, &mut i, "--selector")?),
+            Some("--text") => text = Some(take_flag_value(&args, &mut i, "--text")?),
+            Some("--url") => url = Some(take_flag_value(&args, &mut i, "--url")?),
+            Some("--timeout-ms") => {
+                timeout_ms = Some(parse_u64_flag(&args, &mut i, "--timeout-ms")?);
+            }
+            Some("--tab") => tab_id = Some(parse_u32_flag(&args, &mut i, "--tab")?),
+            Some("--subtab") => sub_tab_id = Some(parse_u32_flag(&args, &mut i, "--subtab")?),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => {
+                return Err(usage_error(format!("unknown browser wait option '{other}'")));
+            }
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let condition =
+        condition.ok_or_else(|| usage_error("browser wait requires --for <load|selector|text|url>"))?;
+    match condition.as_str() {
+        "load" => {
+            if selector.is_some() || text.is_some() || url.is_some() {
+                return Err(usage_error(
+                    "--selector, --text, and --url are not valid with --for load",
+                ));
+            }
+        }
+        "selector" => {
+            if selector.is_none() {
+                return Err(usage_error(
+                    "browser wait --for selector requires --selector <css>",
+                ));
+            }
+            if text.is_some() || url.is_some() {
+                return Err(usage_error("--text and --url are not valid with --for selector"));
+            }
+        }
+        "text" => {
+            if text.is_none() {
+                return Err(usage_error(
+                    "browser wait --for text requires --text <substr>",
+                ));
+            }
+            if selector.is_some() || url.is_some() {
+                return Err(usage_error("--selector and --url are not valid with --for text"));
+            }
+        }
+        "url" => {
+            if url.is_none() {
+                return Err(usage_error(
+                    "browser wait --for url requires --url <substr>",
+                ));
+            }
+            if selector.is_some() || text.is_some() {
+                return Err(usage_error("--selector and --text are not valid with --for url"));
+            }
+        }
+        other => {
+            return Err(usage_error(format!(
+                "invalid --for condition '{other}'; expected: load, selector, text, url"
+            )));
+        }
+    }
+    let effective_wait = timeout_ms.unwrap_or(30_000);
+    let request_timeout_ms = (effective_wait.saturating_add(5_000)).min(MAX_TIMEOUT_MS);
+    Ok(Action::Request {
+        method: METHOD_BROWSER_WAIT,
+        params: json!({
+            "tabId": tab_id,
+            "subTabId": sub_tab_id,
+            "for": condition,
+            "selector": selector,
+            "text": text,
+            "url": url,
+            "timeoutMs": timeout_ms,
+        }),
+        timeout_ms: Some(request_timeout_ms),
+    })
+}
+
+fn parse_browser_screenshot(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut out: Option<String> = None;
+    let mut format: Option<String> = None;
+    let mut max_width: Option<f64> = None;
+    let mut base64 = false;
+    let mut tab_id: Option<u32> = None;
+    let mut sub_tab_id: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--out" | "-o") => out = Some(take_flag_value(&args, &mut i, "--out")?),
+            Some("--format" | "-f") => {
+                let raw = take_flag_value(&args, &mut i, "--format")?;
+                let lower = raw.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "png" | "jpeg" | "jpg") {
+                    return Err(usage_error(format!(
+                        "invalid screenshot format '{raw}'; expected png or jpeg"
+                    )));
+                }
+                format = Some(lower);
+            }
+            Some("--max-width") => {
+                let w = parse_f64_flag(&args, &mut i, "--max-width")?;
+                if w < 1.0 || w > 8_192.0 {
+                    return Err(usage_error("--max-width must be between 1 and 8192"));
+                }
+                max_width = Some(w);
+            }
+            Some("--base64") => base64 = true,
+            Some("--tab") => tab_id = Some(parse_u32_flag(&args, &mut i, "--tab")?),
+            Some("--subtab") => sub_tab_id = Some(parse_u32_flag(&args, &mut i, "--subtab")?),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => {
+                return Err(usage_error(format!(
+                    "unknown browser screenshot option '{other}'"
+                )));
+            }
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    Ok(Action::Request {
+        method: METHOD_BROWSER_SCREENSHOT,
+        params: json!({
+            "tabId": tab_id,
+            "subTabId": sub_tab_id,
+            "out": out,
+            "format": format,
+            "maxWidth": max_width,
+            "base64": base64,
+        }),
+        timeout_ms: Some(15_000),
+    })
+}
+
 fn parse_open(args: Vec<OsString>) -> Result<Action, CliError> {
     let mut path: Option<OsString> = None;
     let mut line = None;
@@ -1373,6 +1969,193 @@ fn print_result(id: &str, method: &str, result: Value, as_json: bool) {
                 str_field(&result, "spaceId"),
             );
         }
+        METHOD_BROWSER_LIST => {
+            let subtabs = result
+                .get("subtabs")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let tabs = result
+                .get("tabs")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if tabs.is_empty() && subtabs.is_empty() {
+                println!("No open browser tabs");
+                return;
+            }
+            for item in tabs {
+                let marker = if item.get("activeSpace").and_then(Value::as_bool) == Some(true)
+                    && item.get("activeTab").and_then(Value::as_bool) == Some(true)
+                {
+                    "*"
+                } else {
+                    " "
+                };
+                let tab = item.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+                println!(
+                    "{marker} tab={tab}  space={}  title={:?}  url={}",
+                    str_field(item, "spaceId"),
+                    str_field(item, "title"),
+                    str_field(item, "url"),
+                );
+            }
+            for sub in subtabs {
+                let tab = sub.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+                let sub_id = sub.get("subTabId").and_then(Value::as_u64).unwrap_or(0);
+                let sleeping = if sub.get("sleeping").and_then(Value::as_bool) == Some(true) {
+                    " [sleeping]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  subtab {tab}:{sub_id}  loading={}  title={:?}  {}{sleeping}",
+                    sub.get("loading").and_then(Value::as_bool).unwrap_or(false),
+                    str_field(sub, "title"),
+                    str_field(sub, "url"),
+                );
+            }
+        }
+        METHOD_BROWSER_OPEN => {
+            let tab = result.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+            let sub = result.get("subTabId").and_then(Value::as_u64).unwrap_or(1);
+            let ready = result.get("ready").and_then(Value::as_bool) == Some(true);
+            println!(
+                "Opened browser tab {tab}:{sub} -> {} (ready={ready})",
+                str_field(&result, "url"),
+            );
+        }
+        METHOD_BROWSER_GOTO => {
+            let tab = result.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+            let sub = result.get("subTabId").and_then(Value::as_u64).unwrap_or(1);
+            let url = result
+                .get("snapshot")
+                .map(|s| str_field(s, "url"))
+                .unwrap_or("");
+            println!("Navigated browser {tab}:{sub} -> {url}");
+        }
+        METHOD_BROWSER_NAV => {
+            let tab = result.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+            let sub = result.get("subTabId").and_then(Value::as_u64).unwrap_or(1);
+            println!(
+                "Browser {tab}:{sub}: {}",
+                str_field(&result, "action")
+            );
+        }
+        METHOD_BROWSER_SNAPSHOT => {
+            let snap = &result["snapshot"];
+            let tab = result.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+            let sub = result.get("subTabId").and_then(Value::as_u64).unwrap_or(1);
+            println!(
+                "Snapshot {tab}:{sub}  title={:?}  url={}",
+                str_field(snap, "title"),
+                str_field(snap, "url"),
+            );
+            if let Some(elements) = snap.get("elements").and_then(Value::as_array) {
+                for el in elements {
+                    let text = str_field(el, "text");
+                    let label = el
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            el.get("placeholder")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("");
+                    let desc = if !text.is_empty() { text } else { label };
+                    println!(
+                        "  {} <{}> {:?}",
+                        str_field(el, "ref"),
+                        str_field(el, "tag"),
+                        desc
+                    );
+                }
+            }
+            let page_text = str_field(snap, "text");
+            if !page_text.is_empty() {
+                println!("---\n{page_text}");
+            }
+        }
+        METHOD_BROWSER_CLICK => {
+            let r = &result["result"];
+            println!(
+                "Clicked {} <{}>",
+                str_field(r, "target"),
+                str_field(r, "tag")
+            );
+        }
+        METHOD_BROWSER_FILL => {
+            let r = &result["result"];
+            println!(
+                "Filled {} <{}> ({} chars)",
+                str_field(r, "target"),
+                str_field(r, "tag"),
+                r.get("length").and_then(Value::as_u64).unwrap_or(0)
+            );
+        }
+        METHOD_BROWSER_TYPE => {
+            let r = &result["result"];
+            println!(
+                "Typed {} chars into {} (enter={})",
+                r.get("length").and_then(Value::as_u64).unwrap_or(0),
+                str_field(r, "target"),
+                r.get("enter").and_then(Value::as_bool).unwrap_or(false)
+            );
+        }
+        METHOD_BROWSER_SELECT => {
+            let r = &result["result"];
+            println!(
+                "Selected {:?} ({})",
+                str_field(r, "selectedLabel"),
+                str_field(r, "selectedValue")
+            );
+        }
+        METHOD_BROWSER_SCROLL => {
+            let r = &result["result"];
+            println!(
+                "Scrolled to ({}, {}) [doc {}x{}]",
+                r.get("scrollX").and_then(Value::as_i64).unwrap_or(0),
+                r.get("scrollY").and_then(Value::as_i64).unwrap_or(0),
+                r.get("scrollWidth").and_then(Value::as_i64).unwrap_or(0),
+                r.get("scrollHeight").and_then(Value::as_i64).unwrap_or(0),
+            );
+        }
+        METHOD_BROWSER_EVAL => {
+            println!("{}", result.get("value").unwrap_or(&Value::Null));
+        }
+        METHOD_BROWSER_WAIT => {
+            let tab = result.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+            let sub = result.get("subTabId").and_then(Value::as_u64).unwrap_or(1);
+            let elapsed = result.get("elapsedMs").and_then(Value::as_u64).unwrap_or(0);
+            println!(
+                "Matched '{}' on browser {tab}:{sub} in {elapsed} ms ({})",
+                str_field(&result, "condition"),
+                str_field(&result, "url"),
+            );
+        }
+        METHOD_BROWSER_SCREENSHOT => {
+            let bytes = result.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+            println!(
+                "Saved {} screenshot ({bytes} bytes) -> {}",
+                str_field(&result, "mimeType"),
+                str_field(&result, "path"),
+            );
+        }
+        METHOD_BROWSER_CLOSE => {
+            let tab = result.get("tabId").and_then(Value::as_u64).unwrap_or(0);
+            let scope = str_field(&result, "scope");
+            if scope == "subtab" {
+                let sub = result.get("subTabId").and_then(Value::as_u64).unwrap_or(0);
+                println!("Closed browser subtab {tab}:{sub}");
+            } else {
+                println!(
+                    "Closed browser tab {tab} (space {})",
+                    str_field(&result, "spaceId"),
+                );
+            }
+        }
         _ => println!("{result}"),
     }
 }
@@ -1397,6 +2180,20 @@ Usage:\n\
   {bin} terminal send <pane_id> [<text>] [--text <text>] [--keys <key>] [--enter] [--json]\n\
   {bin} terminal wait <pane_id> --for <pattern|idle|tui-idle|exit> [--pattern <regex>] [--idle-ms <ms>] [--timeout-ms <ms>] [--lines <n>] [--json]\n\
   {bin} terminal close <pane_id> [--force] [--json]\n\
+  {bin} browser list [--space <space_id>] [--json]\n\
+  {bin} browser open <url|path> [--space <space_id>] [--no-focus] [--wait-ready-ms <ms>] [--json]\n\
+  {bin} browser goto <url|path> [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} browser <back|forward|reload|stop> [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} browser snapshot [--tab <id>] [--subtab <id>] [--max-elements <n>] [--max-text-bytes <n>] [--json]\n\
+  {bin} browser click <ref|selector> [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} browser fill <ref|selector> <value> [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} browser type <ref|selector> <text> [--enter] [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} browser select <ref|selector> <value> [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} browser scroll [--to <ref|selector|top|bottom>] [--x <n>] [--y <n>] [--delta-x <n>] [--delta-y <n>] [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} browser eval <js> [--tab <id>] [--subtab <id>] [--timeout-ms <ms>] [--json]\n\
+  {bin} browser wait --for <load|selector|text|url> [--selector <css>] [--text <substr>] [--url <substr>] [--timeout-ms <ms>] [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} browser screenshot [--out <path>] [--format <png|jpeg>] [--max-width <px>] [--base64] [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} browser close [--tab <id>] [--subtab <id>] [--json]\n\
   {bin} ping [--json]\n\
   {bin} capabilities [--json]\n\
   {bin} identify [--json]\n\

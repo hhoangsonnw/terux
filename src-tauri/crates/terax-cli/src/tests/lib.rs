@@ -182,11 +182,309 @@ fn rejects_missing_flags_and_reserved_subcommand_groups() {
     let bad_sub = parse_args(args(&["project", "delete"])).expect_err("bad subcommand");
     assert_eq!(bad_sub.code, "unsupported_command");
 
-    for reserved in ["browser", "skill"] {
-        let err = parse_args(args(&[reserved, "list"])).expect_err("reserved command");
-        assert_eq!(err.code, "unsupported_command");
+    let err = parse_args(args(&["skill", "list"])).expect_err("reserved command");
+    assert_eq!(err.code, "unsupported_command");
+    assert_eq!(err.exit, EXIT_USAGE);
+}
+
+#[test]
+fn parses_browser_subcommands_and_timeout_headroom() {
+    let list = parse_args(args(&["browser", "list", "--space", "sp-2", "--json"]))
+        .expect("browser list");
+    assert!(list.json);
+    assert_eq!(
+        list.action,
+        Action::Request {
+            method: METHOD_BROWSER_LIST,
+            params: json!({ "spaceId": "sp-2" }),
+            timeout_ms: None,
+        }
+    );
+
+    let open = parse_args(args(&[
+        "browser",
+        "open",
+        "https://example.org",
+        "--space",
+        "sp-1",
+        "--no-focus",
+        "--wait-ready-ms",
+        "6000",
+    ]))
+    .expect("browser open");
+    assert_eq!(
+        open.action,
+        Action::Request {
+            method: METHOD_BROWSER_OPEN,
+            params: json!({
+                "url": "https://example.org",
+                "spaceId": "sp-1",
+                "focus": false,
+                "waitReadyMs": 6000,
+            }),
+            timeout_ms: Some(11_000),
+        }
+    );
+
+    let goto = parse_args(args(&[
+        "browser",
+        "goto",
+        "https://docs.rs",
+        "--tab",
+        "7",
+        "--subtab",
+        "2",
+    ]))
+    .expect("browser goto");
+    assert_eq!(
+        goto.action,
+        Action::Request {
+            method: METHOD_BROWSER_GOTO,
+            params: json!({ "url": "https://docs.rs", "tabId": 7, "subTabId": 2 }),
+            timeout_ms: Some(15_000),
+        }
+    );
+
+    for (sub, expected) in [
+        ("back", "back"),
+        ("forward", "forward"),
+        ("reload", "reload"),
+        ("stop", "stop"),
+    ] {
+        let nav = parse_args(args(&["browser", sub, "--tab", "3"])).expect("browser nav");
+        assert_eq!(
+            nav.action,
+            Action::Request {
+                method: METHOD_BROWSER_NAV,
+                params: json!({ "tabId": 3, "subTabId": null, "action": expected }),
+                timeout_ms: Some(15_000),
+            }
+        );
+    }
+
+    let snap = parse_args(args(&[
+        "browser",
+        "snapshot",
+        "--max-elements",
+        "50",
+        "--max-text-bytes",
+        "4096",
+    ]))
+    .expect("browser snapshot");
+    assert_eq!(
+        snap.action,
+        Action::Request {
+            method: METHOD_BROWSER_SNAPSHOT,
+            params: json!({
+                "tabId": null,
+                "subTabId": null,
+                "maxElements": 50,
+                "maxTextBytes": 4096,
+            }),
+            timeout_ms: Some(15_000),
+        }
+    );
+
+    let click = parse_args(args(&["browser", "click", "@e4"])).expect("browser click");
+    assert_eq!(
+        click.action,
+        Action::Request {
+            method: METHOD_BROWSER_CLICK,
+            params: json!({ "target": "@e4", "tabId": null, "subTabId": null }),
+            timeout_ms: Some(15_000),
+        }
+    );
+
+    let fill = parse_args(args(&["browser", "fill", "@e2", "--", "-dash-val"]))
+        .expect("browser fill with separator");
+    assert_eq!(
+        fill.action,
+        Action::Request {
+            method: METHOD_BROWSER_FILL,
+            params: json!({
+                "target": "@e2",
+                "value": "-dash-val",
+                "tabId": null,
+                "subTabId": null,
+            }),
+            timeout_ms: Some(15_000),
+        }
+    );
+
+    let typed = parse_args(args(&["browser", "type", "#search", "terux", "--enter"]))
+        .expect("browser type");
+    assert_eq!(
+        typed.action,
+        Action::Request {
+            method: METHOD_BROWSER_TYPE,
+            params: json!({
+                "target": "#search",
+                "text": "terux",
+                "enter": true,
+                "tabId": null,
+                "subTabId": null,
+            }),
+            timeout_ms: Some(15_000),
+        }
+    );
+
+    let sel = parse_args(args(&["browser", "select", "select#mode", "pro"]))
+        .expect("browser select");
+    assert_eq!(
+        sel.action,
+        Action::Request {
+            method: METHOD_BROWSER_SELECT,
+            params: json!({
+                "target": "select#mode",
+                "value": "pro",
+                "tabId": null,
+                "subTabId": null,
+            }),
+            timeout_ms: Some(15_000),
+        }
+    );
+
+    let scroll = parse_args(args(&["browser", "scroll", "--delta-y", "-250"]))
+        .expect("browser scroll");
+    assert_eq!(
+        scroll.action,
+        Action::Request {
+            method: METHOD_BROWSER_SCROLL,
+            params: json!({
+                "tabId": null,
+                "subTabId": null,
+                "to": null,
+                "x": null,
+                "y": null,
+                "deltaX": null,
+                "deltaY": -250.0,
+            }),
+            timeout_ms: Some(15_000),
+        }
+    );
+
+    let eval = parse_args(args(&[
+        "browser",
+        "eval",
+        "document.title",
+        "--timeout-ms",
+        "8000",
+    ]))
+    .expect("browser eval");
+    assert_eq!(
+        eval.action,
+        Action::Request {
+            method: METHOD_BROWSER_EVAL,
+            params: json!({
+                "script": "document.title",
+                "tabId": null,
+                "subTabId": null,
+                "timeoutMs": 8000,
+            }),
+            timeout_ms: Some(13_000),
+        }
+    );
+
+    let wait = parse_args(args(&[
+        "browser",
+        "wait",
+        "--for",
+        "selector",
+        "--selector",
+        ".ready",
+        "--timeout-ms",
+        "12000",
+    ]))
+    .expect("browser wait");
+    assert_eq!(
+        wait.action,
+        Action::Request {
+            method: METHOD_BROWSER_WAIT,
+            params: json!({
+                "tabId": null,
+                "subTabId": null,
+                "for": "selector",
+                "selector": ".ready",
+                "text": null,
+                "url": null,
+                "timeoutMs": 12000,
+            }),
+            timeout_ms: Some(17_000),
+        }
+    );
+
+    let shot = parse_args(args(&[
+        "browser",
+        "screenshot",
+        "--out",
+        "/tmp/page.jpg",
+        "--format",
+        "jpeg",
+        "--max-width",
+        "1280",
+        "--base64",
+        "--tab",
+        "4",
+    ]))
+    .expect("browser screenshot");
+    assert_eq!(
+        shot.action,
+        Action::Request {
+            method: METHOD_BROWSER_SCREENSHOT,
+            params: json!({
+                "tabId": 4,
+                "subTabId": null,
+                "out": "/tmp/page.jpg",
+                "format": "jpeg",
+                "maxWidth": 1280.0,
+                "base64": true,
+            }),
+            timeout_ms: Some(15_000),
+        }
+    );
+
+    let close =
+        parse_args(args(&["browser", "close", "--tab", "4", "--subtab", "2"]))
+            .expect("browser close");
+    assert_eq!(
+        close.action,
+        Action::Request {
+            method: METHOD_BROWSER_CLOSE,
+            params: json!({ "tabId": 4, "subTabId": 2 }),
+            timeout_ms: None,
+        }
+    );
+}
+
+#[test]
+fn rejects_invalid_browser_arguments() {
+    for bad in [
+        &["browser", "open"][..],
+        &["browser", "goto"],
+        &["browser", "click"],
+        &["browser", "fill", "@e1"],
+        &["browser", "type", "@e1"],
+        &["browser", "select", "@e1"],
+        &["browser", "scroll"],
+        &["browser", "scroll", "--to", "top", "--y", "10"],
+        &["browser", "eval"],
+        &["browser", "wait"],
+        &["browser", "wait", "--for", "selector"],
+        &["browser", "wait", "--for", "text"],
+        &["browser", "wait", "--for", "url"],
+        &["browser", "wait", "--for", "load", "--selector", ".x"],
+        &["browser", "wait", "--for", "bogus"],
+        &["browser", "screenshot", "--format", "gif"],
+        &["browser", "screenshot", "--max-width", "0"],
+        &["browser", "snapshot", "--max-elements", "0"],
+        &["browser", "list", "--unknown"],
+    ] {
+        let err = parse_args(args(bad)).expect_err("expected usage error");
+        assert_eq!(err.code, "usage", "unexpected error code for {bad:?}");
         assert_eq!(err.exit, EXIT_USAGE);
     }
+    let bad_sub = parse_args(args(&["browser", "zoom"])).expect_err("bad browser subcommand");
+    assert_eq!(bad_sub.code, "unsupported_command");
 }
 
 #[test]

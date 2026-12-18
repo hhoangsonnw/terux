@@ -689,6 +689,143 @@ pub(crate) fn close_terminal_pane(
     Ok(record)
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BrowserTabRecord {
+    pub space_id: String,
+    pub space_name: String,
+    pub tab_id: TabId,
+    pub title: String,
+    pub url: String,
+    pub active_space: bool,
+    pub active_tab: bool,
+}
+
+fn collect_browser_tabs(
+    model: &Workspace,
+    space_filter: Option<&str>,
+) -> Result<Vec<BrowserTabRecord>, String> {
+    if let Some(filter) = space_filter {
+        if !model.spaces().iter().any(|space| space.meta.id == filter) {
+            return Err("UnknownSpace".to_owned());
+        }
+    }
+    let active_space_id = model.active_id();
+    let mut records = Vec::new();
+    for space in model.spaces() {
+        if space_filter.is_some_and(|filter| space.meta.id != filter) {
+            continue;
+        }
+        let active_space = active_space_id == Some(space.meta.id.as_str());
+        for tab in &space.tabs {
+            let TabKind::Browser { url } = &tab.kind else {
+                continue;
+            };
+            records.push(BrowserTabRecord {
+                space_id: space.meta.id.clone(),
+                space_name: space.meta.name.clone(),
+                tab_id: tab.id,
+                title: tab.title.clone(),
+                url: url.clone(),
+                active_space,
+                active_tab: space.active_tab_id == Some(tab.id),
+            });
+        }
+    }
+    Ok(records)
+}
+
+pub(crate) fn list_browser_tabs(
+    app: &AppHandle,
+    space_filter: Option<&str>,
+) -> Result<Vec<BrowserTabRecord>, String> {
+    app.state::<WorkspaceService>()
+        .with_session(|s| collect_browser_tabs(&s.model, space_filter))
+}
+
+pub(crate) fn active_browser_tab_id(app: &AppHandle) -> Result<Option<TabId>, String> {
+    app.state::<WorkspaceService>().with_session(|s| {
+        Ok(collect_browser_tabs(&s.model, None)?
+            .into_iter()
+            .find(|record| record.active_space && record.active_tab)
+            .map(|record| record.tab_id))
+    })
+}
+
+pub(crate) fn create_browser_tab(
+    app: &AppHandle,
+    space_id: Option<&str>,
+    url: String,
+    activate: bool,
+) -> Result<BrowserTabRecord, String> {
+    let service = app.state::<WorkspaceService>();
+    service.with_session(|s| {
+        let target_space = match space_id {
+            Some(id) => {
+                if !s.model.spaces().iter().any(|space| space.meta.id == id) {
+                    return Err("UnknownSpace".to_owned());
+                }
+                id.to_owned()
+            }
+            None => s
+                .model
+                .active_id()
+                .ok_or_else(|| "workspace has no active space".to_owned())?
+                .to_owned(),
+        };
+        let tab_id = s
+            .model
+            .apply(
+                WorkspaceCommand::OpenTab {
+                    space_id: target_space.clone(),
+                    tab: OpenTab::Browser { url },
+                    activate,
+                },
+                now(),
+            )
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| "could not create browser tab".to_owned())?;
+        if s.publish(&app.state::<StateStream>(), &[target_space]) {
+            service.changed(s);
+        }
+        collect_browser_tabs(&s.model, None)?
+            .into_iter()
+            .find(|record| record.tab_id == tab_id)
+            .ok_or_else(|| "created browser tab not found".to_owned())
+    })
+}
+
+pub(crate) fn close_browser_tab(app: &AppHandle, tab_id: TabId) -> Result<BrowserTabRecord, String> {
+    let service = app.state::<WorkspaceService>();
+    let record = service.with_session(|s| {
+        let record = collect_browser_tabs(&s.model, None)?
+            .into_iter()
+            .find(|record| record.tab_id == tab_id)
+            .ok_or_else(|| "UnknownTab".to_owned())?;
+        let policy = ClosePolicy {
+            confirm_running_terminal: false,
+        };
+        let plan = s
+            .model
+            .close_plan(CloseTarget::Tab { tab_id }, policy, |_| false)
+            .map_err(|e| format!("{e:?}"))?;
+        if plan.close_window {
+            return Err("LastTab".to_owned());
+        }
+        let outcome = s
+            .model
+            .apply_close(plan, policy, |_| false)
+            .map_err(|e| format!("{e:?}"))?;
+        if s.publish(&app.state::<StateStream>(), &outcome.affected_space_ids) {
+            service.changed(s);
+        }
+        Ok(record)
+    })?;
+    app.state::<crate::modules::browser::BrowserState>()
+        .close_tab(app, tab_id);
+    Ok(record)
+}
+
 fn close_policy(app: &AppHandle) -> ClosePolicy {
     app.state::<SettingsStore>()
         .read_settings(|settings| ClosePolicy {

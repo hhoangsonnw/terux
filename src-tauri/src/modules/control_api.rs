@@ -1,21 +1,32 @@
 use std::collections::HashMap;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use terax_control_protocol::{
-    ControlRequest, ControlResponse, METHOD_PROJECT_LIST, METHOD_SPACE_FOCUS, METHOD_SPACE_LIST,
-    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_CREATE, METHOD_TERMINAL_LIST, METHOD_TERMINAL_READ,
-    METHOD_TERMINAL_SEND, METHOD_TERMINAL_SPLIT, METHOD_TERMINAL_WAIT, METHOD_WORKTREE_ARCHIVE,
-    METHOD_WORKTREE_CREATE, METHOD_WORKTREE_LIST, METHOD_WORKTREE_OPEN,
+    ControlRequest, ControlResponse, METHOD_BROWSER_CLICK, METHOD_BROWSER_CLOSE,
+    METHOD_BROWSER_EVAL, METHOD_BROWSER_FILL, METHOD_BROWSER_GOTO, METHOD_BROWSER_LIST,
+    METHOD_BROWSER_NAV, METHOD_BROWSER_OPEN, METHOD_BROWSER_SCREENSHOT, METHOD_BROWSER_SCROLL,
+    METHOD_BROWSER_SELECT, METHOD_BROWSER_SNAPSHOT, METHOD_BROWSER_TYPE, METHOD_BROWSER_WAIT,
+    METHOD_PROJECT_LIST, METHOD_SPACE_FOCUS, METHOD_SPACE_LIST, METHOD_TERMINAL_CLOSE,
+    METHOD_TERMINAL_CREATE, METHOD_TERMINAL_LIST, METHOD_TERMINAL_READ, METHOD_TERMINAL_SEND,
+    METHOD_TERMINAL_SPLIT, METHOD_TERMINAL_WAIT, METHOD_WORKTREE_ARCHIVE, METHOD_WORKTREE_CREATE,
+    METHOD_WORKTREE_LIST, METHOD_WORKTREE_OPEN,
 };
 use terax_state::agents::reducer::AgentState;
 use terax_state::workspace::pane::SplitDir;
 
 use crate::modules::agent_state::{self, PtyAgentSummary};
+use crate::modules::browser::platform::{self, ScreenshotFormat};
+use crate::modules::browser::policy::{self, ValidatedTarget};
+use crate::modules::browser::{
+    self, BROWSER_SUBTAB_CLOSED_EVENT, BrowserState, BrowserStateSnapshot, BrowserSubTabClosedEvent,
+    SubTabId, SubTabKey, automation,
+};
 use crate::modules::fs::to_canon;
 use crate::modules::git::task_worktree::{
     self, TaskBase, TaskCreateRequest, TaskRecord, TaskStatus,
@@ -43,6 +54,12 @@ const DEFAULT_IDLE_MS: u64 = 1_500;
 const MIN_IDLE_MS: u64 = 200;
 const MAX_IDLE_MS: u64 = 60_000;
 const TUI_AGENT_SETTLE_MS: u64 = 300;
+const DEFAULT_BROWSER_WAIT_READY_MS: u64 = 5_000;
+const DEFAULT_EVAL_TIMEOUT_MS: u64 = 10_000;
+const MIN_EVAL_TIMEOUT_MS: u64 = 500;
+const MAX_EVAL_TIMEOUT_MS: u64 = 60_000;
+const MAX_SCREENSHOT_BASE64_BYTES: usize = 700 * 1024;
+const MAX_SCREENSHOT_WIDTH_PX: f64 = 8_192.0;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,6 +178,136 @@ struct TerminalListEntry {
     agent: Option<PtyAgentSummary>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserListParams {
+    space_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserOpenParams {
+    url: String,
+    space_id: Option<String>,
+    focus: Option<bool>,
+    wait_ready_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserGotoParams {
+    url: String,
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserNavParams {
+    action: String,
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserSnapshotParams {
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+    max_elements: Option<usize>,
+    max_text_bytes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserClickParams {
+    target: String,
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserFillParams {
+    target: String,
+    value: String,
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserTypeParams {
+    target: String,
+    text: String,
+    #[serde(default)]
+    enter: bool,
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserSelectParams {
+    target: String,
+    value: String,
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserScrollParams {
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+    to: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    delta_x: Option<f64>,
+    delta_y: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserEvalParams {
+    script: String,
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserWaitParams {
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+    #[serde(rename = "for")]
+    condition: String,
+    selector: Option<String>,
+    text: Option<String>,
+    url: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserScreenshotParams {
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+    out: Option<String>,
+    format: Option<String>,
+    max_width: Option<f64>,
+    #[serde(default)]
+    base64: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserCloseParams {
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorktreeEntryView {
@@ -204,6 +351,20 @@ pub(crate) fn dispatch(request: ControlRequest, app: &AppHandle) -> ControlRespo
         METHOD_TERMINAL_SEND => handle_terminal_send(app, request.params),
         METHOD_TERMINAL_WAIT => handle_terminal_wait(app, request.params),
         METHOD_TERMINAL_CLOSE => handle_terminal_close(app, request.params),
+        METHOD_BROWSER_LIST => handle_browser_list(app, request.params),
+        METHOD_BROWSER_OPEN => handle_browser_open(app, request.params),
+        METHOD_BROWSER_GOTO => handle_browser_goto(app, request.params),
+        METHOD_BROWSER_NAV => handle_browser_nav(app, request.params),
+        METHOD_BROWSER_SNAPSHOT => handle_browser_snapshot(app, request.params),
+        METHOD_BROWSER_CLICK => handle_browser_click(app, request.params),
+        METHOD_BROWSER_FILL => handle_browser_fill(app, request.params),
+        METHOD_BROWSER_TYPE => handle_browser_type(app, request.params),
+        METHOD_BROWSER_SELECT => handle_browser_select(app, request.params),
+        METHOD_BROWSER_SCROLL => handle_browser_scroll(app, request.params),
+        METHOD_BROWSER_EVAL => handle_browser_eval(app, request.params),
+        METHOD_BROWSER_WAIT => handle_browser_wait(app, request.params),
+        METHOD_BROWSER_SCREENSHOT => handle_browser_screenshot(app, request.params),
+        METHOD_BROWSER_CLOSE => handle_browser_close(app, request.params),
         _ => {
             return ControlResponse::failure(id, "unknown_method", "unknown control method");
         }
@@ -620,6 +781,8 @@ fn map_workspace_err(err: String) -> ApiError {
         ApiError::new("space_not_found", "space was not found")
     } else if err.contains("UnknownPane") {
         ApiError::new("terminal_not_found", "terminal pane was not found")
+    } else if err.contains("UnknownTab") {
+        ApiError::new("browser_not_found", "browser tab was not found")
     } else if err.contains("PrivateTerminal") {
         ApiError::new("private_terminal", "terminal is in Privacy mode")
     } else if err.contains("SplitNotAllowed") {
@@ -1293,6 +1456,604 @@ fn handle_terminal_close(app: &AppHandle, raw_params: Value) -> Result<Value, Ap
     }))
 }
 
+fn map_browser_target_err(err: String) -> ApiError {
+    if err.contains("outside authorized workspaces") {
+        ApiError::new("path_not_accessible", err)
+    } else {
+        ApiError::new("invalid_target", err)
+    }
+}
+
+fn resolve_browser_target(raw: &str, registry: &WorkspaceRegistry) -> Result<ValidatedTarget, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new("invalid_params", "browser target URL or path is required"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
+    {
+        return policy::validate_target(trimmed, registry).map_err(map_browser_target_err);
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed == "~"
+        || Path::new(trimmed).exists()
+    {
+        return policy::validate_artifact_path(trimmed, registry).map_err(map_browser_target_err);
+    }
+    policy::validate_target(trimmed, registry).map_err(map_browser_target_err)
+}
+
+fn resolve_live_browser_key(
+    app: &AppHandle,
+    tab_id: Option<u32>,
+    sub_tab_id: Option<SubTabId>,
+) -> Result<SubTabKey, ApiError> {
+    let active_tab = workspace_state::active_browser_tab_id(app).ok().flatten();
+    app.state::<BrowserState>()
+        .resolve_target_subtab(tab_id, sub_tab_id, active_tab)
+        .ok_or_else(|| {
+            ApiError::new(
+                "browser_not_found",
+                "no matching live browser tab or sub-tab is open",
+            )
+        })
+}
+
+fn parse_screenshot_format(raw: Option<&str>) -> Result<ScreenshotFormat, ApiError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ScreenshotFormat::Png);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "png" => Ok(ScreenshotFormat::Png),
+        "jpeg" | "jpg" => Ok(ScreenshotFormat::Jpeg),
+        _ => Err(ApiError::new(
+            "invalid_params",
+            format!("invalid screenshot format '{trimmed}'; expected png or jpeg"),
+        )),
+    }
+}
+
+fn validate_nav_action(raw: &str) -> Result<&'static str, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "back" => Ok("back"),
+        "forward" => Ok("forward"),
+        "reload" => Ok("reload"),
+        "stop" => Ok("stop"),
+        _ => Err(ApiError::new(
+            "invalid_params",
+            format!(
+                "invalid navigation action '{}'; expected back, forward, reload, or stop",
+                raw
+            ),
+        )),
+    }
+}
+
+fn resolve_screenshot_path(
+    out: Option<&str>,
+    key: SubTabKey,
+    format: ScreenshotFormat,
+    registry: &WorkspaceRegistry,
+) -> Result<(PathBuf, bool), ApiError> {
+    let ext = match format {
+        ScreenshotFormat::Png => "png",
+        ScreenshotFormat::Jpeg => "jpg",
+    };
+    let Some(raw) = out else {
+        let dir = std::env::temp_dir().join("terux-screenshots");
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        return Ok((dir.join(format!("browser-{}-{}-{ts}.{ext}", key.0, key.1)), true));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ApiError::new(
+            "invalid_params",
+            "screenshot output path is invalid",
+        ));
+    }
+    let path = Path::new(trimmed);
+    if path.is_dir() {
+        return Err(ApiError::new(
+            "invalid_params",
+            "screenshot output path must be a file path, not a directory",
+        ));
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        ApiError::new(
+            "invalid_params",
+            "screenshot output path must include a file name",
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).map_err(|err| {
+        ApiError::new(
+            "path_not_found",
+            format!("cannot resolve screenshot directory {}: {err}", parent.display()),
+        )
+    })?;
+    let canon_temp = std::fs::canonicalize(std::env::temp_dir()).ok();
+    let in_temp = canon_temp
+        .as_ref()
+        .is_some_and(|temp| canon_parent.starts_with(temp));
+    if !in_temp && !registry.is_authorized(&canon_parent) {
+        return Err(ApiError::new(
+            "path_not_accessible",
+            format!(
+                "screenshot directory is outside authorized workspaces and temp dir: {}",
+                canon_parent.display()
+            ),
+        ));
+    }
+    Ok((canon_parent.join(file_name), false))
+}
+
+fn run_dom_script(
+    app: &AppHandle,
+    key: SubTabKey,
+    script: String,
+    timeout_ms: u64,
+) -> Result<Value, ApiError> {
+    let raw = tauri::async_runtime::block_on(async {
+        browser::ensure_awake_control(app, key).await?;
+        platform::eval_js_string(app, key, &script, timeout_ms).await
+    })
+    .map_err(|err| ApiError::new("browser_error", err))?;
+    automation::parse_automation_result(&raw).map_err(|err| ApiError::new("automation_error", err))
+}
+
+fn handle_browser_list(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserListParams = if raw_params.is_null() {
+        BrowserListParams::default()
+    } else {
+        parse_params(raw_params)?
+    };
+    let filter = params
+        .space_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tabs = workspace_state::list_browser_tabs(app, filter).map_err(map_workspace_err)?;
+    let tab_ids: std::collections::HashSet<u32> = tabs.iter().map(|t| t.tab_id).collect();
+    let subtabs: Vec<BrowserStateSnapshot> = app
+        .state::<BrowserState>()
+        .list()
+        .into_iter()
+        .filter(|snap| filter.is_none() || tab_ids.contains(&snap.tab_id))
+        .collect();
+    Ok(json!({
+        "tabs": tabs,
+        "subtabs": subtabs,
+    }))
+}
+
+fn handle_browser_open(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserOpenParams = parse_params(raw_params)?;
+    let registry = app.state::<WorkspaceRegistry>();
+    let target = resolve_browser_target(&params.url, &registry)?;
+    let target_url = match &target {
+        ValidatedTarget::Web(url) => url.to_string(),
+        ValidatedTarget::Artifact { url, .. } => url.to_string(),
+    };
+    let space_id = params
+        .space_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let focus = params.focus.unwrap_or(true);
+    let wait_ms = match (params.wait_ready_ms, focus) {
+        (Some(ms), _) => ms.min(MAX_WAIT_READY_MS),
+        (None, true) => DEFAULT_BROWSER_WAIT_READY_MS,
+        (None, false) => 0,
+    };
+
+    let tab = workspace_state::create_browser_tab(app, space_id, target_url.clone(), focus)
+        .map_err(map_workspace_err)?;
+    let key = (tab.tab_id, 1);
+    let browser_state = app.state::<BrowserState>();
+    let is_ready = || {
+        browser_state.snapshot(key).is_some()
+            && (!cfg!(target_os = "macos") || platform::has_native_webview(key))
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut ready = is_ready();
+    while !ready && wait_ms > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        ready = is_ready();
+    }
+    let snapshot = browser_state.snapshot(key);
+
+    Ok(json!({
+        "tab": tab,
+        "tabId": key.0,
+        "subTabId": key.1,
+        "url": target_url,
+        "ready": ready,
+        "snapshot": snapshot,
+    }))
+}
+
+fn handle_browser_goto(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserGotoParams = parse_params(raw_params)?;
+    let registry = app.state::<WorkspaceRegistry>();
+    let target = resolve_browser_target(&params.url, &registry)?;
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    let snapshot = tauri::async_runtime::block_on(browser::navigate_control(app, key, target))
+        .map_err(|err| ApiError::new("browser_error", err))?;
+    Ok(json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "snapshot": snapshot,
+    }))
+}
+
+fn handle_browser_nav(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserNavParams = parse_params(raw_params)?;
+    let action = validate_nav_action(&params.action)?;
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    tauri::async_runtime::block_on(browser::nav_action_control(app, key, action))
+        .map_err(|err| ApiError::new("browser_error", err))?;
+    let snapshot = app.state::<BrowserState>().snapshot(key);
+    Ok(json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "action": action,
+        "snapshot": snapshot,
+    }))
+}
+
+fn handle_browser_snapshot(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserSnapshotParams = if raw_params.is_null() {
+        BrowserSnapshotParams::default()
+    } else {
+        parse_params(raw_params)?
+    };
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    let max_elements = params
+        .max_elements
+        .unwrap_or(automation::DEFAULT_MAX_ELEMENTS);
+    let max_text_bytes = params
+        .max_text_bytes
+        .unwrap_or(automation::DEFAULT_MAX_TEXT_BYTES);
+    let script = automation::build_snapshot_script(max_elements, max_text_bytes);
+    let snapshot = run_dom_script(app, key, script, DEFAULT_EVAL_TIMEOUT_MS)?;
+    Ok(json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "snapshot": snapshot,
+    }))
+}
+
+fn handle_browser_click(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserClickParams = parse_params(raw_params)?;
+    let script = automation::build_click_script(&params.target)
+        .map_err(|err| ApiError::new("invalid_params", err))?;
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    let result = run_dom_script(app, key, script, DEFAULT_EVAL_TIMEOUT_MS)?;
+    Ok(json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "result": result,
+    }))
+}
+
+fn handle_browser_fill(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserFillParams = parse_params(raw_params)?;
+    let script = automation::build_fill_script(&params.target, &params.value)
+        .map_err(|err| ApiError::new("invalid_params", err))?;
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    let result = run_dom_script(app, key, script, DEFAULT_EVAL_TIMEOUT_MS)?;
+    Ok(json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "result": result,
+    }))
+}
+
+fn handle_browser_type(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserTypeParams = parse_params(raw_params)?;
+    let script = automation::build_type_script(&params.target, &params.text, params.enter)
+        .map_err(|err| ApiError::new("invalid_params", err))?;
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    let result = run_dom_script(app, key, script, DEFAULT_EVAL_TIMEOUT_MS)?;
+    Ok(json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "result": result,
+    }))
+}
+
+fn handle_browser_select(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserSelectParams = parse_params(raw_params)?;
+    let script = automation::build_select_script(&params.target, &params.value)
+        .map_err(|err| ApiError::new("invalid_params", err))?;
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    let result = run_dom_script(app, key, script, DEFAULT_EVAL_TIMEOUT_MS)?;
+    Ok(json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "result": result,
+    }))
+}
+
+fn handle_browser_scroll(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserScrollParams = if raw_params.is_null() {
+        BrowserScrollParams::default()
+    } else {
+        parse_params(raw_params)?
+    };
+    let script = automation::build_scroll_script(
+        params.to.as_deref(),
+        params.x,
+        params.y,
+        params.delta_x,
+        params.delta_y,
+    )
+    .map_err(|err| ApiError::new("invalid_params", err))?;
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    let result = run_dom_script(app, key, script, DEFAULT_EVAL_TIMEOUT_MS)?;
+    Ok(json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "result": result,
+    }))
+}
+
+fn handle_browser_eval(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserEvalParams = parse_params(raw_params)?;
+    let script = automation::build_eval_script(&params.script)
+        .map_err(|err| ApiError::new("invalid_params", err))?;
+    let timeout_ms = params
+        .timeout_ms
+        .unwrap_or(DEFAULT_EVAL_TIMEOUT_MS)
+        .clamp(MIN_EVAL_TIMEOUT_MS, MAX_EVAL_TIMEOUT_MS);
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    let value = run_dom_script(app, key, script, timeout_ms)?;
+    let encoded_len = serde_json::to_vec(&value).map(|b| b.len()).unwrap_or(0);
+    if encoded_len > automation::MAX_EVAL_RESULT_BYTES {
+        return Err(ApiError::new(
+            "eval_result_too_large",
+            format!(
+                "eval result ({encoded_len} bytes) exceeds {} byte limit",
+                automation::MAX_EVAL_RESULT_BYTES
+            ),
+        ));
+    }
+    Ok(json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "value": value,
+    }))
+}
+
+fn handle_browser_wait(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserWaitParams = parse_params(raw_params)?;
+    let condition = params.condition.trim().to_ascii_lowercase();
+    let probe_script = automation::build_wait_probe_script(
+        &condition,
+        params.selector.as_deref(),
+        params.text.as_deref(),
+        params.url.as_deref(),
+    )
+    .map_err(|err| ApiError::new("invalid_params", err))?;
+    let timeout_ms = params
+        .timeout_ms
+        .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
+        .clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS);
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    tauri::async_runtime::block_on(browser::ensure_awake_control(app, key))
+        .map_err(|err| ApiError::new("browser_error", err))?;
+
+    let browser_state = app.state::<BrowserState>();
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(timeout_ms);
+
+    loop {
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let Some(snap) = browser_state.snapshot(key) else {
+            return Err(ApiError::new(
+                "browser_not_found",
+                format!("browser tab {} sub-tab {} was closed", key.0, key.1),
+            ));
+        };
+        let now = Instant::now();
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(200, 5_000) as u64;
+
+        let probe_res = tauri::async_runtime::block_on(platform::eval_js_string(
+            app,
+            key,
+            &probe_script,
+            remaining_ms,
+        ))
+        .and_then(|raw| automation::parse_automation_result(&raw));
+
+        if let Ok(probe) = probe_res {
+            let dom_matched = probe.get("matched").and_then(Value::as_bool) == Some(true);
+            let matched = if condition == "load" {
+                !snap.loading && dom_matched
+            } else {
+                dom_matched
+            };
+            if matched {
+                return Ok(json!({
+                    "matched": true,
+                    "condition": condition,
+                    "tabId": key.0,
+                    "subTabId": key.1,
+                    "url": probe.get("url").cloned().unwrap_or_else(|| json!(snap.url)),
+                    "title": probe.get("title").cloned().unwrap_or_else(|| json!(snap.title)),
+                    "elapsedMs": elapsed_ms,
+                }));
+            }
+        } else if let Err(err) = probe_res {
+            if !cfg!(target_os = "macos") {
+                return Err(ApiError::new("browser_error", err));
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(ApiError::new(
+                "wait_timeout",
+                format!(
+                    "timed out waiting for '{condition}' on browser tab {} sub-tab {} after {timeout_ms} ms",
+                    key.0, key.1
+                ),
+            ));
+        }
+        let sleep_for = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+    }
+}
+
+fn handle_browser_screenshot(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserScreenshotParams = if raw_params.is_null() {
+        BrowserScreenshotParams::default()
+    } else {
+        parse_params(raw_params)?
+    };
+    let format = parse_screenshot_format(params.format.as_deref())?;
+    if let Some(width) = params.max_width {
+        if !width.is_finite() || width < 1.0 || width > MAX_SCREENSHOT_WIDTH_PX {
+            return Err(ApiError::new(
+                "invalid_params",
+                format!("maxWidth must be between 1 and {MAX_SCREENSHOT_WIDTH_PX}"),
+            ));
+        }
+    }
+    let key = resolve_live_browser_key(app, params.tab_id, params.sub_tab_id)?;
+    let registry = app.state::<WorkspaceRegistry>();
+    let (out_path, create_temp_dir) =
+        resolve_screenshot_path(params.out.as_deref(), key, format, &registry)?;
+
+    let bytes = tauri::async_runtime::block_on(async {
+        browser::ensure_awake_control(app, key).await?;
+        platform::capture_screenshot_bytes(app, key, format, params.max_width, 10_000).await
+    })
+    .map_err(|err| ApiError::new("browser_error", err))?;
+
+    let encoded_base64 = if params.base64 {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        if b64.len() > MAX_SCREENSHOT_BASE64_BYTES {
+            return Err(ApiError::new(
+                "screenshot_too_large",
+                format!(
+                    "encoded screenshot ({} bytes) exceeds {MAX_SCREENSHOT_BASE64_BYTES} byte limit; omit --base64 or pass --max-width",
+                    b64.len()
+                ),
+            ));
+        }
+        Some(b64)
+    } else {
+        None
+    };
+
+    if create_temp_dir {
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                ApiError::new("io_error", format!("create screenshot directory: {err}"))
+            })?;
+        }
+    }
+    std::fs::write(&out_path, &bytes).map_err(|err| {
+        ApiError::new(
+            "io_error",
+            format!("write screenshot {}: {err}", out_path.display()),
+        )
+    })?;
+
+    let mime_type = match format {
+        ScreenshotFormat::Png => "image/png",
+        ScreenshotFormat::Jpeg => "image/jpeg",
+    };
+    let mut payload = json!({
+        "tabId": key.0,
+        "subTabId": key.1,
+        "path": to_canon(&out_path),
+        "bytes": bytes.len(),
+        "mimeType": mime_type,
+    });
+    if let Some(b64) = encoded_base64 {
+        payload["base64"] = Value::String(b64);
+    }
+    Ok(payload)
+}
+
+fn handle_browser_close(app: &AppHandle, raw_params: Value) -> Result<Value, ApiError> {
+    let params: BrowserCloseParams = if raw_params.is_null() {
+        BrowserCloseParams::default()
+    } else {
+        parse_params(raw_params)?
+    };
+    let browser_state = app.state::<BrowserState>();
+    if let Some(sub_id) = params.sub_tab_id {
+        let key = resolve_live_browser_key(app, params.tab_id, Some(sub_id))?;
+        let siblings = browser_state
+            .list()
+            .into_iter()
+            .filter(|snap| snap.tab_id == key.0)
+            .count();
+        if siblings > 1 {
+            browser_state.close_subtab(app, key);
+            let _ = app.emit_to(
+                "main",
+                BROWSER_SUBTAB_CLOSED_EVENT,
+                BrowserSubTabClosedEvent {
+                    tab_id: key.0,
+                    sub_tab_id: key.1,
+                },
+            );
+            return Ok(json!({
+                "closed": true,
+                "scope": "subtab",
+                "tabId": key.0,
+                "subTabId": key.1,
+            }));
+        }
+        let record = workspace_state::close_browser_tab(app, key.0).map_err(map_workspace_err)?;
+        return Ok(json!({
+            "closed": true,
+            "scope": "tab",
+            "tabId": record.tab_id,
+            "spaceId": record.space_id,
+        }));
+    }
+
+    let tab_id = if let Some(explicit) = params.tab_id {
+        explicit
+    } else if let Some(active) = workspace_state::active_browser_tab_id(app)
+        .ok()
+        .flatten()
+    {
+        active
+    } else {
+        resolve_live_browser_key(app, None, None)?.0
+    };
+    let record = workspace_state::close_browser_tab(app, tab_id).map_err(map_workspace_err)?;
+    Ok(json!({
+        "closed": true,
+        "scope": "tab",
+        "tabId": record.tab_id,
+        "spaceId": record.space_id,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1302,7 +2063,8 @@ mod tests {
 
     use super::{
         MAX_SEND_BYTES, PtyAgentSummary, encode_terminal_input, evaluate_tui_idle, parse_split_dir,
-        parse_task_base, resolve_project, resolve_worktree, truncate_tail_utf8,
+        parse_task_base, parse_screenshot_format, resolve_project, resolve_screenshot_path,
+        resolve_worktree, truncate_tail_utf8, validate_nav_action,
     };
 
     fn sample_project(id: &str, name: &str, root: &str) -> ProjectView {
@@ -1567,5 +2329,58 @@ mod tests {
             evaluate_tui_idle(None, false, false, 1_500, 1_500),
             Some("output_quiet")
         );
+    }
+
+    #[test]
+    fn validates_browser_screenshot_paths_formats_and_nav_actions() {
+        use crate::modules::browser::platform::ScreenshotFormat;
+        use crate::modules::workspace::WorkspaceRegistry;
+
+        assert_eq!(parse_screenshot_format(None).unwrap(), ScreenshotFormat::Png);
+        assert_eq!(
+            parse_screenshot_format(Some("jpg")).unwrap(),
+            ScreenshotFormat::Jpeg
+        );
+        assert_eq!(
+            parse_screenshot_format(Some("webp")).unwrap_err().code,
+            "invalid_params"
+        );
+
+        assert_eq!(validate_nav_action(" Back ").unwrap(), "back");
+        assert_eq!(validate_nav_action("forward").unwrap(), "forward");
+        assert_eq!(validate_nav_action("RELOAD").unwrap(), "reload");
+        assert_eq!(validate_nav_action("stop").unwrap(), "stop");
+        assert_eq!(
+            validate_nav_action("home").unwrap_err().code,
+            "invalid_params"
+        );
+
+        let registry = WorkspaceRegistry::default();
+        let (default_path, created) =
+            resolve_screenshot_path(None, (7, 2), ScreenshotFormat::Png, &registry).unwrap();
+        assert!(created);
+        assert!(default_path.starts_with(std::env::temp_dir().join("terux-screenshots")));
+        assert!(default_path.to_string_lossy().ends_with(".png"));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let allowed_out = tmp.path().join("shot.jpg");
+        let (resolved, is_temp_default) = resolve_screenshot_path(
+            Some(allowed_out.to_str().unwrap()),
+            (7, 2),
+            ScreenshotFormat::Jpeg,
+            &registry,
+        )
+        .unwrap();
+        assert!(!is_temp_default);
+        assert_eq!(resolved.file_name().unwrap(), "shot.jpg");
+
+        let denied = resolve_screenshot_path(
+            Some("/etc/terux-forbidden.png"),
+            (7, 2),
+            ScreenshotFormat::Png,
+            &registry,
+        )
+        .unwrap_err();
+        assert_eq!(denied.code, "path_not_accessible");
     }
 }

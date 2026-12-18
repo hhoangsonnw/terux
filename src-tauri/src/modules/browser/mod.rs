@@ -1,4 +1,5 @@
 pub mod adblock;
+pub mod automation;
 pub mod credentials;
 pub mod lifecycle;
 pub mod omnibox;
@@ -668,6 +669,76 @@ impl BrowserState {
         out
     }
 
+    pub(crate) fn resolve_target_subtab(
+        &self,
+        tab_id: Option<TabId>,
+        sub_tab_id: Option<SubTabId>,
+        active_browser_tab: Option<TabId>,
+    ) -> Option<SubTabKey> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match (tab_id, sub_tab_id) {
+            (Some(t), Some(s)) => guard.contains_key(&(t, s)).then_some((t, s)),
+            (Some(t), None) => {
+                if let Some((&k, _)) = guard
+                    .iter()
+                    .filter(|(k, e)| k.0 == t && e.visible)
+                    .max_by(|(ka, ea), (kb, eb)| {
+                        ea.last_active_at
+                            .cmp(&eb.last_active_at)
+                            .then_with(|| kb.1.cmp(&ka.1))
+                    })
+                {
+                    return Some(k);
+                }
+                if guard.contains_key(&(t, 1)) {
+                    return Some((t, 1));
+                }
+                guard.keys().copied().filter(|k| k.0 == t).min_by_key(|k| k.1)
+            }
+            (None, Some(s)) => {
+                if let Some(t) = active_browser_tab {
+                    if guard.contains_key(&(t, s)) {
+                        return Some((t, s));
+                    }
+                }
+                let matches: Vec<SubTabKey> = guard
+                    .keys()
+                    .copied()
+                    .filter(|k| k.1 == s)
+                    .collect();
+                (matches.len() == 1).then(|| matches[0])
+            }
+            (None, None) => {
+                if let Some((&k, _)) = guard
+                    .iter()
+                    .filter(|(_, e)| e.visible)
+                    .max_by(|(ka, ea), (kb, eb)| {
+                        let a_active = active_browser_tab == Some(ka.0);
+                        let b_active = active_browser_tab == Some(kb.0);
+                        a_active
+                            .cmp(&b_active)
+                            .then_with(|| ea.last_active_at.cmp(&eb.last_active_at))
+                    })
+                {
+                    return Some(k);
+                }
+                if let Some(t) = active_browser_tab {
+                    if guard.contains_key(&(t, 1)) {
+                        return Some((t, 1));
+                    }
+                    if let Some(k) = guard.keys().copied().filter(|k| k.0 == t).min_by_key(|k| k.1)
+                    {
+                        return Some(k);
+                    }
+                }
+                guard
+                    .iter()
+                    .max_by_key(|(_, e)| e.last_active_at)
+                    .map(|(&k, _)| k)
+            }
+        }
+    }
+
     pub fn is_sleeping(&self, key: SubTabKey) -> bool {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(&key).is_some_and(|e| e.snapshot.sleeping)
@@ -1065,6 +1136,118 @@ async fn ensure_awake_if_sleeping(app: &AppHandle, key: SubTabKey) -> Result<(),
         wake_sleeping_subtab(app, key, bounds, true).await?;
     }
     Ok(())
+}
+
+pub(crate) async fn ensure_awake_control(app: &AppHandle, key: SubTabKey) -> Result<(), String> {
+    ensure_awake_if_sleeping(app, key).await
+}
+
+pub(crate) async fn navigate_control(
+    app: &AppHandle,
+    key: SubTabKey,
+    target: ValidatedTarget,
+) -> Result<BrowserStateSnapshot, String> {
+    let browser_state = app.state::<BrowserState>();
+    if browser_state.snapshot(key).is_none() {
+        return Err(format!(
+            "browser tab {} sub-tab {} not found",
+            key.0, key.1
+        ));
+    }
+    credentials::wk_cookies::sanitize_cookie_store_once(app).await;
+    let target_url_str = match &target {
+        ValidatedTarget::Web(url) => url.as_str(),
+        ValidatedTarget::Artifact { url, .. } => url.as_str(),
+    };
+    let initial_zoom = app
+        .try_state::<BrowserZoomState>()
+        .map_or(1.0, |zs| zs.zoom_for_url(app, target_url_str));
+    let bounds = browser_state.last_bounds(key).unwrap_or_default();
+    let visible = browser_state.is_visible(key);
+    let snapshot = browser_state.upsert_target(key, &target, initial_zoom, bounds, visible);
+    emit_state(app, &snapshot);
+
+    #[cfg(target_os = "macos")]
+    {
+        platform::discard_sleeping_state(app, key);
+        if platform::has_native_webview(key) {
+            platform::navigate_native(app, key, &target, initial_zoom, bounds, visible).await?;
+        } else {
+            platform::create_native_webview(app, key, &target, initial_zoom, bounds, visible, false)
+                .await?;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(existing) = app.get_webview(&webview_label(key.0, key.1)) {
+            match &target {
+                ValidatedTarget::Web(url) => {
+                    existing.navigate(url.clone()).map_err(|e| e.to_string())?;
+                }
+                ValidatedTarget::Artifact {
+                    file_path,
+                    read_root,
+                    ..
+                } => platform::load_file_url(app, key, file_path, read_root).await?,
+            }
+            let _ = platform::set_page_zoom(app, key, initial_zoom).await;
+        }
+    }
+
+    if snapshot.artifact_path.is_none() {
+        if let Some(history) = app.try_state::<omnibox::BrowserHistoryState>() {
+            omnibox::record_navigation(app, &history, &snapshot.url, Some(&snapshot.title));
+        }
+    }
+    Ok(snapshot)
+}
+
+pub(crate) async fn nav_action_control(
+    app: &AppHandle,
+    key: SubTabKey,
+    action: &str,
+) -> Result<(), String> {
+    match action {
+        "back" => {
+            ensure_awake_if_sleeping(app, key).await?;
+            platform::go_back(app, key).await
+        }
+        "forward" => {
+            ensure_awake_if_sleeping(app, key).await?;
+            platform::go_forward(app, key).await
+        }
+        "reload" => {
+            if app.state::<BrowserState>().is_sleeping(key) {
+                let bounds = app
+                    .state::<BrowserState>()
+                    .last_bounds(key)
+                    .unwrap_or_default();
+                return wake_sleeping_subtab(app, key, bounds, true).await;
+            }
+            if let Some(snapshot) = app.state::<BrowserState>().snapshot(key) {
+                if let Some(artifact) = snapshot.artifact_path {
+                    if let Ok(ValidatedTarget::Artifact {
+                        file_path,
+                        read_root,
+                        ..
+                    }) = validate_artifact_path(&artifact, &app.state::<WorkspaceRegistry>())
+                    {
+                        return platform::load_file_url(app, key, &file_path, &read_root).await;
+                    }
+                }
+            }
+            platform::reload(app, key).await
+        }
+        "stop" => {
+            platform::stop_loading(app, key).await?;
+            app.state::<BrowserState>()
+                .update_and_emit(app, key, |entry| {
+                    entry.snapshot.loading = false;
+                });
+            Ok(())
+        }
+        _ => Err(format!("unsupported browser navigation action '{action}'")),
+    }
 }
 
 pub(crate) async fn handle_terminated_hidden_subtab(app: &AppHandle, key: SubTabKey) {
@@ -1929,5 +2112,49 @@ mod tests {
             .find(|c| c.key == (50, 1))
             .expect("hidden tab");
         assert!(lifecycle::is_base_sleep_eligible(tab_hidden));
+    }
+
+    #[test]
+    fn resolves_target_subtab_across_explicit_visible_active_and_recent_fallbacks() {
+        let state = BrowserState::default();
+        assert_eq!(state.resolve_target_subtab(None, None, None), None);
+
+        let bounds = BrowserBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let a = ValidatedTarget::Web(tauri::Url::parse("https://a.example/").unwrap());
+        let b = ValidatedTarget::Web(tauri::Url::parse("https://b.example/").unwrap());
+        let c = ValidatedTarget::Web(tauri::Url::parse("https://c.example/").unwrap());
+
+        state.upsert_target((10, 1), &a, 1.0, bounds, false);
+        state.upsert_target((10, 2), &b, 1.0, bounds, true);
+        state.upsert_target((20, 1), &c, 1.0, bounds, false);
+
+        // Explicit pair
+        assert_eq!(state.resolve_target_subtab(Some(10), Some(1), None), Some((10, 1)));
+        assert_eq!(state.resolve_target_subtab(Some(10), Some(99), None), None);
+
+        // Explicit tab only prefers visible subtab, else 1 or lowest
+        assert_eq!(state.resolve_target_subtab(Some(10), None, None), Some((10, 2)));
+        assert_eq!(state.resolve_target_subtab(Some(20), None, None), Some((20, 1)));
+
+        // Explicit subtab only uses active tab if matching, else unique match across tabs
+        assert_eq!(
+            state.resolve_target_subtab(None, Some(1), Some(20)),
+            Some((20, 1))
+        );
+        assert_eq!(state.resolve_target_subtab(None, Some(1), None), None);
+        assert_eq!(state.resolve_target_subtab(None, Some(2), None), Some((10, 2)));
+
+        // No explicit ids prefers visible subtab
+        assert_eq!(state.resolve_target_subtab(None, None, Some(20)), Some((10, 2)));
+
+        // When none visible, prefers active browser tab, else most recently active
+        state.set_visibility((10, 2), false, bounds);
+        assert_eq!(state.resolve_target_subtab(None, None, Some(20)), Some((20, 1)));
+        assert_eq!(state.resolve_target_subtab(None, None, None), Some((20, 1)));
     }
 }

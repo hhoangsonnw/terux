@@ -363,3 +363,80 @@ fn collect_terminal_panes_reports_metadata_and_filters_by_space() {
         "UnknownSpace"
     );
 }
+
+#[test]
+fn collect_browser_tabs_reports_metadata_and_filters_by_space() {
+    let mut session = session("unused".into());
+    let first_space = session.model.spaces()[0].meta.id.clone();
+    session
+        .model
+        .apply(
+            WorkspaceCommand::CreateSpace {
+                name: "Docs".into(),
+                root: Some("/docs".into()),
+                env: WorkspaceEnv::Local,
+                project_id: None,
+            },
+            2.0,
+        )
+        .unwrap();
+    let second_space = session
+        .model
+        .spaces()
+        .iter()
+        .find(|space| space.meta.id != first_space)
+        .unwrap()
+        .meta
+        .id
+        .clone();
+    let first_tab = session
+        .model
+        .apply(
+            WorkspaceCommand::OpenTab {
+                space_id: first_space.clone(),
+                tab: OpenTab::Browser {
+                    url: "https://example.org/".into(),
+                },
+                activate: true,
+            },
+            3.0,
+        )
+        .unwrap()
+        .unwrap();
+    let second_tab = session
+        .model
+        .apply(
+            WorkspaceCommand::OpenTab {
+                space_id: second_space.clone(),
+                tab: OpenTab::Browser {
+                    url: "https://docs.rs/".into(),
+                },
+                activate: true,
+            },
+            4.0,
+        )
+        .unwrap()
+        .unwrap();
+
+    let all = collect_browser_tabs(&session.model, None).unwrap();
+    assert_eq!(all.len(), 2);
+    let rec1 = all.iter().find(|r| r.tab_id == first_tab).unwrap();
+    assert_eq!(rec1.space_id, first_space);
+    assert_eq!(rec1.url, "https://example.org/");
+    assert!(!rec1.active_space);
+    assert!(rec1.active_tab);
+
+    let rec2 = all.iter().find(|r| r.tab_id == second_tab).unwrap();
+    assert_eq!(rec2.space_id, second_space);
+    assert_eq!(rec2.url, "https://docs.rs/");
+    assert!(rec2.active_space);
+    assert!(rec2.active_tab);
+
+    let only_first = collect_browser_tabs(&session.model, Some(&first_space)).unwrap();
+    assert_eq!(only_first.len(), 1);
+    assert_eq!(only_first[0].tab_id, first_tab);
+    assert_eq!(
+        collect_browser_tabs(&session.model, Some("missing")).unwrap_err(),
+        "UnknownSpace"
+    );
+}
