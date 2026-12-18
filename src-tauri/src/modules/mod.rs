@@ -26,6 +26,7 @@ pub mod palette;
 pub mod proc;
 pub mod projects;
 pub mod pty;
+pub mod quota;
 pub mod quick_terminal;
 pub mod runtime;
 pub mod scm;
