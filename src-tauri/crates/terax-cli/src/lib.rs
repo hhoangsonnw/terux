@@ -22,6 +22,7 @@ use terax_control_protocol::{
 };
 
 pub mod hook;
+mod skill;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(7);
@@ -36,6 +37,7 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 enum Action {
     Help,
     Version,
+    Skill(skill::SkillCommand),
     Request {
         method: &'static str,
         params: Value,
@@ -140,6 +142,18 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
             println!("{} {}", invoked_name(), env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Action::Skill(cmd) => {
+            let result = skill::run_skill_command(&cmd).map_err(|(code, message)| {
+                let exit = if code == "usage" {
+                    EXIT_USAGE
+                } else {
+                    EXIT_UNAVAILABLE
+                };
+                CliError::new(code, message, exit)
+            })?;
+            skill::print_skill_result(&cmd, result, config.json);
+            Ok(())
+        }
         Action::Request {
             method,
             params,
@@ -204,13 +218,7 @@ fn parse_args(mut args: Vec<OsString>) -> Result<Config, CliError> {
         Some("space") => parse_space(args)?,
         Some("terminal") => parse_terminal(args)?,
         Some("browser") => parse_browser(args)?,
-        Some("skill") => {
-            return Err(CliError::new(
-                "unsupported_command",
-                "'skill' commands are not enabled yet in this build; supported commands: ping, capabilities, identify, open, project, worktree, space, terminal, browser, hook",
-                EXIT_USAGE,
-            ));
-        }
+        Some("skill") => parse_skill(args)?,
         Some("--") => {
             args.insert(0, command);
             parse_open(args)?
@@ -1394,6 +1402,87 @@ fn parse_browser_screenshot(args: Vec<OsString>) -> Result<Action, CliError> {
     })
 }
 
+fn parse_skill(mut args: Vec<OsString>) -> Result<Action, CliError> {
+    match take_subcommand(&mut args, "skill")?.as_str() {
+        "--help" => Ok(Action::Help),
+        "show" | "get" => no_extra_args(args, Action::Skill(skill::SkillCommand::Show)),
+        "status" => parse_skill_status(args),
+        "install" => parse_skill_mutation(args, true),
+        "uninstall" => parse_skill_mutation(args, false),
+        other => Err(CliError::new(
+            "unsupported_command",
+            format!("unsupported skill subcommand '{other}'; expected: show, get, status, install, uninstall"),
+            EXIT_USAGE,
+        )),
+    }
+}
+
+fn parse_skill_status(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut agents = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--agent" | "-a") => agents.push(take_flag_value(&args, &mut i, "--agent")?),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => {
+                return Err(usage_error(format!("unknown skill status option '{other}'")));
+            }
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let agents = skill::validate_agent_names(&agents).map_err(usage_error)?;
+    Ok(Action::Skill(skill::SkillCommand::Status { agents }))
+}
+
+fn parse_skill_mutation(args: Vec<OsString>, is_install: bool) -> Result<Action, CliError> {
+    let cmd_name = if is_install {
+        "skill install"
+    } else {
+        "skill uninstall"
+    };
+    let mut agents = Vec::new();
+    let mut all = false;
+    let mut dir: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--agent" | "-a") => agents.push(take_flag_value(&args, &mut i, "--agent")?),
+            Some("--all") => all = true,
+            Some("--dir") => {
+                let raw = take_flag_value(&args, &mut i, "--dir")?;
+                dir = Some(PathBuf::from(raw));
+            }
+            Some("--dry-run") => dry_run = true,
+            Some("--force") => force = true,
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => return Err(usage_error(format!("unknown {cmd_name} option '{other}'"))),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let agents = skill::validate_agent_names(&agents).map_err(usage_error)?;
+    if is_install {
+        Ok(Action::Skill(skill::SkillCommand::Install {
+            agents,
+            all,
+            dir,
+            dry_run,
+            force,
+        }))
+    } else {
+        Ok(Action::Skill(skill::SkillCommand::Uninstall {
+            agents,
+            all,
+            dir,
+            dry_run,
+            force,
+        }))
+    }
+}
+
 fn parse_open(args: Vec<OsString>) -> Result<Action, CliError> {
     let mut path: Option<OsString> = None;
     let mut line = None;
@@ -2194,6 +2283,10 @@ Usage:\n\
   {bin} browser wait --for <load|selector|text|url> [--selector <css>] [--text <substr>] [--url <substr>] [--timeout-ms <ms>] [--tab <id>] [--subtab <id>] [--json]\n\
   {bin} browser screenshot [--out <path>] [--format <png|jpeg>] [--max-width <px>] [--base64] [--tab <id>] [--subtab <id>] [--json]\n\
   {bin} browser close [--tab <id>] [--subtab <id>] [--json]\n\
+  {bin} skill show [--json]\n\
+  {bin} skill status [--agent <name>]... [--json]\n\
+  {bin} skill install [--agent <name>]... [--all] [--dir <path>] [--dry-run] [--force] [--json]\n\
+  {bin} skill uninstall [--agent <name>]... [--all] [--dir <path>] [--dry-run] [--force] [--json]\n\
   {bin} ping [--json]\n\
   {bin} capabilities [--json]\n\
   {bin} identify [--json]\n\

@@ -182,9 +182,91 @@ fn rejects_missing_flags_and_reserved_subcommand_groups() {
     let bad_sub = parse_args(args(&["project", "delete"])).expect_err("bad subcommand");
     assert_eq!(bad_sub.code, "unsupported_command");
 
-    let err = parse_args(args(&["skill", "list"])).expect_err("reserved command");
+    let err = parse_args(args(&["skill", "unknown"])).expect_err("unknown skill subcommand");
     assert_eq!(err.code, "unsupported_command");
     assert_eq!(err.exit, EXIT_USAGE);
+}
+
+#[test]
+fn parses_skill_subcommands_and_rejects_invalid_options() {
+    let show = parse_args(args(&["skill", "show"])).expect("skill show");
+    assert_eq!(show.action, Action::Skill(skill::SkillCommand::Show));
+
+    let get_alias = parse_args(args(&["skill", "get", "--json"])).expect("skill get alias");
+    assert!(get_alias.json);
+    assert_eq!(get_alias.action, Action::Skill(skill::SkillCommand::Show));
+
+    let status =
+        parse_args(args(&["skill", "status", "--agent", "Claude", "--agent", "codex"]))
+            .expect("skill status");
+    assert_eq!(
+        status.action,
+        Action::Skill(skill::SkillCommand::Status {
+            agents: vec!["claude".into(), "codex".into()],
+        })
+    );
+
+    let install = parse_args(args(&[
+        "skill",
+        "install",
+        "--agent",
+        "gemini",
+        "--agent",
+        "qwen",
+        "--dir",
+        "/tmp/skills",
+        "--dry-run",
+        "--force",
+        "--json",
+    ]))
+    .expect("skill install");
+    assert!(install.json);
+    assert_eq!(
+        install.action,
+        Action::Skill(skill::SkillCommand::Install {
+            agents: vec!["gemini".into(), "qwen".into()],
+            all: false,
+            dir: Some(PathBuf::from("/tmp/skills")),
+            dry_run: true,
+            force: true,
+        })
+    );
+
+    let install_all = parse_args(args(&["skill", "install", "--all"])).expect("install --all");
+    assert_eq!(
+        install_all.action,
+        Action::Skill(skill::SkillCommand::Install {
+            agents: Vec::new(),
+            all: true,
+            dir: None,
+            dry_run: false,
+            force: false,
+        })
+    );
+
+    let uninstall = parse_args(args(&["skill", "uninstall", "--agent", "cursor", "--dry-run"]))
+        .expect("skill uninstall");
+    assert_eq!(
+        uninstall.action,
+        Action::Skill(skill::SkillCommand::Uninstall {
+            agents: vec!["cursor".into()],
+            all: false,
+            dir: None,
+            dry_run: true,
+            force: false,
+        })
+    );
+
+    for bad in [
+        &["skill", "status", "--agent", "unknown"][..],
+        &["skill", "install", "--agent", "nope"],
+        &["skill", "install", "--wat"],
+        &["skill", "show", "extra"],
+    ] {
+        let err = parse_args(args(bad)).expect_err("expected usage error");
+        assert_eq!(err.code, "usage", "unexpected code for {bad:?}");
+        assert_eq!(err.exit, EXIT_USAGE);
+    }
 }
 
 #[test]
