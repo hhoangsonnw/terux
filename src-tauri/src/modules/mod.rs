@@ -11,6 +11,7 @@ pub mod app_menu;
 pub mod bench;
 pub mod browser;
 pub mod control;
+pub(crate) mod control_api;
 pub mod explorer;
 pub mod fs;
 pub mod git;

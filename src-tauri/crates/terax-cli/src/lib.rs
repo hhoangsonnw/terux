@@ -2,22 +2,24 @@ use std::env;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use terax_control_protocol::{
-    CallerContext, ControlDescriptor, ControlRequest, ControlResponse, OpenParams,
-    MAX_MESSAGE_BYTES, METHOD_CAPABILITIES, METHOD_IDENTIFY, METHOD_OPEN, METHOD_PING,
-    PROTOCOL_VERSION, SERVER_RESPONSE_ID,
+    CallerContext, ControlDescriptor, ControlRequest, ControlResponse, MAX_RESPONSE_BYTES,
+    METHOD_CAPABILITIES, METHOD_IDENTIFY, METHOD_OPEN, METHOD_PING, METHOD_PROJECT_LIST,
+    METHOD_SPACE_FOCUS, METHOD_SPACE_LIST, METHOD_WORKTREE_ARCHIVE, METHOD_WORKTREE_CREATE,
+    METHOD_WORKTREE_LIST, METHOD_WORKTREE_OPEN, OpenParams, PROTOCOL_VERSION, SERVER_RESPONSE_ID,
 };
 
 pub mod hook;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(7);
+const GIT_TIMEOUT_MS: u64 = 60_000;
 const EXIT_USAGE: u8 = 2;
 const EXIT_UNAVAILABLE: u8 = 3;
 const EXIT_PROTOCOL: u8 = 4;
@@ -28,7 +30,11 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 enum Action {
     Help,
     Version,
-    Request { method: &'static str, params: Value },
+    Request {
+        method: &'static str,
+        params: Value,
+        timeout_ms: Option<u64>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -39,6 +45,7 @@ struct Config {
 
 #[derive(Debug)]
 struct CliError {
+    id: Option<String>,
     code: String,
     message: String,
     exit: u8,
@@ -47,10 +54,16 @@ struct CliError {
 impl CliError {
     fn new(code: impl Into<String>, message: impl Into<String>, exit: u8) -> Self {
         Self {
+            id: None,
             code: code.into(),
             message: message.into(),
             exit,
         }
+    }
+
+    fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 }
 
@@ -65,11 +78,29 @@ const DEFAULT_TIMEOUTS: Timeouts = Timeouts {
     io: IO_TIMEOUT,
 };
 
+fn invoked_name() -> String {
+    let raw = env::args_os()
+        .next()
+        .and_then(|s| {
+            Path::new(&s)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "terux".to_string());
+    let stem = raw.strip_suffix(".exe").unwrap_or(&raw);
+    if stem.starts_with("terax") {
+        "terax".to_string()
+    } else {
+        "terux".to_string()
+    }
+}
+
 pub fn main_entry() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "hook") {
         return hook::main(&args[1..]);
     }
+    let bin = invoked_name();
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -79,12 +110,13 @@ pub fn main_entry() -> ExitCode {
                 eprintln!(
                     "{}",
                     json!({
+                        "id": error.id,
                         "ok": false,
                         "error": { "code": error.code, "message": error.message }
                     })
                 );
             } else {
-                eprintln!("terax: {}", error.message);
+                eprintln!("{bin}: {}", error.message);
             }
             ExitCode::from(error.exit)
         }
@@ -95,27 +127,38 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
     let config = parse_args(args)?;
     match config.action {
         Action::Help => {
-            print_help();
+            print_help(&invoked_name());
             Ok(())
         }
         Action::Version => {
-            println!("terax {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", invoked_name(), env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Action::Request { method, params } => {
+        Action::Request {
+            method,
+            params,
+            timeout_ms,
+        } => {
             let endpoint = load_endpoint()?;
             let caller = env::var("TERAX_PANE_ID")
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok());
+            let req_id = request_id();
             let request = ControlRequest {
                 protocol: PROTOCOL_VERSION,
-                id: request_id(),
+                id: req_id.clone(),
                 token: endpoint.token,
                 method: method.to_string(),
                 params,
                 caller: CallerContext { pane_id: caller },
+                timeout_ms,
             };
-            let response = send_request(&endpoint.address, &request, DEFAULT_TIMEOUTS)?;
+            let timeouts = Timeouts {
+                connect: DEFAULT_TIMEOUTS.connect,
+                io: timeout_ms
+                    .map_or(DEFAULT_TIMEOUTS.io, |ms| Duration::from_millis(ms.saturating_add(5_000))),
+            };
+            let response = send_request(&endpoint.address, &request, timeouts)?;
             if !response.ok {
                 let error = response.error.unwrap_or_else(|| {
                     terax_control_protocol::ControlError::new(
@@ -123,10 +166,10 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
                         "Terax rejected the request",
                     )
                 });
-                return Err(CliError::new(error.code, error.message, EXIT_REQUEST));
+                return Err(CliError::new(error.code, error.message, EXIT_REQUEST).with_id(response.id));
             }
             let result = response.result.unwrap_or(Value::Null);
-            print_result(method, result, config.json);
+            print_result(&response.id, method, result, config.json);
             Ok(())
         }
     }
@@ -150,6 +193,18 @@ fn parse_args(mut args: Vec<OsString>) -> Result<Config, CliError> {
         Some("capabilities") => request_without_params(args, METHOD_CAPABILITIES)?,
         Some("identify") => request_without_params(args, METHOD_IDENTIFY)?,
         Some("open") => parse_open(args)?,
+        Some("project") => parse_project(args)?,
+        Some("worktree") => parse_worktree(args)?,
+        Some("space") => parse_space(args)?,
+        Some(group @ ("terminal" | "browser" | "skill")) => {
+            return Err(CliError::new(
+                "unsupported_command",
+                format!(
+                    "'{group}' commands are not enabled yet in this build; supported commands: ping, capabilities, identify, open, project, worktree, space, hook"
+                ),
+                EXIT_USAGE,
+            ));
+        }
         Some("--") => {
             args.insert(0, command);
             parse_open(args)?
@@ -199,8 +254,208 @@ fn request_without_params(args: Vec<OsString>, method: &'static str) -> Result<A
         Action::Request {
             method,
             params: json!({}),
+            timeout_ms: None,
         },
     )
+}
+
+fn take_flag_value(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, CliError> {
+    *index += 1;
+    let raw = args
+        .get(*index)
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| usage_error(format!("{flag} requires a value")))?;
+    Ok(raw.to_owned())
+}
+
+fn take_subcommand(args: &mut Vec<OsString>, group: &str) -> Result<String, CliError> {
+    if args.is_empty() || matches!(args[0].to_str(), Some("help" | "--help" | "-h")) {
+        return Ok("--help".to_owned());
+    }
+    let sub = args.remove(0);
+    let text = sub
+        .to_str()
+        .ok_or_else(|| usage_error(format!("{group} subcommand must be UTF-8")))?;
+    Ok(text.to_owned())
+}
+
+fn parse_project(mut args: Vec<OsString>) -> Result<Action, CliError> {
+    match take_subcommand(&mut args, "project")?.as_str() {
+        "--help" => Ok(Action::Help),
+        "list" => request_without_params(args, METHOD_PROJECT_LIST),
+        other => Err(CliError::new(
+            "unsupported_command",
+            format!("unsupported project subcommand '{other}'; expected: list"),
+            EXIT_USAGE,
+        )),
+    }
+}
+
+fn parse_worktree(mut args: Vec<OsString>) -> Result<Action, CliError> {
+    match take_subcommand(&mut args, "worktree")?.as_str() {
+        "--help" => Ok(Action::Help),
+        "list" => parse_worktree_list(args),
+        "create" => parse_worktree_create(args),
+        "open" => parse_worktree_open(args),
+        "archive" => parse_worktree_archive(args),
+        other => Err(CliError::new(
+            "unsupported_command",
+            format!("unsupported worktree subcommand '{other}'; expected: list, create, open, archive"),
+            EXIT_USAGE,
+        )),
+    }
+}
+
+fn parse_worktree_list(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut project: Option<String> = None;
+    let mut include_archived = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--project" | "-p") => project = Some(take_flag_value(&args, &mut i, "--project")?),
+            Some("--all") => include_archived = true,
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => return Err(usage_error(format!("unknown worktree list option '{other}'"))),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    Ok(Action::Request {
+        method: METHOD_WORKTREE_LIST,
+        params: json!({
+            "project": project,
+            "includeArchived": include_archived,
+        }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_worktree_create(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut project: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut open = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--project" | "-p") => project = Some(take_flag_value(&args, &mut i, "--project")?),
+            Some("--name" | "-n") => name = Some(take_flag_value(&args, &mut i, "--name")?),
+            Some("--base" | "-b") => base = Some(take_flag_value(&args, &mut i, "--base")?),
+            Some("--open") => open = true,
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(other) => {
+                return Err(usage_error(format!("unknown worktree create option '{other}'")));
+            }
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let project = project.ok_or_else(|| usage_error("worktree create requires --project <id|name|path>"))?;
+    let name = name.ok_or_else(|| usage_error("worktree create requires --name <slug>"))?;
+    Ok(Action::Request {
+        method: METHOD_WORKTREE_CREATE,
+        params: json!({
+            "project": project,
+            "name": name,
+            "base": base,
+            "open": open,
+        }),
+        timeout_ms: Some(GIT_TIMEOUT_MS),
+    })
+}
+
+fn parse_worktree_open(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut target: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--project" | "-p") => project = Some(take_flag_value(&args, &mut i, "--project")?),
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(value) if value.starts_with('-') => {
+                return Err(usage_error(format!("unknown worktree open option '{value}'")));
+            }
+            Some(value) if target.is_none() => target = Some(value.to_owned()),
+            Some(_) => return Err(usage_error("worktree open accepts one target argument")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let target = target.ok_or_else(|| usage_error("worktree open requires <path|name|id>"))?;
+    Ok(Action::Request {
+        method: METHOD_WORKTREE_OPEN,
+        params: json!({
+            "target": target,
+            "project": project,
+        }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_worktree_archive(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut target: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--project" | "-p") => project = Some(take_flag_value(&args, &mut i, "--project")?),
+            Some("--force" | "-f") => force = true,
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some(value) if value.starts_with('-') => {
+                return Err(usage_error(format!("unknown worktree archive option '{value}'")));
+            }
+            Some(value) if target.is_none() => target = Some(value.to_owned()),
+            Some(_) => return Err(usage_error("worktree archive accepts one target argument")),
+            None => return Err(usage_error("argument must be valid UTF-8")),
+        }
+        i += 1;
+    }
+    let target = target.ok_or_else(|| usage_error("worktree archive requires <path|name|id>"))?;
+    Ok(Action::Request {
+        method: METHOD_WORKTREE_ARCHIVE,
+        params: json!({
+            "target": target,
+            "project": project,
+            "force": force,
+        }),
+        timeout_ms: Some(GIT_TIMEOUT_MS),
+    })
+}
+
+fn parse_space(mut args: Vec<OsString>) -> Result<Action, CliError> {
+    match take_subcommand(&mut args, "space")?.as_str() {
+        "--help" => Ok(Action::Help),
+        "list" => request_without_params(args, METHOD_SPACE_LIST),
+        "focus" => {
+            if args.is_empty() {
+                return Err(usage_error("space focus requires <space_id>"));
+            }
+            if args.len() > 1 {
+                return Err(usage_error("space focus accepts exactly one <space_id>"));
+            }
+            let space_id = args[0]
+                .to_str()
+                .ok_or_else(|| usage_error("space_id must be valid UTF-8"))?;
+            if space_id == "--help" || space_id == "-h" {
+                return Ok(Action::Help);
+            }
+            if space_id.starts_with('-') {
+                return Err(usage_error(format!("unknown space focus option '{space_id}'")));
+            }
+            Ok(Action::Request {
+                method: METHOD_SPACE_FOCUS,
+                params: json!({ "spaceId": space_id }),
+                timeout_ms: None,
+            })
+        }
+        other => Err(CliError::new(
+            "unsupported_command",
+            format!("unsupported space subcommand '{other}'; expected: list, focus"),
+            EXIT_USAGE,
+        )),
+    }
 }
 
 fn parse_open(args: Vec<OsString>) -> Result<Action, CliError> {
@@ -274,6 +529,7 @@ fn parse_open(args: Vec<OsString>) -> Result<Action, CliError> {
     Ok(Action::Request {
         method: METHOD_OPEN,
         params,
+        timeout_ms: None,
     })
 }
 
@@ -383,7 +639,7 @@ fn process_is_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn process_is_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     if pid == 0 {
@@ -458,10 +714,10 @@ fn read_response(
     let mut bytes = Vec::new();
     reader
         .by_ref()
-        .take((MAX_MESSAGE_BYTES + 1) as u64)
+        .take((MAX_RESPONSE_BYTES + 1) as u64)
         .read_until(b'\n', &mut bytes)
         .map_err(io_error)?;
-    if bytes.len() > MAX_MESSAGE_BYTES {
+    if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(CliError::new(
             "message_too_large",
             "Terax response exceeded the protocol limit",
@@ -511,18 +767,20 @@ fn request_id() -> String {
     format!("{}-{nanos}-{sequence}", std::process::id())
 }
 
-fn print_result(method: &str, result: Value, as_json: bool) {
+fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn print_result(id: &str, method: &str, result: Value, as_json: bool) {
     if as_json {
-        println!("{}", json!({ "ok": true, "result": result }));
+        println!("{}", json!({ "id": id, "ok": true, "result": result }));
         return;
     }
     match method {
         METHOD_PING => {
-            let version = result
-                .get("app_version")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            println!("Terax {version} is running");
+            let version = str_field(&result, "app_version");
+            let version = if version.is_empty() { "unknown" } else { version };
+            println!("Terux {version} is running");
         }
         METHOD_CAPABILITIES => {
             if let Some(methods) = result.get("methods").and_then(Value::as_array) {
@@ -539,31 +797,162 @@ fn print_result(method: &str, result: Value, as_json: bool) {
             let tab = result
                 .get("tab_id")
                 .and_then(Value::as_u64)
-                .map_or_else(|| "none".to_string(), |id| id.to_string());
+                .map_or_else(|| "none".to_string(), |v| v.to_string());
             let pane = result
                 .get("pane_id")
                 .and_then(Value::as_u64)
-                .map_or_else(|| "none".to_string(), |id| id.to_string());
+                .map_or_else(|| "none".to_string(), |v| v.to_string());
             println!("space={space} tab={tab} pane={pane}");
         }
         METHOD_OPEN => {
-            let path = result.get("path").and_then(Value::as_str).unwrap_or("");
-            let line = result.get("line").and_then(Value::as_u64);
-            if let Some(line) = line {
-                println!("Opened {path}:{line} in Terax");
+            let path = str_field(&result, "path");
+            if let Some(line) = result.get("line").and_then(Value::as_u64) {
+                println!("Opened {path}:{line} in Terux");
             } else {
-                println!("Opened {path} in Terax");
+                println!("Opened {path} in Terux");
             }
+        }
+        METHOD_PROJECT_LIST => {
+            let items = result
+                .get("projects")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if items.is_empty() {
+                println!("No registered projects");
+                return;
+            }
+            for item in items {
+                let missing = if item.get("exists").and_then(Value::as_bool) == Some(false) {
+                    " [missing]"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}  {}  {}{missing}",
+                    str_field(item, "id"),
+                    str_field(item, "name"),
+                    str_field(item, "root"),
+                );
+            }
+        }
+        METHOD_WORKTREE_LIST => {
+            let items = result
+                .get("worktrees")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if items.is_empty() {
+                println!("No worktrees");
+                return;
+            }
+            for item in items {
+                let space = item
+                    .get("spaceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                println!(
+                    "{}  {}  [{}]  project={}  branch={}  space={}  {}",
+                    str_field(item, "id"),
+                    str_field(item, "name"),
+                    str_field(item, "status"),
+                    str_field(item, "projectName"),
+                    str_field(item, "branch"),
+                    space,
+                    str_field(item, "path"),
+                );
+            }
+        }
+        METHOD_WORKTREE_CREATE => {
+            let wt = &result["worktree"];
+            println!(
+                "Created worktree {} ({}) at {} [branch {}]",
+                str_field(wt, "name"),
+                str_field(wt, "id"),
+                str_field(wt, "path"),
+                str_field(wt, "branch"),
+            );
+            if let Some(space) = result.get("space").filter(|s| !s.is_null()) {
+                println!("Opened space {}", str_field(space, "id"));
+            }
+        }
+        METHOD_WORKTREE_OPEN => {
+            let space = &result["space"];
+            let wt = &result["worktree"];
+            println!(
+                "Opened worktree {} in space {} ({})",
+                str_field(wt, "name"),
+                str_field(space, "id"),
+                str_field(wt, "path"),
+            );
+        }
+        METHOD_WORKTREE_ARCHIVE => {
+            let wt = &result["worktree"];
+            println!(
+                "Archived worktree {} ({})",
+                str_field(wt, "name"),
+                str_field(wt, "id"),
+            );
+        }
+        METHOD_SPACE_LIST => {
+            let items = result
+                .get("spaces")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if items.is_empty() {
+                println!("No spaces");
+                return;
+            }
+            for item in items {
+                let marker = if item.get("active").and_then(Value::as_bool) == Some(true) {
+                    "*"
+                } else {
+                    " "
+                };
+                let tabs = item.get("tabCount").and_then(Value::as_u64).unwrap_or(0);
+                let root = item
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                println!(
+                    "{marker} {}  {}  tabs={tabs}  {root}",
+                    str_field(item, "id"),
+                    str_field(item, "name"),
+                );
+            }
+        }
+        METHOD_SPACE_FOCUS => {
+            let space = &result["space"];
+            println!(
+                "Focused space {} ({})",
+                str_field(space, "id"),
+                str_field(space, "name"),
+            );
         }
         _ => println!("{result}"),
     }
 }
 
-fn print_help() {
+fn print_help(bin: &str) {
     println!(
-        "Terax command line interface\n\n\
-Usage:\n  terax <file> [--line <n>] [--no-focus] [--json]\n  terax open <file> [--line <n>] [--no-focus] [--json]\n  terax ping [--json]\n  terax capabilities [--json]\n  terax identify [--json]\n  terax hook <agent> <event>   (agent hook entry point; reads JSON on stdin)\n  terax --version\n\n\
-The app must be running. Commands launched in a Terax pane target that pane's space."
+        "Terux command line interface\n\n\
+Usage:\n\
+  {bin} <file> [--line <n>] [--no-focus] [--json]\n\
+  {bin} open <file> [--line <n>] [--no-focus] [--json]\n\
+  {bin} project list [--json]\n\
+  {bin} worktree list [--project <id|name|path>] [--all] [--json]\n\
+  {bin} worktree create --project <id|name|path> --name <slug> [--base <ref>] [--open] [--json]\n\
+  {bin} worktree open <target> [--project <id|name|path>] [--json]\n\
+  {bin} worktree archive <target> [--project <id|name|path>] [--force] [--json]\n\
+  {bin} space list [--json]\n\
+  {bin} space focus <space_id> [--json]\n\
+  {bin} ping [--json]\n\
+  {bin} capabilities [--json]\n\
+  {bin} identify [--json]\n\
+  {bin} hook <agent> <event>   (agent hook entry point; reads JSON on stdin)\n\
+  {bin} --version\n\n\
+The app must be running. Commands launched in a Terux pane target that pane's space."
     );
 }
 

@@ -1,5 +1,7 @@
 use super::*;
 use std::io::Cursor;
+use std::net::TcpListener;
+use std::thread;
 
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
@@ -14,6 +16,7 @@ fn parses_transport_commands() {
         Action::Request {
             method: METHOD_PING,
             params: json!({}),
+            timeout_ms: None,
         }
     );
 }
@@ -48,10 +51,16 @@ fn parses_file_shorthand_with_line_and_focus_policy() {
         "--no-focus".into(),
     ])
     .expect("parse open shorthand");
-    let Action::Request { method, params } = config.action else {
+    let Action::Request {
+        method,
+        params,
+        timeout_ms,
+    } = config.action
+    else {
         panic!("expected request action");
     };
     assert_eq!(method, METHOD_OPEN);
+    assert_eq!(timeout_ms, None);
     assert_eq!(params["line"], 7);
     assert_eq!(params["focus"], false);
     assert_eq!(
@@ -64,9 +73,132 @@ fn parses_file_shorthand_with_line_and_focus_policy() {
 }
 
 #[test]
+fn parses_project_worktree_and_space_subcommands() {
+    let proj = parse_args(args(&["project", "list", "--json"])).expect("project list");
+    assert!(proj.json);
+    assert_eq!(
+        proj.action,
+        Action::Request {
+            method: METHOD_PROJECT_LIST,
+            params: json!({}),
+            timeout_ms: None,
+        }
+    );
+
+    let wt_list = parse_args(args(&["worktree", "list", "--project", "app", "--all"]))
+        .expect("worktree list");
+    assert_eq!(
+        wt_list.action,
+        Action::Request {
+            method: METHOD_WORKTREE_LIST,
+            params: json!({ "project": "app", "includeArchived": true }),
+            timeout_ms: None,
+        }
+    );
+
+    let wt_create = parse_args(args(&[
+        "worktree",
+        "create",
+        "--project",
+        "terux",
+        "--name",
+        "feat-p3",
+        "--base",
+        "origin/main",
+        "--open",
+    ]))
+    .expect("worktree create");
+    assert_eq!(
+        wt_create.action,
+        Action::Request {
+            method: METHOD_WORKTREE_CREATE,
+            params: json!({
+                "project": "terux",
+                "name": "feat-p3",
+                "base": "origin/main",
+                "open": true,
+            }),
+            timeout_ms: Some(GIT_TIMEOUT_MS),
+        }
+    );
+
+    let wt_open = parse_args(args(&["worktree", "open", "feat-p3", "--project", "terux"]))
+        .expect("worktree open");
+    assert_eq!(
+        wt_open.action,
+        Action::Request {
+            method: METHOD_WORKTREE_OPEN,
+            params: json!({ "target": "feat-p3", "project": "terux" }),
+            timeout_ms: None,
+        }
+    );
+
+    let wt_archive = parse_args(args(&["worktree", "archive", "feat-p3", "--force"]))
+        .expect("worktree archive");
+    assert_eq!(
+        wt_archive.action,
+        Action::Request {
+            method: METHOD_WORKTREE_ARCHIVE,
+            params: json!({
+                "target": "feat-p3",
+                "project": null,
+                "force": true,
+            }),
+            timeout_ms: Some(GIT_TIMEOUT_MS),
+        }
+    );
+
+    let sp_list = parse_args(args(&["space", "list"])).expect("space list");
+    assert_eq!(
+        sp_list.action,
+        Action::Request {
+            method: METHOD_SPACE_LIST,
+            params: json!({}),
+            timeout_ms: None,
+        }
+    );
+
+    let sp_focus = parse_args(args(&["space", "focus", "sp-2"])).expect("space focus");
+    assert_eq!(
+        sp_focus.action,
+        Action::Request {
+            method: METHOD_SPACE_FOCUS,
+            params: json!({ "spaceId": "sp-2" }),
+            timeout_ms: None,
+        }
+    );
+}
+
+#[test]
+fn rejects_missing_flags_and_reserved_subcommand_groups() {
+    let missing_name =
+        parse_args(args(&["worktree", "create", "--project", "terux"])).expect_err("missing name");
+    assert_eq!(missing_name.code, "usage");
+    assert_eq!(missing_name.exit, EXIT_USAGE);
+
+    let missing_space = parse_args(args(&["space", "focus"])).expect_err("missing space_id");
+    assert_eq!(missing_space.code, "usage");
+
+    let bad_sub = parse_args(args(&["project", "delete"])).expect_err("bad subcommand");
+    assert_eq!(bad_sub.code, "unsupported_command");
+
+    for reserved in ["terminal", "browser", "skill"] {
+        let err = parse_args(args(&[reserved, "list"])).expect_err("reserved command");
+        assert_eq!(err.code, "unsupported_command");
+        assert_eq!(err.exit, EXIT_USAGE);
+    }
+}
+
+#[test]
 fn help_is_the_default() {
     assert_eq!(
         parse_args(Vec::new()).expect("parse default").action,
+        Action::Help
+    );
+    assert_eq!(
+        parse_args(args(&["worktree", "--help"]))
+            .expect("subcommand help")
+            .action,
         Action::Help
     );
 }
@@ -140,20 +272,22 @@ fn loopback_parsing_rejects_hostnames_and_remote_hosts() {
 }
 
 #[test]
-fn protocol_framing_round_trips_one_bounded_json_message() {
+fn protocol_framing_accepts_large_responses_under_one_mib() {
     let request = ControlRequest {
         protocol: PROTOCOL_VERSION,
-        id: "transport-test".into(),
+        id: "large-test".into(),
         token: "test-token".into(),
-        method: METHOD_PING.into(),
+        method: METHOD_WORKTREE_LIST.into(),
         params: json!({}),
         caller: CallerContext::default(),
+        timeout_ms: None,
     };
-    let response = ControlResponse::success(request.id.clone(), json!({ "pong": true }));
-    let mut bytes = serde_json::to_vec(&response).expect("encode response");
+    let payload = "x".repeat(128 * 1024);
+    let response = ControlResponse::success(request.id.clone(), json!({ "data": payload }));
+    let mut bytes = serde_json::to_vec(&response).expect("encode large response");
     bytes.push(b'\n');
-    let response = read_response(&mut Cursor::new(bytes), &request).expect("read response");
-    assert_eq!(response.result, Some(json!({ "pong": true })));
+    let parsed = read_response(&mut Cursor::new(bytes), &request).expect("accept 128KiB response");
+    assert_eq!(parsed.id, "large-test");
 }
 
 #[test]
@@ -165,8 +299,9 @@ fn protocol_framing_rejects_oversized_responses() {
         method: METHOD_PING.into(),
         params: json!({}),
         caller: CallerContext::default(),
+        timeout_ms: None,
     };
-    let bytes = vec![b'x'; MAX_MESSAGE_BYTES + 1];
+    let bytes = vec![b'x'; MAX_RESPONSE_BYTES + 1];
     let error = read_response(&mut Cursor::new(bytes), &request).expect_err("reject response");
     assert_eq!(error.code, "message_too_large");
 }
@@ -180,10 +315,57 @@ fn protocol_framing_accepts_server_errors_without_a_parsed_request_id() {
         method: METHOD_PING.into(),
         params: json!({}),
         caller: CallerContext::default(),
+        timeout_ms: None,
     };
     let response = ControlResponse::failure(SERVER_RESPONSE_ID, "server_busy", "busy");
     let mut bytes = serde_json::to_vec(&response).expect("encode response");
     bytes.push(b'\n');
     let response = read_response(&mut Cursor::new(bytes), &request).expect("read response");
     assert!(!response.ok);
+}
+
+#[test]
+fn loopback_send_request_round_trips_timeout_and_structured_result() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut line = String::new();
+        BufReader::new(&mut stream)
+            .read_line(&mut line)
+            .expect("read request");
+        let req: ControlRequest = serde_json::from_str(&line).expect("decode request");
+        assert_eq!(req.method, METHOD_PROJECT_LIST);
+        assert_eq!(req.timeout_ms, Some(15_000));
+        let resp = ControlResponse::success(
+            req.id,
+            json!({ "projects": [{ "id": "p1", "name": "terux" }], "cloneDir": "/tmp" }),
+        );
+        let mut bytes = serde_json::to_vec(&resp).expect("encode");
+        bytes.push(b'\n');
+        stream.write_all(&bytes).expect("write response");
+    });
+
+    let request = ControlRequest {
+        protocol: PROTOCOL_VERSION,
+        id: "loopback-1".into(),
+        token: "a".repeat(64),
+        method: METHOD_PROJECT_LIST.into(),
+        params: json!({}),
+        caller: CallerContext { pane_id: Some(2) },
+        timeout_ms: Some(15_000),
+    };
+    let response = send_request(
+        &addr,
+        &request,
+        Timeouts {
+            connect: CONNECT_TIMEOUT,
+            io: Duration::from_secs(20),
+        },
+    )
+    .expect("loopback response");
+    server.join().expect("join server");
+    assert!(response.ok);
+    assert_eq!(response.id, "loopback-1");
+    assert_eq!(response.result.unwrap()["projects"][0]["id"], "p1");
 }

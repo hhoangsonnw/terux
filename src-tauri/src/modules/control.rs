@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use tauri::{Emitter, Manager};
 use terax_control_protocol::{
     ControlDescriptor, ControlRequest, ControlResponse, FrontendRequest, FrontendResponse,
-    MAX_MESSAGE_BYTES, METHOD_CAPABILITIES, METHOD_HOOK, METHOD_IDENTIFY, METHOD_OPEN, METHOD_PING,
-    METHODS, OpenParams, PROTOCOL_VERSION, SERVER_RESPONSE_ID,
+    MAX_MESSAGE_BYTES, MAX_TIMEOUT_MS, METHOD_CAPABILITIES, METHOD_HOOK, METHOD_IDENTIFY,
+    METHOD_OPEN, METHOD_PING, METHODS, MIN_TIMEOUT_MS, OpenParams, PROTOCOL_VERSION,
+    SERVER_RESPONSE_ID,
 };
 
 use crate::modules::agent_events::{self, AgentHost, HookState, TauriAgentHost};
@@ -334,6 +335,12 @@ fn serve_connection(
             return;
         }
     };
+    if let Some(timeout_ms) = request.timeout_ms {
+        let clamped = timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+        let timeout = Duration::from_millis(clamped);
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+    }
     let response = if request.method == METHOD_HOOK {
         match authenticate(&request, state, host) {
             Ok(Some(pty_id)) => {
@@ -552,7 +559,7 @@ fn route_request(
                 Err((code, message)) => ControlResponse::failure(request.id, code, message),
             }
         }
-        _ => ControlResponse::failure(request.id, "unknown_method", "unknown control method"),
+        _ => crate::modules::control_api::dispatch(request, app),
     }
 }
 
@@ -926,6 +933,24 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
+fn link_launcher(cli_path: &Path, launcher: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(launcher).is_ok() {
+        std::fs::remove_file(launcher)
+            .map_err(|error| format!("replace stale CLI launcher: {error}"))?;
+    }
+    if std::fs::hard_link(cli_path, launcher).is_err() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(cli_path, launcher)
+            .map_err(|error| format!("link CLI launcher: {error}"))?;
+        #[cfg(windows)]
+        {
+            std::fs::copy(cli_path, launcher)
+                .map_err(|error| format!("copy CLI launcher: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn prepare_cli_launcher(descriptor: &Path, cli_path: &Path) -> Result<PathBuf, String> {
     let control_dir = descriptor
         .parent()
@@ -943,27 +968,22 @@ fn prepare_cli_launcher(descriptor: &Path, cli_path: &Path) -> Result<PathBuf, S
             .map_err(|error| format!("secure CLI bin directory: {error}"))?;
     }
 
-    let launcher = bin_dir.join(if cfg!(windows) { "terax.exe" } else { "terax" });
-    if std::fs::symlink_metadata(&launcher).is_ok() {
-        std::fs::remove_file(&launcher)
-            .map_err(|error| format!("replace stale CLI launcher: {error}"))?;
-    }
-    if std::fs::hard_link(cli_path, &launcher).is_err() {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(cli_path, &launcher)
-            .map_err(|error| format!("link CLI launcher: {error}"))?;
-        #[cfg(windows)]
-        {
-            std::fs::copy(cli_path, &launcher)
-                .map_err(|error| format!("copy CLI launcher: {error}"))?;
-        }
+    for name in [
+        if cfg!(windows) { "terax.exe" } else { "terax" },
+        if cfg!(windows) { "terux.exe" } else { "terux" },
+    ] {
+        link_launcher(cli_path, &bin_dir.join(name))?;
     }
     Ok(bin_dir)
 }
 
 fn remove_launcher_dir(bin_dir: &Path) {
-    let launcher = bin_dir.join(if cfg!(windows) { "terax.exe" } else { "terax" });
-    let _ = std::fs::remove_file(launcher);
+    for name in [
+        if cfg!(windows) { "terax.exe" } else { "terax" },
+        if cfg!(windows) { "terux.exe" } else { "terux" },
+    ] {
+        let _ = std::fs::remove_file(bin_dir.join(name));
+    }
     let _ = std::fs::remove_dir(bin_dir);
     if let Some(run_dir) = bin_dir.parent() {
         let _ = std::fs::remove_dir(run_dir);

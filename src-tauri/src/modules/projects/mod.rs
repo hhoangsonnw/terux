@@ -154,36 +154,40 @@ fn expand_parent_dir(raw: &str) -> Result<PathBuf, String> {
     Ok(expanded)
 }
 
+pub(crate) fn list_projects_blocking(
+    app: &AppHandle,
+    state: &ProjectsState,
+) -> Result<ProjectsSnapshot, String> {
+    let store = store_path(app)?;
+    let _guard = state.0.lock.lock().expect("projects lock poisoned");
+    let file = store::load(&store)?;
+    let registry = app.state::<WorkspaceRegistry>();
+    let projects = file
+        .projects
+        .iter()
+        .map(|project| {
+            let exists = Path::new(&project.root).is_dir();
+            if exists {
+                let _ = registry.authorize(&project.root);
+            }
+            to_view(project.clone(), exists)
+        })
+        .collect();
+    let clone_dir = snapshot_clone_dir(&file)?;
+    Ok(ProjectsSnapshot {
+        projects,
+        clone_dir,
+    })
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn project_list(
     app: AppHandle,
     state: State<'_, ProjectsState>,
 ) -> Result<ProjectsSnapshot, String> {
-    let store = store_path(&app)?;
     let state = state.inner().clone();
-    blocking(move || {
-        let _guard = state.0.lock.lock().expect("projects lock poisoned");
-        let file = store::load(&store)?;
-        let registry = app.state::<WorkspaceRegistry>();
-        let projects = file
-            .projects
-            .iter()
-            .map(|project| {
-                let exists = Path::new(&project.root).is_dir();
-                if exists {
-                    let _ = registry.authorize(&project.root);
-                }
-                to_view(project.clone(), exists)
-            })
-            .collect();
-        let clone_dir = snapshot_clone_dir(&file)?;
-        Ok(ProjectsSnapshot {
-            projects,
-            clone_dir,
-        })
-    })
-    .await
+    blocking(move || list_projects_blocking(&app, &state)).await
 }
 
 #[tauri::command]

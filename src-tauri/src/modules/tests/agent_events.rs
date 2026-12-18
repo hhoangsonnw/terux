@@ -27,6 +27,7 @@ fn request(
             wait_secs: wait,
         }),
         caller: CallerContext { pane_id: pane },
+        timeout_ms: None,
     }
 }
 

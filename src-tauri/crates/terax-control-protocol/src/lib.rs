@@ -5,11 +5,21 @@ pub mod hook;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const MIN_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_TIMEOUT_MS: u64 = 300_000;
 pub const METHOD_PING: &str = "ping";
 pub const METHOD_CAPABILITIES: &str = "capabilities";
 pub const METHOD_IDENTIFY: &str = "identify";
 pub const METHOD_OPEN: &str = "open";
 pub const METHOD_HOOK: &str = "hook";
+pub const METHOD_PROJECT_LIST: &str = "project.list";
+pub const METHOD_WORKTREE_LIST: &str = "worktree.list";
+pub const METHOD_WORKTREE_CREATE: &str = "worktree.create";
+pub const METHOD_WORKTREE_OPEN: &str = "worktree.open";
+pub const METHOD_WORKTREE_ARCHIVE: &str = "worktree.archive";
+pub const METHOD_SPACE_LIST: &str = "space.list";
+pub const METHOD_SPACE_FOCUS: &str = "space.focus";
 pub const SERVER_RESPONSE_ID: &str = "server";
 pub const METHODS: &[&str] = &[
     METHOD_PING,
@@ -17,6 +27,13 @@ pub const METHODS: &[&str] = &[
     METHOD_IDENTIFY,
     METHOD_OPEN,
     METHOD_HOOK,
+    METHOD_PROJECT_LIST,
+    METHOD_WORKTREE_LIST,
+    METHOD_WORKTREE_CREATE,
+    METHOD_WORKTREE_OPEN,
+    METHOD_WORKTREE_ARCHIVE,
+    METHOD_SPACE_LIST,
+    METHOD_SPACE_FOCUS,
 ];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -35,6 +52,8 @@ pub struct ControlRequest {
     pub params: Value,
     #[serde(default)]
     pub caller: CallerContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -175,14 +194,58 @@ mod tests {
     fn protocol_version_is_locked_at_one() {
         assert_eq!(PROTOCOL_VERSION, 1);
         assert_eq!(MAX_MESSAGE_BYTES, 64 * 1024);
+        assert_eq!(MAX_RESPONSE_BYTES, 1024 * 1024);
+        assert_eq!(MIN_TIMEOUT_MS, 1_000);
+        assert_eq!(MAX_TIMEOUT_MS, 300_000);
     }
 
     #[test]
     fn methods_catalog_matches_the_wire_literals() {
         assert_eq!(
             METHODS,
-            &["ping", "capabilities", "identify", "open", "hook"]
+            &[
+                "ping",
+                "capabilities",
+                "identify",
+                "open",
+                "hook",
+                "project.list",
+                "worktree.list",
+                "worktree.create",
+                "worktree.open",
+                "worktree.archive",
+                "space.list",
+                "space.focus",
+            ]
         );
+        let unique: std::collections::HashSet<&str> = METHODS.iter().copied().collect();
+        assert_eq!(unique.len(), METHODS.len());
+    }
+
+    #[test]
+    fn request_timeout_is_optional_and_round_trips() {
+        let minimal = ControlRequest {
+            protocol: PROTOCOL_VERSION,
+            id: "t1".into(),
+            token: "tok".into(),
+            method: METHOD_PING.into(),
+            params: json!({}),
+            caller: CallerContext::default(),
+            timeout_ms: None,
+        };
+        let minimal_json = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_json.get("timeout_ms").is_none());
+        let decoded_minimal: ControlRequest = serde_json::from_value(minimal_json).unwrap();
+        assert_eq!(decoded_minimal.timeout_ms, None);
+
+        let with_timeout = ControlRequest {
+            timeout_ms: Some(30_000),
+            ..minimal
+        };
+        let timeout_json = serde_json::to_value(&with_timeout).unwrap();
+        assert_eq!(timeout_json["timeout_ms"], 30_000);
+        let decoded: ControlRequest = serde_json::from_value(timeout_json).unwrap();
+        assert_eq!(decoded.timeout_ms, Some(30_000));
     }
 
     #[test]

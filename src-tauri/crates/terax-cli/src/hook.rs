@@ -140,6 +140,7 @@ fn deliver(
         caller: CallerContext {
             pane_id: Some(environment.pane_id),
         },
+        timeout_ms: None,
     };
     let decision_wait = wait_secs.map(|secs| Duration::from_secs(u64::from(secs)));
     let response =

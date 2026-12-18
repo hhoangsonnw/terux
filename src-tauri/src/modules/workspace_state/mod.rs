@@ -282,6 +282,137 @@ pub(crate) fn control_context(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SpaceSummary {
+    pub id: String,
+    pub name: String,
+    pub root: Option<String>,
+    pub project_id: Option<String>,
+    pub active: bool,
+    pub tab_count: usize,
+    pub active_tab_id: Option<TabId>,
+    pub env: WorkspaceEnv,
+}
+
+fn summarize_space(space: &terax_state::workspace::Space, active_id: Option<&str>) -> SpaceSummary {
+    SpaceSummary {
+        id: space.meta.id.clone(),
+        name: space.meta.name.clone(),
+        root: space.meta.root.clone(),
+        project_id: space.meta.project_id.clone(),
+        active: active_id == Some(space.meta.id.as_str()),
+        tab_count: space.tabs.len(),
+        active_tab_id: space.active_tab_id,
+        env: space.meta.env.clone(),
+    }
+}
+
+pub(crate) fn list_spaces(app: &AppHandle) -> Result<Vec<SpaceSummary>, String> {
+    app.state::<WorkspaceService>().with_session(|session| {
+        let active_id = session.model.active_id();
+        Ok(session
+            .model
+            .spaces()
+            .iter()
+            .map(|space| summarize_space(space, active_id))
+            .collect())
+    })
+}
+
+pub(crate) fn focus_space(app: &AppHandle, space_id: &str) -> Result<SpaceSummary, String> {
+    let service = app.state::<WorkspaceService>();
+    service.with_session(|s| {
+        let command = WorkspaceCommand::SwitchSpace {
+            space_id: space_id.to_owned(),
+        };
+        let affected = s.model.affected_spaces(&command);
+        s.model
+            .apply(command, now())
+            .map_err(|e| format!("{e:?}"))?;
+        if s.publish(&app.state::<StateStream>(), &affected) {
+            service.changed(s);
+        }
+        let active_id = s.model.active_id();
+        s.model
+            .spaces()
+            .iter()
+            .find(|space| space.meta.id == space_id)
+            .map(|space| summarize_space(space, active_id))
+            .ok_or_else(|| "UnknownSpace".to_owned())
+    })
+}
+
+pub(crate) fn open_worktree_space(
+    app: &AppHandle,
+    project_id: Option<String>,
+    name: String,
+    path: String,
+) -> Result<(SpaceSummary, bool), String> {
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|e| format!("could not resolve worktree path {path}: {e}"))?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "worktree path is not a directory: {}",
+            fs::to_canon(&canonical)
+        ));
+    }
+    let registry = app.state::<workspace::WorkspaceRegistry>();
+    let authorized = registry.authorize(&canonical).map_err(|e| e.to_string())?;
+    let canon_str = fs::to_canon(&authorized);
+
+    let service = app.state::<WorkspaceService>();
+    service.with_session(|s| {
+        let existing_id = s
+            .model
+            .spaces()
+            .iter()
+            .find(|space| {
+                space.meta.root.as_deref().is_some_and(|root| {
+                    root == canon_str
+                        || std::fs::canonicalize(root)
+                            .ok()
+                            .map(fs::to_canon)
+                            .as_deref()
+                            == Some(canon_str.as_str())
+                })
+            })
+            .map(|space| space.meta.id.clone());
+
+        let created = existing_id.is_none();
+        let command = match existing_id {
+            Some(space_id) => WorkspaceCommand::SwitchSpace { space_id },
+            None => WorkspaceCommand::CreateSpace {
+                name,
+                root: Some(canon_str.clone()),
+                env: WorkspaceEnv::Local,
+                project_id,
+            },
+        };
+        let mut affected = s.model.affected_spaces(&command);
+        let is_create = matches!(command, WorkspaceCommand::CreateSpace { .. });
+        s.model
+            .apply(command, now())
+            .map_err(|e| format!("{e:?}"))?;
+        if is_create {
+            affected.extend(s.model.active_id().map(str::to_owned));
+        }
+        if s.publish(&app.state::<StateStream>(), &affected) {
+            service.changed(s);
+        }
+        let active_id = s.model.active_id();
+        let target_id = active_id.ok_or_else(|| "UnknownSpace".to_owned())?;
+        let summary = s
+            .model
+            .spaces()
+            .iter()
+            .find(|space| space.meta.id == target_id)
+            .map(|space| summarize_space(space, active_id))
+            .ok_or_else(|| "UnknownSpace".to_owned())?;
+        Ok((summary, created))
+    })
+}
+
 fn close_policy(app: &AppHandle) -> ClosePolicy {
     app.state::<SettingsStore>()
         .read_settings(|settings| ClosePolicy {

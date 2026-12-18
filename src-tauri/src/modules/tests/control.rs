@@ -161,11 +161,14 @@ fn launcher_exposes_the_public_command() {
     let descriptor = temp.path().join("control.json");
 
     let bin_dir = prepare_cli_launcher(&descriptor, &cli).expect("prepare launcher");
-    let launcher = bin_dir.join(if cfg!(windows) { "terax.exe" } else { "terax" });
-    assert_eq!(std::fs::read(&launcher).expect("read launcher"), b"cli");
+    let terax_launcher = bin_dir.join(if cfg!(windows) { "terax.exe" } else { "terax" });
+    let terux_launcher = bin_dir.join(if cfg!(windows) { "terux.exe" } else { "terux" });
+    assert_eq!(std::fs::read(&terax_launcher).expect("read terax"), b"cli");
+    assert_eq!(std::fs::read(&terux_launcher).expect("read terux"), b"cli");
 
     remove_launcher_dir(&bin_dir);
-    assert!(!launcher.exists());
+    assert!(!terax_launcher.exists());
+    assert!(!terux_launcher.exists());
 }
 
 #[test]
@@ -279,6 +282,7 @@ mod hook_end_to_end {
             method: METHOD_HOOK.into(),
             params: json!({}),
             caller: terax_control_protocol::CallerContext { pane_id: Some(3) },
+            timeout_ms: None,
         };
         assert!(authenticate(&request, &server.state, server.host.as_ref()).is_err());
     }
@@ -293,6 +297,7 @@ mod hook_end_to_end {
             method: METHOD_HOOK.into(),
             params: json!({}),
             caller: terax_control_protocol::CallerContext { pane_id: Some(3) },
+            timeout_ms: None,
         };
         request.caller.pane_id = Some(4);
         assert!(authenticate(&request, &server.state, server.host.as_ref()).is_err());
@@ -346,12 +351,20 @@ mod hook_end_to_end {
             method: METHOD_OPEN.into(),
             params: json!({}),
             caller: terax_control_protocol::CallerContext { pane_id: Some(3) },
+            timeout_ms: None,
         };
         for method in [
             METHOD_OPEN,
             METHOD_IDENTIFY,
             METHOD_PING,
             METHOD_CAPABILITIES,
+            terax_control_protocol::METHOD_PROJECT_LIST,
+            terax_control_protocol::METHOD_WORKTREE_LIST,
+            terax_control_protocol::METHOD_WORKTREE_CREATE,
+            terax_control_protocol::METHOD_WORKTREE_OPEN,
+            terax_control_protocol::METHOD_WORKTREE_ARCHIVE,
+            terax_control_protocol::METHOD_SPACE_LIST,
+            terax_control_protocol::METHOD_SPACE_FOCUS,
         ] {
             request.method = method.into();
             assert!(authenticate(&request, &server.state, server.host.as_ref()).is_ok());
@@ -380,6 +393,7 @@ mod hook_end_to_end {
                 method: METHOD_PING.into(),
                 params: json!({}),
                 caller: terax_control_protocol::CallerContext { pane_id: Some(3) },
+                timeout_ms: None,
             };
             let (began_tx, began_rx) = mpsc::channel();
             let (done_tx, done_rx) = mpsc::channel();
@@ -413,6 +427,7 @@ mod hook_end_to_end {
             method: METHOD_HOOK.into(),
             params: json!({"agent":"claude", "event":"PermissionRequest", "payload":{}, "wait_secs":1}),
             caller: terax_control_protocol::CallerContext { pane_id: Some(3) },
+            timeout_ms: None,
         };
         let pty = authenticate(&request, &server.state, server.host.as_ref())
             .unwrap()
