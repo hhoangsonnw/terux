@@ -7,7 +7,8 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -25,8 +26,11 @@ const MAX_REMOTE_RESULTS: usize = 5;
 const MAX_OPEN_TAB_RESULTS: usize = 2;
 const MAX_PORT_RESULTS: usize = 2;
 const DEDUP_WINDOW_SECS: i64 = 2;
+const HISTORY_FLUSH_DELAY: Duration = Duration::from_millis(1000);
 const MAX_SUGGEST_BYTES: usize = 64 * 1024;
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(2);
+
+static HISTORY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const RESERVED_HOSTS: &[&str] = &[
     "asset.localhost",
@@ -86,11 +90,19 @@ struct HistoryFile {
     entries: Vec<BrowserHistoryEntry>,
 }
 
+#[derive(Default)]
+struct BrowserHistoryInner {
+    entries: Mutex<Option<Vec<BrowserHistoryEntry>>>,
+    client: OnceLock<Result<reqwest::Client, String>>,
+    dirty: AtomicBool,
+    flush_scheduled: AtomicBool,
+    io_lock: Mutex<()>,
+}
+
 /// In-memory cache + HTTP client for omnibox history and live Google Suggest queries.
 #[derive(Default)]
 pub struct BrowserHistoryState {
-    entries: Mutex<Option<Vec<BrowserHistoryEntry>>>,
-    client: OnceLock<Result<reqwest::Client, String>>,
+    inner: Arc<BrowserHistoryInner>,
 }
 
 fn now_unix_secs() -> i64 {
@@ -273,12 +285,14 @@ fn save_history_at(path: &Path, entries: &[BrowserHistoryEntry]) -> Result<(), S
     })
     .map_err(|err| format!("failed to serialize browser history: {err}"))?;
 
+    let seq = HISTORY_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("browser-history"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = path.with_file_name(tmp_name);
 
@@ -308,27 +322,103 @@ fn save_history_at(path: &Path, entries: &[BrowserHistoryEntry]) -> Result<(), S
     })
 }
 
-fn with_history_mut<R: Runtime, F, T>(
-    app: &AppHandle<R>,
-    state: &BrowserHistoryState,
-    persist: bool,
-    f: F,
-) -> Result<T, String>
-where
-    F: FnOnce(&mut Vec<BrowserHistoryEntry>) -> T,
-{
-    let path = history_path(app)?;
-    let mut guard = state.entries.lock().unwrap_or_else(|e| e.into_inner());
+fn ensure_entries_loaded_blocking(path: &Path, inner: &BrowserHistoryInner) {
+    if inner
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return;
+    }
+    let loaded = {
+        let _io_guard = inner.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        load_history_at(path).unwrap_or_default()
+    };
+    let mut guard = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
-        let loaded = load_history_at(&path).unwrap_or_default();
         *guard = Some(loaded);
     }
-    let vec = guard.as_mut().expect("entries initialized");
-    let result = f(vec);
-    if persist {
-        save_history_at(&path, vec)?;
+}
+
+async fn with_entries_async<T>(
+    path: &Path,
+    inner: &Arc<BrowserHistoryInner>,
+    f: impl FnOnce(&mut Vec<BrowserHistoryEntry>) -> T,
+) -> T {
+    let need_load = inner
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none();
+    if need_load {
+        let path_clone = path.to_path_buf();
+        let inner_clone = Arc::clone(inner);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            ensure_entries_loaded_blocking(&path_clone, &inner_clone);
+        })
+        .await;
     }
-    Ok(result)
+    let mut guard = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+    let vec = guard.get_or_insert_with(Vec::new);
+    f(vec)
+}
+
+fn schedule_history_flush(path: PathBuf, inner: Arc<BrowserHistoryInner>) {
+    inner.dirty.store(true, AtomicOrdering::SeqCst);
+    if inner.flush_scheduled.swap(true, AtomicOrdering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(HISTORY_FLUSH_DELAY).await;
+        loop {
+            inner.dirty.store(false, AtomicOrdering::SeqCst);
+            let snapshot = {
+                let guard = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            if let Some(entries) = snapshot {
+                let inner_io = Arc::clone(&inner);
+                let path_io = path.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _io_guard = inner_io.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = save_history_at(&path_io, &entries);
+                })
+                .await;
+            }
+            inner.flush_scheduled.store(false, AtomicOrdering::SeqCst);
+            if !inner.dirty.load(AtomicOrdering::SeqCst) {
+                break;
+            }
+            if inner.flush_scheduled.swap(true, AtomicOrdering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(HISTORY_FLUSH_DELAY).await;
+        }
+    });
+}
+
+/// Preload omnibox history off the UI thread at startup so navigation/KVO callbacks never block.
+pub fn preload_history<R: Runtime>(app: &AppHandle<R>) {
+    let Some(state) = app.try_state::<BrowserHistoryState>() else {
+        return;
+    };
+    let Ok(path) = history_path(app) else {
+        return;
+    };
+    if state
+        .inner
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return;
+    }
+    let inner = Arc::clone(&state.inner);
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_entries_loaded_blocking(&path, &inner);
+    });
 }
 
 fn prune_entries(entries: &mut Vec<BrowserHistoryEntry>, now_unix: i64) {
@@ -422,6 +512,26 @@ fn record_entry_in_vec(
     true
 }
 
+fn update_title_in_vec(entries: &mut [BrowserHistoryEntry], raw_url: &str, trimmed_title: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if extract_google_search_query(parsed.as_str()).is_some() {
+        return false;
+    }
+    let target_id = format!("u:{parsed}");
+    if let Some(entry) = entries.iter_mut().find(|e| e.id == target_id) {
+        if entry.title != trimmed_title {
+            entry.title = trimmed_title.to_string();
+            return true;
+        }
+    }
+    false
+}
+
 /// Record a navigated or loaded HTTP(S) URL or Google Search query into history.
 pub fn record_navigation<R: Runtime>(
     app: &AppHandle<R>,
@@ -429,12 +539,41 @@ pub fn record_navigation<R: Runtime>(
     raw_url: &str,
     title: Option<&str>,
 ) {
+    let Ok(path) = history_path(app) else {
+        return;
+    };
     let now = now_unix_secs();
-    let mut dirty = false;
-    let _ = with_history_mut(app, state, true, |entries| {
-        dirty = record_entry_in_vec(entries, raw_url, title, now);
-    });
-    let _ = dirty;
+    let mutated = {
+        let mut guard = state.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_mut()
+            .map(|entries| record_entry_in_vec(entries, raw_url, title, now))
+    };
+    match mutated {
+        Some(true) => schedule_history_flush(path, Arc::clone(&state.inner)),
+        Some(false) => {}
+        None => {
+            let inner = Arc::clone(&state.inner);
+            let url_owned = raw_url.to_owned();
+            let title_owned = title.map(str::to_owned);
+            tauri::async_runtime::spawn(async move {
+                let path_load = path.clone();
+                let inner_load = Arc::clone(&inner);
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    ensure_entries_loaded_blocking(&path_load, &inner_load);
+                })
+                .await;
+                let dirty = {
+                    let mut guard = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    let entries = guard.get_or_insert_with(Vec::new);
+                    record_entry_in_vec(entries, &url_owned, title_owned.as_deref(), now)
+                };
+                if dirty {
+                    schedule_history_flush(path, inner);
+                }
+            });
+        }
+    }
 }
 
 /// Update the display title for a previously visited URL when the document title resolves.
@@ -457,17 +596,40 @@ pub fn update_visit_title<R: Runtime>(
     if extract_google_search_query(parsed.as_str()).is_some() {
         return;
     }
-    let target_id = format!("u:{parsed}");
-    let _ = with_history_mut(app, state, false, |entries| {
-        if let Some(entry) = entries.iter_mut().find(|e| e.id == target_id) {
-            if entry.title != trimmed {
-                entry.title = trimmed.to_string();
-                if let Ok(path) = history_path(app) {
-                    let _ = save_history_at(&path, entries);
+    let Ok(path) = history_path(app) else {
+        return;
+    };
+    let updated = {
+        let mut guard = state.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_mut()
+            .map(|entries| update_title_in_vec(entries, parsed.as_str(), trimmed))
+    };
+    match updated {
+        Some(true) => schedule_history_flush(path, Arc::clone(&state.inner)),
+        Some(false) => {}
+        None => {
+            let inner = Arc::clone(&state.inner);
+            let url_owned: String = parsed.into();
+            let title_owned = trimmed.to_owned();
+            tauri::async_runtime::spawn(async move {
+                let path_load = path.clone();
+                let inner_load = Arc::clone(&inner);
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    ensure_entries_loaded_blocking(&path_load, &inner_load);
+                })
+                .await;
+                let dirty = {
+                    let mut guard = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    let entries = guard.get_or_insert_with(Vec::new);
+                    update_title_in_vec(entries, &url_owned, &title_owned)
+                };
+                if dirty {
+                    schedule_history_flush(path, inner);
                 }
-            }
+            });
         }
-    });
+    }
 }
 
 fn nucleo_haystack<'a>(text: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
@@ -701,6 +863,7 @@ pub fn parse_google_suggest_json(body: &str, original_query: &str) -> Vec<String
 
 fn suggest_client(state: &BrowserHistoryState) -> Result<reqwest::Client, String> {
     state
+        .inner
         .client
         .get_or_init(|| {
             let _ = rustls::crypto::ring::default_provider().install_default();
@@ -771,11 +934,12 @@ pub async fn browser_omnibox_local(
 ) -> Result<Vec<BrowserOmniboxSuggestion>, String> {
     super::require_main(&webview)?;
     let open_tabs = browser_state.list();
-    let app = webview.app_handle();
+    let path = history_path(webview.app_handle())?;
     let now = now_unix_secs();
-    with_history_mut(app, &history_state, false, |entries| {
+    Ok(with_entries_async(&path, &history_state.inner, |entries| {
         build_local_suggestions(&query, tab_id, &open_tabs, entries, now)
     })
+    .await)
 }
 
 #[tauri::command]
@@ -797,9 +961,28 @@ pub async fn browser_history_remove(
     id: String,
 ) -> Result<(), String> {
     super::require_main(&webview)?;
-    with_history_mut(webview.app_handle(), &history_state, true, |entries| {
+    let path = history_path(webview.app_handle())?;
+    let inner = Arc::clone(&history_state.inner);
+    let snapshot = with_entries_async(&path, &inner, |entries| {
+        let before = entries.len();
         entries.retain(|item| item.id != id);
+        if entries.len() != before {
+            inner.dirty.store(false, AtomicOrdering::SeqCst);
+            Some(entries.clone())
+        } else {
+            None
+        }
     })
+    .await;
+    if let Some(entries) = snapshot {
+        tauri::async_runtime::spawn_blocking(move || {
+            let _io_guard = inner.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            save_history_at(&path, &entries)
+        })
+        .await
+        .map_err(|e| format!("failed to join history save task: {e}"))??;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -809,7 +992,21 @@ pub async fn browser_history_clear(
     history_state: State<'_, BrowserHistoryState>,
 ) -> Result<(), String> {
     super::require_main(&webview)?;
-    with_history_mut(webview.app_handle(), &history_state, true, Vec::clear)
+    let path = history_path(webview.app_handle())?;
+    let inner = Arc::clone(&history_state.inner);
+    let snapshot = with_entries_async(&path, &inner, |entries| {
+        entries.clear();
+        inner.dirty.store(false, AtomicOrdering::SeqCst);
+        entries.clone()
+    })
+    .await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _io_guard = inner.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        save_history_at(&path, &snapshot)
+    })
+    .await
+    .map_err(|e| format!("failed to join history clear task: {e}"))??;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -820,6 +1017,7 @@ mod tests {
         BrowserHistoryEntry, MAX_HISTORY_ENTRIES, build_local_suggestions,
         extract_google_search_query, frecency_score, load_history_at, parse_google_suggest_json,
         prune_entries, record_entry_in_vec, save_history_at, should_fetch_remote_suggest,
+        update_title_in_vec,
     };
     use crate::modules::browser::BrowserStateSnapshot;
 
@@ -1017,5 +1215,26 @@ mod tests {
         save_history_at(&path, &entries).expect("save");
         let loaded = load_history_at(&path).expect("load");
         assert_eq!(loaded.len(), MAX_HISTORY_ENTRIES);
+
+        let mut single = vec![BrowserHistoryEntry {
+            id: "u:https://example.org/".into(),
+            kind: "visit".into(),
+            query: "https://example.org/".into(),
+            url: "https://example.org/".into(),
+            title: "example.org".into(),
+            visits: 1,
+            last_visited_at: now,
+        }];
+        assert!(update_title_in_vec(
+            &mut single,
+            "https://example.org/",
+            "Example Org Docs"
+        ));
+        assert!(!update_title_in_vec(
+            &mut single,
+            "https://example.org/",
+            "Example Org Docs"
+        ));
+        assert_eq!(single[0].title, "Example Org Docs");
     }
 }

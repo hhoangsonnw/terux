@@ -27,6 +27,40 @@ function hasActiveOverlay(): boolean {
   return false;
 }
 
+function nodeMayAffectOverlay(node: Node): boolean {
+  return (
+    node instanceof Element &&
+    (node.matches(OVERLAY_SELECTOR) ||
+      node.querySelector(OVERLAY_SELECTOR) !== null)
+  );
+}
+
+function recordsMayAffectOverlay(records: MutationRecord[]): boolean {
+  for (const record of records) {
+    if (record.type === "childList") {
+      for (const added of record.addedNodes) {
+        if (nodeMayAffectOverlay(added)) return true;
+      }
+      for (const removed of record.removedNodes) {
+        if (nodeMayAffectOverlay(removed)) return true;
+      }
+      continue;
+    }
+    if (record.type === "attributes") {
+      const target = record.target;
+      if (!(target instanceof Element)) continue;
+      if (
+        target.matches(OVERLAY_SELECTOR) ||
+        target.closest('[data-overlay-occlusion="true"]') !== null ||
+        target.querySelector(OVERLAY_SELECTOR) !== null
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function createOverlayOccluded() {
   const [occluded, setOccluded] = createSignal(false);
 
@@ -36,16 +70,50 @@ export function createOverlayOccluded() {
       typeof MutationObserver === "undefined"
     )
       return;
-    const sync = () => setOccluded(hasActiveOverlay());
-    sync();
-    const observer = new MutationObserver(sync);
+    let lastOccluded = hasActiveOverlay();
+    setOccluded(lastOccluded);
+    let rafId: number | null = null;
+    const sync = () => {
+      const next = hasActiveOverlay();
+      if (next !== lastOccluded) {
+        lastOccluded = next;
+        setOccluded(next);
+      }
+    };
+    const scheduleSync = () => {
+      if (typeof requestAnimationFrame === "undefined") {
+        sync();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        sync();
+      });
+    };
+    const observer = new MutationObserver((records) => {
+      if (!recordsMayAffectOverlay(records)) return;
+      scheduleSync();
+    });
     observer.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["aria-hidden", "data-closed", "open", "style", "class"],
+      attributeFilter: [
+        "aria-hidden",
+        "data-closed",
+        "data-overlay-occlusion",
+        "open",
+        "style",
+        "class",
+      ],
     });
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (rafId !== null && typeof cancelAnimationFrame !== "undefined") {
+        cancelAnimationFrame(rafId);
+      }
+    };
   });
 
   return occluded;

@@ -81,7 +81,7 @@ impl BrowserBounds {
     }
 }
 
-#[derive(Debug, Clone, Serialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserStateSnapshot {
     pub tab_id: TabId,
@@ -713,6 +713,16 @@ impl BrowserState {
         }
     }
 
+    pub fn update_bounds_only(&self, key: SubTabKey, bounds: BrowserBounds) {
+        if !bounds.is_non_empty() {
+            return;
+        }
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&key) {
+            entry.last_bounds = Some(bounds);
+        }
+    }
+
     pub(crate) fn take_saved_scroll(&self, key: SubTabKey) -> Option<(f64, f64)> {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.get_mut(&key).and_then(|e| e.saved_scroll.take())
@@ -825,13 +835,17 @@ impl BrowserState {
         key: SubTabKey,
         update: impl FnOnce(&mut BrowserEntry),
     ) -> Option<BrowserStateSnapshot> {
-        let snapshot = {
+        let (snapshot, changed) = {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard.get_mut(&key)?;
+            let prev = entry.snapshot.clone();
             update(entry);
-            entry.snapshot.clone()
+            let changed = entry.snapshot != prev;
+            (entry.snapshot.clone(), changed)
         };
-        emit_state(app, &snapshot);
+        if changed {
+            emit_state(app, &snapshot);
+        }
         Some(snapshot)
     }
 
@@ -956,6 +970,9 @@ async fn sleep_subtab_if_eligible(app: &AppHandle, key: SubTabKey) -> bool {
     if !platform::sleep_native_webview(app, key).await {
         return false;
     }
+    if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
+        adblock_state.on_subtab_closed(key);
+    }
 
     if let Some(snapshot) = browser_state.mark_sleeping(key, scroll) {
         let _ = app.emit_to(
@@ -996,7 +1013,7 @@ async fn wake_sleeping_subtab(
         browser_state.update_and_emit(app, key, |entry| {
             entry.snapshot.sleeping = false;
         });
-        return platform::set_native_bounds(app, key, bounds, visible);
+        return platform::set_native_bounds(app, key, bounds, visible, true);
     }
     let Some((snap, _read_root, last_bounds)) = browser_state.mark_waking(key, visible) else {
         return Ok(());
@@ -1057,6 +1074,9 @@ pub(crate) async fn handle_terminated_hidden_subtab(app: &AppHandle, key: SubTab
     }
     let _guard = TransitionGuard(app, key);
     platform::close_native_webview(app, key);
+    if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
+        adblock_state.on_subtab_closed(key);
+    }
     platform::discard_sleeping_state(app, key);
     if let Some(snap) = browser_state.mark_sleeping(key, None) {
         emit_state(app, &snap);
@@ -1098,6 +1118,7 @@ async fn reclaim_under_pressure(app: &AppHandle, level: lifecycle::MemoryPressur
 /// Start periodic idle-tab reaper (10m default) and macOS GCD memory-pressure reclamation.
 pub fn start_lifecycle_monitor(app: AppHandle) {
     LIFECYCLE_MONITOR_ONCE.call_once(|| {
+        omnibox::preload_history(&app);
         let idle_after = lifecycle::configured_idle_sleep_after();
         let poll_interval = lifecycle::resolve_reaper_poll_interval(idle_after);
         let reaper_app = app.clone();
@@ -1440,19 +1461,26 @@ pub async fn browser_set_bounds(
     sub_tab_id: SubTabId,
     bounds: BrowserBounds,
     visible: bool,
+    occluded: Option<bool>,
 ) -> Result<(), String> {
     require_main(&webview)?;
     let app = webview.app_handle();
     let key = (tab_id, sub_tab_id);
     let show = visible && bounds.is_non_empty();
+    let is_occluded = !show && occluded.unwrap_or(false);
     let browser_state = app.state::<BrowserState>();
-    browser_state.set_visibility(key, show, bounds);
-
-    if show && browser_state.is_sleeping(key) {
-        return wake_sleeping_subtab(app, key, bounds, true).await;
+    if show {
+        browser_state.set_visibility(key, true, bounds);
+        if browser_state.is_sleeping(key) {
+            return wake_sleeping_subtab(app, key, bounds, true).await;
+        }
+    } else if is_occluded {
+        browser_state.update_bounds_only(key, bounds);
+    } else {
+        browser_state.set_visibility(key, false, bounds);
     }
     if platform::has_native_webview(key) {
-        return platform::set_native_bounds(app, key, bounds, visible);
+        return platform::set_native_bounds(app, key, bounds, show, !is_occluded);
     }
     #[cfg(not(target_os = "macos"))]
     if let Some(child) = app.get_webview(&webview_label(tab_id, sub_tab_id)) {
@@ -1860,5 +1888,46 @@ mod tests {
         assert_eq!(saved_bounds.map(|b| b.width), Some(900.0));
         assert_eq!(state.take_saved_scroll((10, 2)), Some((12.0, 340.0)));
         assert_eq!(state.take_saved_scroll((10, 2)), None);
+    }
+
+    #[test]
+    fn occlusion_bounds_update_does_not_mark_tab_hidden_or_sleep_eligible() {
+        let state = BrowserState::default();
+        let downloads = BrowserDownloadsState::default();
+        let bounds = BrowserBounds {
+            x: 10.0,
+            y: 70.0,
+            width: 900.0,
+            height: 600.0,
+        };
+        let target = ValidatedTarget::Web(tauri::Url::parse("https://example.com/").unwrap());
+        let snap1 = state.upsert_target((50, 1), &target, 1.0, bounds, true);
+        let mut snap2 = snap1.clone();
+        assert_eq!(snap1, snap2);
+        snap2.title = "Updated".to_owned();
+        assert_ne!(snap1, snap2);
+
+        let resized = BrowserBounds {
+            x: 10.0,
+            y: 70.0,
+            width: 1020.0,
+            height: 640.0,
+        };
+        state.update_bounds_only((50, 1), resized);
+        assert!(state.is_visible((50, 1)));
+        assert_eq!(state.last_bounds((50, 1)).map(|b| b.width), Some(1020.0));
+        let future = Instant::now() + Duration::from_secs(700);
+        let candidates = state.collect_sleep_candidates(&downloads, future);
+        let tab = candidates.iter().find(|c| c.key == (50, 1)).expect("tab");
+        assert!(!lifecycle::is_base_sleep_eligible(tab));
+
+        state.set_visibility((50, 1), false, resized);
+        let candidates_hidden =
+            state.collect_sleep_candidates(&downloads, Instant::now() + Duration::from_secs(700));
+        let tab_hidden = candidates_hidden
+            .iter()
+            .find(|c| c.key == (50, 1))
+            .expect("hidden tab");
+        assert!(lifecycle::is_base_sleep_eligible(tab_hidden));
     }
 }

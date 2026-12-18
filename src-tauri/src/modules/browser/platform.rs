@@ -36,6 +36,15 @@ pub fn clamp_zoom(zoom: f64) -> f64 {
     (zoom.clamp(0.5, 3.0) * 100.0).round() / 100.0
 }
 
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 pub fn map_browser_shortcut(
     key_chars: &str,
     has_cmd: bool,
@@ -559,17 +568,17 @@ mod imp {
                 webview: *mut AnyObject,
                 _nav: *mut AnyObject,
             ) {
-                handle_native_nav_event(self.ivars().key, webview, true, false);
+                handle_native_nav_event(self.ivars().key, webview, true, false, false);
             }
 
             #[unsafe(method(webView:didCommitNavigation:))]
             fn did_commit_navigation(&self, webview: *mut AnyObject, _nav: *mut AnyObject) {
-                handle_native_nav_event(self.ivars().key, webview, true, false);
+                handle_native_nav_event(self.ivars().key, webview, true, false, true);
             }
 
             #[unsafe(method(webView:didFinishNavigation:))]
             fn did_finish_navigation(&self, webview: *mut AnyObject, _nav: *mut AnyObject) {
-                handle_native_nav_event(self.ivars().key, webview, false, true);
+                handle_native_nav_event(self.ivars().key, webview, false, true, true);
             }
 
             #[unsafe(method(webView:didFailNavigation:withError:))]
@@ -579,7 +588,7 @@ mod imp {
                 _nav: *mut AnyObject,
                 _err: *mut AnyObject,
             ) {
-                handle_native_nav_event(self.ivars().key, webview, false, false);
+                handle_native_nav_event(self.ivars().key, webview, false, false, false);
             }
 
             #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
@@ -589,7 +598,7 @@ mod imp {
                 _nav: *mut AnyObject,
                 _err: *mut AnyObject,
             ) {
-                handle_native_nav_event(self.ivars().key, webview, false, false);
+                handle_native_nav_event(self.ivars().key, webview, false, false, false);
             }
 
             #[unsafe(method(webViewWebContentProcessDidTerminate:))]
@@ -827,6 +836,8 @@ mod imp {
         _ui_delegate: Retained<TeruxBrowserUIDelegate>,
         observer: Retained<TeruxBrowserObserver>,
         media_suspended: Cell<bool>,
+        last_rect: Cell<Option<(i32, i32, i32, i32)>>,
+        last_hidden: Cell<Option<bool>>,
     }
 
     thread_local! {
@@ -836,6 +847,8 @@ mod imp {
             RefCell::new(HashMap::new());
         static ACTIVE_DOWNLOADS: RefCell<HashMap<usize, Retained<TeruxDownloadDelegate>>> =
             RefCell::new(HashMap::new());
+        static COMPILED_ADBLOCK_CACHE: RefCell<Option<(String, u64, Retained<AnyObject>)>> =
+            const { RefCell::new(None) };
     }
 
     fn registry() -> &'static Mutex<HashMap<usize, SubTabKey>> {
@@ -955,6 +968,32 @@ mod imp {
     }
 
     unsafe fn sync_media_suspension(wk: &AnyObject, visible: bool, suspended_flag: &Cell<bool>) {
+        if visible {
+            if !suspended_flag.get() {
+                return;
+            }
+            let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                let responds: bool = msg_send![
+                    wk,
+                    respondsToSelector: sel!(setAllMediaPlaybackSuspended:completionHandler:)
+                ];
+                if !responds {
+                    return;
+                }
+                if suspended_flag.replace(false) {
+                    let nil_cb: *const AnyObject = std::ptr::null();
+                    let _: () = msg_send![
+                        wk,
+                        setAllMediaPlaybackSuspended: false,
+                        completionHandler: nil_cb
+                    ];
+                }
+            }));
+            return;
+        }
+        if suspended_flag.get() {
+            return;
+        }
         let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
             let responds: bool = msg_send![
                 wk,
@@ -965,16 +1004,8 @@ mod imp {
             }
             let capture_active = is_camera_or_mic_active(wk);
             let nil_cb: *const AnyObject = std::ptr::null();
-            match decide_media_suspension(visible, capture_active) {
-                crate::modules::browser::lifecycle::MediaSuspensionAction::Resume => {
-                    if suspended_flag.replace(false) {
-                        let _: () = msg_send![
-                            wk,
-                            setAllMediaPlaybackSuspended: false,
-                            completionHandler: nil_cb
-                        ];
-                    }
-                }
+            match decide_media_suspension(false, capture_active) {
+                crate::modules::browser::lifecycle::MediaSuspensionAction::Resume => {}
                 crate::modules::browser::lifecycle::MediaSuspensionAction::Suspend => {
                     if !suspended_flag.replace(true) {
                         let _: () = msg_send![
@@ -1057,6 +1088,8 @@ mod imp {
                     _ui_delegate: ui_delegate,
                     observer,
                     media_suspended: Cell::new(false),
+                    last_rect: Cell::new(None),
+                    last_hidden: Cell::new(None),
                 },
             );
         });
@@ -1090,6 +1123,7 @@ mod imp {
         webview: *mut AnyObject,
         loading: bool,
         finished: bool,
+        committed: bool,
     ) {
         if webview.is_null() {
             return;
@@ -1118,13 +1152,15 @@ mod imp {
             let can_go_forward: bool = msg_send![wk, canGoForward];
 
             let clean_url = raw_url.filter(|u| u != "about:blank");
-            if let Some(ref url_str) = clean_url {
-                if url_str.starts_with("http://") || url_str.starts_with("https://") {
-                    adblock::sync_page_flag_for_subtab(
-                        app,
-                        key,
-                        adblock::is_effective_for_app(app, url_str),
-                    );
+            if committed {
+                if let Some(ref url_str) = clean_url {
+                    if url_str.starts_with("http://") || url_str.starts_with("https://") {
+                        adblock::sync_page_flag_for_subtab(
+                            app,
+                            key,
+                            adblock::is_effective_for_app(app, url_str),
+                        );
+                    }
                 }
             }
             let host_zoom = clean_url
@@ -1150,7 +1186,13 @@ mod imp {
                 }
             }
 
-            let inspector_open = inspector_visible(wk);
+            let inspector_open = if committed {
+                inspector_visible(wk)
+            } else {
+                app.state::<BrowserState>()
+                    .snapshot(key)
+                    .is_some_and(|s| s.devtools_open)
+            };
             let url_for_history = clean_url.clone();
             let snapshot = app.state::<BrowserState>().update_and_emit(app, key, |entry| {
                 entry.snapshot.sleeping = false;
@@ -1771,6 +1813,10 @@ mod imp {
         if !should_remove {
             return;
         }
+        adblock_script_uccs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ucc_key);
         let ns_name = NSString::from_str(LOGIN_HANDLER_NAME);
         let responds_world: bool = unsafe {
             msg_send![
@@ -1825,14 +1871,17 @@ mod imp {
             let block = RcBlock::new(|event: NonNull<AnyObject>| -> *mut AnyObject {
                 let ev_ptr = event.as_ptr();
                 let handled = objc2::exception::catch(AssertUnwindSafe(|| {
+                    let flags: usize = msg_send![ev_ptr, modifierFlags];
+                    let has_cmd = (flags & (1_usize << 20)) != 0;
+                    if !has_cmd {
+                        return false;
+                    }
                     let Some(mtm) = MainThreadMarker::new() else {
                         return false;
                     };
                     let Some((tab_id, sub_tab_id)) = active_browser_key(mtm) else {
                         return false;
                     };
-                    let flags: usize = msg_send![ev_ptr, modifierFlags];
-                    let has_cmd = (flags & (1_usize << 20)) != 0;
                     let has_shift = (flags & (1_usize << 17)) != 0;
                     let has_ctrl = (flags & (1_usize << 18)) != 0;
                     let has_opt = (flags & (1_usize << 19)) != 0;
@@ -2106,7 +2155,7 @@ mod imp {
 
                 let saved = SLEEPING_STATES.with(|m| m.borrow_mut().remove(&key));
                 let mut restored = false;
-                if restore_saved_state {
+                if restore_saved_state && matches!(target_owned, ValidatedTarget::Web(_)) {
                     if let Some(state_obj) = saved {
                         let supports_restore: bool =
                             msg_send![&*wk, respondsToSelector: sel!(setInteractionState:)];
@@ -2323,6 +2372,7 @@ mod imp {
         key: SubTabKey,
         bounds: BrowserBounds,
         visible: bool,
+        suspend_media: bool,
     ) -> Result<(), String> {
         let show = visible && bounds.is_non_empty();
         if !has_native_webview(key) {
@@ -2342,10 +2392,23 @@ mod imp {
                     let parent_view: *mut AnyObject = msg_send![wk, superview];
                     if !parent_view.is_null() {
                         let rect = rect_for_bounds(parent_view, bounds);
-                        let _: () = msg_send![wk, setFrame: rect];
+                        let rect_key = (
+                            rect.origin.x.round() as i32,
+                            rect.origin.y.round() as i32,
+                            rect.size.width.round() as i32,
+                            rect.size.height.round() as i32,
+                        );
+                        if rec.last_rect.replace(Some(rect_key)) != Some(rect_key) {
+                            let _: () = msg_send![wk, setFrame: rect];
+                        }
                     }
-                    let _: () = msg_send![wk, setHidden: !show];
-                    sync_media_suspension(wk, show, &rec.media_suspended);
+                    let hidden = !show;
+                    if rec.last_hidden.replace(Some(hidden)) != Some(hidden) {
+                        let _: () = msg_send![wk, setHidden: hidden];
+                    }
+                    if show || suspend_media {
+                        sync_media_suspension(wk, show, &rec.media_suspended);
+                    }
                 }));
             });
         };
@@ -2386,7 +2449,7 @@ mod imp {
         })?;
         rx.await
             .map_err(|_| "native webview disposed during navigation".to_owned())??;
-        set_native_bounds(app, key, bounds, visible)
+        set_native_bounds(app, key, bounds, visible, true)
     }
 
     pub async fn set_page_zoom(
@@ -2532,7 +2595,7 @@ mod imp {
         app: &AppHandle,
         key: SubTabKey,
     ) -> Result<Option<String>, String> {
-        capture_wk_snapshot(app, key, None, None, 250).await
+        capture_wk_snapshot(app, key, Some(960.0), Some(0.55), 80).await
     }
 
     pub async fn capture_compact_sleep_thumbnail(
@@ -2960,6 +3023,29 @@ mod imp {
             .map_err(|_| "webview disposed during toggle_devtools".to_owned())?
     }
 
+    unsafe fn attach_and_cache_rule_list(
+        ucc: &AnyObject,
+        rule_list: *mut AnyObject,
+        cache_id: &str,
+        rules_hash: u64,
+    ) {
+        if rule_list.is_null() {
+            return;
+        }
+        let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+            let _: () = msg_send![ucc, addContentRuleList: rule_list];
+            if MainThreadMarker::new().is_some() {
+                if let Some(retained) =
+                    NonNull::new(rule_list).and_then(|p| Retained::retain(p.as_ptr()))
+                {
+                    COMPILED_ADBLOCK_CACHE.with(|c| {
+                        *c.borrow_mut() = Some((cache_id.to_owned(), rules_hash, retained));
+                    });
+                }
+            }
+        }));
+    }
+
     pub fn apply_webkit_content_blocker(
         app: &AppHandle,
         key: SubTabKey,
@@ -3015,6 +3101,22 @@ mod imp {
                     }
                 }
 
+                let rules_hash = super::fnv1a_64(rules_json.as_bytes());
+                let versioned_id = format!("{list_id_owned}-{rules_hash:016x}");
+                let cached = COMPILED_ADBLOCK_CACHE.with(|c| {
+                    c.borrow().as_ref().and_then(|(id, hash, list)| {
+                        if *hash == rules_hash && id == &versioned_id {
+                            Some(list.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(cached_list) = cached {
+                    let _: () = msg_send![&*ucc_ref, addContentRuleList: &*cached_list];
+                    return;
+                }
+
                 let Some(store_cls) = AnyClass::get(c"WKContentRuleListStore") else {
                     return;
                 };
@@ -3029,22 +3131,67 @@ mod imp {
                     return;
                 };
 
-                let ns_id = NSString::from_str(&list_id_owned);
-                let ns_rules = NSString::from_str(&rules_json);
+                let ns_id = NSString::from_str(&versioned_id);
                 let block_ucc = ucc_ref.clone();
-                let block = RcBlock::new(move |rule_list: *mut AnyObject, _err: *mut AnyObject| {
-                    if !rule_list.is_null() {
-                        let _ = objc2::exception::catch(AssertUnwindSafe(|| {
-                            let _: () = msg_send![&*block_ucc, addContentRuleList: rule_list];
-                        }));
-                    }
-                });
-                let _: () = msg_send![
+                let responds_lookup: bool = msg_send![
                     &*store_ref,
-                    compileContentRuleListForIdentifier: &*ns_id,
-                    encodedContentRuleList: &*ns_rules,
-                    completionHandler: &*block
+                    respondsToSelector: sel!(lookUpContentRuleListForIdentifier:completionHandler:)
                 ];
+                if responds_lookup {
+                    let store_for_compile = store_ref.clone();
+                    let compile_id = versioned_id.clone();
+                    let lookup_id = versioned_id;
+                    let rules_for_compile = rules_json;
+                    let lookup_block =
+                        RcBlock::new(move |rule_list: *mut AnyObject, _err: *mut AnyObject| {
+                            if !rule_list.is_null() {
+                                attach_and_cache_rule_list(
+                                    &block_ucc,
+                                    rule_list,
+                                    &lookup_id,
+                                    rules_hash,
+                                );
+                                return;
+                            }
+                            let ns_compile_id = NSString::from_str(&compile_id);
+                            let ns_rules = NSString::from_str(&rules_for_compile);
+                            let compile_ucc = block_ucc.clone();
+                            let cache_id = compile_id.clone();
+                            let compile_block = RcBlock::new(
+                                move |compiled: *mut AnyObject, _err: *mut AnyObject| {
+                                    attach_and_cache_rule_list(
+                                        &compile_ucc,
+                                        compiled,
+                                        &cache_id,
+                                        rules_hash,
+                                    );
+                                },
+                            );
+                            let _: () = msg_send![
+                                &*store_for_compile,
+                                compileContentRuleListForIdentifier: &*ns_compile_id,
+                                encodedContentRuleList: &*ns_rules,
+                                completionHandler: &*compile_block
+                            ];
+                        });
+                    let _: () = msg_send![
+                        &*store_ref,
+                        lookUpContentRuleListForIdentifier: &*ns_id,
+                        completionHandler: &*lookup_block
+                    ];
+                } else {
+                    let ns_rules = NSString::from_str(&rules_json);
+                    let cache_id = versioned_id;
+                    let block = RcBlock::new(move |rule_list: *mut AnyObject, _err: *mut AnyObject| {
+                        attach_and_cache_rule_list(&block_ucc, rule_list, &cache_id, rules_hash);
+                    });
+                    let _: () = msg_send![
+                        &*store_ref,
+                        compileContentRuleListForIdentifier: &*ns_id,
+                        encodedContentRuleList: &*ns_rules,
+                        completionHandler: &*block
+                    ];
+                }
             }));
         });
     }
@@ -3147,6 +3294,7 @@ mod imp {
         _key: SubTabKey,
         _bounds: BrowserBounds,
         _visible: bool,
+        _suspend_media: bool,
     ) -> Result<(), String> {
         Ok(())
     }
@@ -3315,7 +3463,17 @@ pub async fn load_file_url(
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_zoom, map_browser_shortcut};
+    use super::{clamp_zoom, fnv1a_64, map_browser_shortcut};
+
+    #[test]
+    fn fnv1a_64_is_deterministic_and_sensitive_to_changes() {
+        let a = fnv1a_64(br#"[{"action":{"type":"block"}}]"#);
+        let b = fnv1a_64(br#"[{"action":{"type":"block"}}]"#);
+        let c = fnv1a_64(br#"[{"action":{"type":"ignore-previous-rules"}}]"#);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+    }
 
     #[test]
     fn clamps_and_rounds_zoom_values() {

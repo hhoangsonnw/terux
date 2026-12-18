@@ -8,7 +8,7 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 export const commands = {
 	browserNavigate: (tabId: number, subTabId: number, url: string, bounds: BrowserBounds, visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BrowserStateSnapshot_Serialize>("browser_navigate", { tabId, subTabId, url, bounds, visible }, options),
 	browserOpenArtifact: (tabId: number, subTabId: number, path: string, bounds: BrowserBounds, visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<BrowserStateSnapshot_Serialize>("browser_open_artifact", { tabId, subTabId, path, bounds, visible }, options),
-	browserSetBounds: (tabId: number, subTabId: number, bounds: BrowserBounds, visible: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_set_bounds", { tabId, subTabId, bounds, visible }, options),
+	browserSetBounds: (tabId: number, subTabId: number, bounds: BrowserBounds, visible: boolean, occluded: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_set_bounds", { tabId, subTabId, bounds, visible, occluded }, options),
 	browserBack: (tabId: number, subTabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_back", { tabId, subTabId }, options),
 	browserForward: (tabId: number, subTabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_forward", { tabId, subTabId }, options),
 	browserReload: (tabId: number, subTabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_reload", { tabId, subTabId }, options),

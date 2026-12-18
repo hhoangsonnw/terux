@@ -40,6 +40,7 @@ import {
 } from "solid-js";
 
 const LIVE_SUGGEST_KEY = "terux:browser:live-suggest";
+const LOCAL_DEBOUNCE_MS = 35;
 const REMOTE_DEBOUNCE_MS = 180;
 
 function readLiveSuggestPref(): boolean {
@@ -139,6 +140,7 @@ export function BrowserAddressBar(props: {
   let request = 0;
   let localReqId = 0;
   let remoteReqId = 0;
+  let localTimer: ReturnType<typeof setTimeout> | undefined;
   let remoteTimer: ReturnType<typeof setTimeout> | undefined;
   let liveDropdownOpen = false;
   let liveActiveIndex = -1;
@@ -160,6 +162,13 @@ export function BrowserAddressBar(props: {
     writeLiveSuggestPref(next);
   }
 
+  function clearLocalTimer() {
+    if (localTimer !== undefined) {
+      clearTimeout(localTimer);
+      localTimer = undefined;
+    }
+  }
+
   function clearRemoteTimer() {
     if (remoteTimer !== undefined) {
       clearTimeout(remoteTimer);
@@ -171,6 +180,7 @@ export function BrowserAddressBar(props: {
     ++request;
     ++localReqId;
     ++remoteReqId;
+    clearLocalTimer();
     clearRemoteTimer();
   });
   onSettled(() => {
@@ -213,16 +223,27 @@ export function BrowserAddressBar(props: {
     return idx >= 0 && idx < list.length ? list[idx] : undefined;
   });
 
-  function refreshSuggestions(rawQuery: string) {
+  function refreshSuggestions(rawQuery: string, immediateLocal = false) {
     if (!props.native) return;
+    clearLocalTimer();
     const req = ++localReqId;
-    void browserCommands
-      .browserOmniboxLocal(props.tabId, rawQuery)
-      .then((items) => {
-        if (req !== localReqId) return;
-        setLocalSuggestions(items);
-      })
-      .catch(() => {});
+    const runLocal = () => {
+      void browserCommands
+        .browserOmniboxLocal(props.tabId, rawQuery)
+        .then((items) => {
+          if (req !== localReqId) return;
+          setLocalSuggestions(items);
+        })
+        .catch(() => {});
+    };
+    if (immediateLocal) {
+      runLocal();
+    } else {
+      localTimer = setTimeout(() => {
+        localTimer = undefined;
+        runLocal();
+      }, LOCAL_DEBOUNCE_MS);
+    }
 
     clearRemoteTimer();
     const rReq = ++remoteReqId;
@@ -243,6 +264,7 @@ export function BrowserAddressBar(props: {
   }
 
   function closeDropdown() {
+    clearLocalTimer();
     clearRemoteTimer();
     ++localReqId;
     ++remoteReqId;
@@ -287,7 +309,7 @@ export function BrowserAddressBar(props: {
       ++remoteReqId;
       setRemoteSuggestions([]);
     } else if (liveDropdownOpen) {
-      refreshSuggestions(input.value || draft());
+      refreshSuggestions(input.value || draft(), true);
     }
   }
 
@@ -449,7 +471,7 @@ export function BrowserAddressBar(props: {
               setInputFocused(true);
               if (props.native) {
                 setDropdownSync(true);
-                refreshSuggestions(input.value || draft());
+                refreshSuggestions(input.value || draft(), true);
               }
             }}
             onBlur={() => {
@@ -475,7 +497,7 @@ export function BrowserAddressBar(props: {
                 e.preventDefault();
                 if (!liveDropdownOpen && props.native) {
                   setDropdownSync(true);
-                  refreshSuggestions(input.value || draft());
+                  refreshSuggestions(input.value || draft(), true);
                   return;
                 }
                 if (list.length > 0) {
@@ -491,7 +513,7 @@ export function BrowserAddressBar(props: {
                 e.preventDefault();
                 if (!liveDropdownOpen && props.native) {
                   setDropdownSync(true);
-                  refreshSuggestions(input.value || draft());
+                  refreshSuggestions(input.value || draft(), true);
                   return;
                 }
                 if (list.length > 0) {
@@ -509,7 +531,7 @@ export function BrowserAddressBar(props: {
                   setDraft(chosen.fillText);
                   input.value = chosen.fillText;
                   setIndexSync(-1);
-                  refreshSuggestions(chosen.fillText);
+                  refreshSuggestions(chosen.fillText, true);
                 }
                 return;
               }

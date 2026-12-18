@@ -377,6 +377,7 @@ describe("BrowserPane", () => {
         1,
         { x: 20, y: 80, width: 900, height: 600 },
         false,
+        true,
       ),
     );
     expect(
@@ -390,6 +391,7 @@ describe("BrowserPane", () => {
         1,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
+        false,
       ),
     );
   });
@@ -1035,6 +1037,7 @@ describe("BrowserPane", () => {
         1,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
+        false,
       ),
     );
 
@@ -1098,6 +1101,7 @@ describe("BrowserPane", () => {
         1,
         { x: 20, y: 80, width: 900, height: 600 },
         false,
+        false,
       ),
     );
     const address = ui.getByLabelText("Browser address") as HTMLInputElement;
@@ -1131,6 +1135,7 @@ describe("BrowserPane", () => {
         2,
         { x: 20, y: 80, width: 900, height: 600 },
         false,
+        false,
       ),
     );
     await vi.waitFor(() =>
@@ -1139,6 +1144,7 @@ describe("BrowserPane", () => {
         1,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
+        false,
       ),
     );
 
@@ -1151,6 +1157,7 @@ describe("BrowserPane", () => {
         2,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
+        false,
       ),
     );
 
@@ -1180,6 +1187,7 @@ describe("BrowserPane", () => {
         popupId,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
+        false,
       ),
     );
     const tabsAfterPopup = ui.getAllByRole("tab");
@@ -1204,6 +1212,7 @@ describe("BrowserPane", () => {
         2,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
+        false,
       ),
     );
 
@@ -1374,6 +1383,7 @@ describe("BrowserPane", () => {
         1,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
+        false,
       ),
     );
     expect(mocks.browserNavigate.mock.calls.length).toBe(navCallsBeforeWake);
@@ -1386,5 +1396,79 @@ describe("BrowserPane", () => {
     expect(ui.getByRole("tab", { name: "Facebook" }).title).not.toContain(
       "(sleeping)",
     );
+  });
+
+  it("ignores non-overlay DOM churn and separates overlay occlusion from tab hiding", async () => {
+    const [visible, setVisible] = createSignal(true);
+    render(() => (
+      <BrowserPane
+        tabId={45}
+        url="https://example.com/"
+        visible={visible()}
+        workspace={{ kind: "local" }}
+        onStateChange={vi.fn()}
+      />
+    ));
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        45,
+        1,
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+        false,
+      ),
+    );
+
+    const boundsCountBeforeChurn = mocks.browserSetBounds.mock.calls.length;
+    const unrelated = document.createElement("div");
+    unrelated.className = "terminal-row";
+    document.body.appendChild(unrelated);
+    unrelated.className = "terminal-row active";
+    unrelated.style.opacity = "0.5";
+    await new Promise((r) => setTimeout(r, 40));
+    expect(mocks.browserSetBounds.mock.calls.length).toBe(
+      boundsCountBeforeChurn,
+    );
+    expect(mocks.browserCaptureSnapshot).not.toHaveBeenCalled();
+
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "listbox");
+    vi.spyOn(menu, "getClientRects").mockReturnValue([
+      new DOMRect(10, 10, 200, 100),
+    ] as unknown as DOMRectList);
+    document.body.appendChild(menu);
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        45,
+        1,
+        { x: 20, y: 80, width: 900, height: 600 },
+        false,
+        true,
+      ),
+    );
+
+    menu.remove();
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        45,
+        1,
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+        false,
+      ),
+    );
+
+    setVisible(false);
+    flush();
+    await vi.waitFor(() =>
+      expect(mocks.browserSetBounds).toHaveBeenLastCalledWith(
+        45,
+        1,
+        { x: 20, y: 80, width: 900, height: 600 },
+        false,
+        false,
+      ),
+    );
+    unrelated.remove();
   });
 });

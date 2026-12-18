@@ -407,19 +407,30 @@ export function BrowserPane(props: {
     if (!native || !createdWebviews.has(targetSubTabId)) return;
     const bounds = readElementBounds(viewport);
     void browserCommands
-      .browserSetBounds(props.tabId, targetSubTabId, bounds, false)
+      .browserSetBounds(props.tabId, targetSubTabId, bounds, false, false)
       .catch(() => {});
   }
 
-  function syncBoundsNow(show: boolean, subId = liveActiveSubTabId) {
+  function syncBoundsNow(
+    show: boolean,
+    subId = liveActiveSubTabId,
+    isOccluded = false,
+  ) {
     const bounds = readElementBounds(viewport);
     const effectiveShow =
       show && (bounds.width ?? 0) >= 1 && (bounds.height ?? 0) >= 1;
-    const key = `${subId}:${bounds.x},${bounds.y},${bounds.width},${bounds.height},${effectiveShow}`;
+    const effectiveOccludedFlag = !effectiveShow && isOccluded;
+    const key = `${subId}:${bounds.x},${bounds.y},${bounds.width},${bounds.height},${effectiveShow},${effectiveOccludedFlag}`;
     if (key === lastBoundsKey) return;
     lastBoundsKey = key;
     void browserCommands
-      .browserSetBounds(props.tabId, subId, bounds, effectiveShow)
+      .browserSetBounds(
+        props.tabId,
+        subId,
+        bounds,
+        effectiveShow,
+        effectiveOccludedFlag,
+      )
       .catch(() => {});
   }
 
@@ -444,12 +455,16 @@ export function BrowserPane(props: {
         .browserCaptureSnapshot(props.tabId, subId)
         .catch(() => null);
       const timeout = new Promise<null>((resolve) =>
-        setTimeout(() => resolve(null), 120),
+        setTimeout(() => resolve(null), 45),
       );
       void Promise.race([capture, timeout]).then((dataUrl) => {
         if (gen !== occludeGeneration) return;
         if (dataUrl) setSnapshotBackdrop(dataUrl);
-        syncBoundsNow(false, subId);
+        const stillTabVisible =
+          untrack(() => props.visible) &&
+          tabHasTarget &&
+          liveActiveSubTabId === subId;
+        syncBoundsNow(false, subId, stillTabVisible);
       });
       return;
     }
@@ -458,7 +473,7 @@ export function BrowserPane(props: {
       ++occludeGeneration;
       setSnapshotBackdrop(null);
     }
-    syncBoundsNow(tabVisible && !isOccluded, subId);
+    syncBoundsNow(tabVisible && !isOccluded, subId, tabVisible && isOccluded);
   }
 
   function resetFindBarUi() {
