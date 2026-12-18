@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use base64::Engine as _;
 
 use super::credentials::{
-    CredentialLoadResult, extract_jwt_exp_ms, format_plan_label, load_claude_credentials_with,
-    load_codex_credentials_from, parse_claude_credentials_json, parse_codex_auth_json,
-    redact_secrets,
+    CredentialLoadResult, claude_plan_label, extract_codex_jwt_claims, extract_jwt_exp_ms,
+    format_plan_label, load_claude_credentials_with, load_codex_credentials_from,
+    parse_claude_credentials_json, parse_codex_auth_json, redact_secrets,
 };
 use super::{
     PROVIDER_SPECS, build_search_dirs, detect_installed_providers_in, find_binary_in_dirs,
@@ -52,6 +52,8 @@ fn search_dirs_deduplicate_and_include_user_bins() {
     assert!(dirs.contains(&home.join(".npm-global/bin")));
     assert!(dirs.contains(&home.join(".opencode/bin")));
     assert!(dirs.contains(&home.join(".cargo/bin")));
+    assert!(dirs.contains(&home.join(".bun/bin")));
+    assert!(dirs.contains(&home.join(".volta/bin")));
 }
 
 #[test]
@@ -95,6 +97,8 @@ fn detects_executables_and_aliases_while_ignoring_non_executables() {
     assert_eq!(found_map.get("copilot"), Some(&true));
     assert_eq!(found_map.get("qwen"), Some(&false));
     assert!(find_binary_in_dirs("", &dirs).is_none());
+    assert!(find_binary_in_dirs("../agent", &dirs).is_none());
+    assert!(find_binary_in_dirs(r"sub\agent", &dirs).is_none());
 }
 
 #[test]
@@ -107,12 +111,31 @@ fn sanitize_percent_and_plan_labels_handle_edge_cases() {
 
     assert_eq!(format_plan_label(Some(" pro ")).as_deref(), Some("Pro"));
     assert_eq!(format_plan_label(Some("MAX")).as_deref(), Some("Max"));
+    assert_eq!(format_plan_label(Some("claude_max")).as_deref(), Some("Max"));
+    assert_eq!(format_plan_label(Some("chatgpt_plus")).as_deref(), Some("Plus"));
+    assert_eq!(
+        format_plan_label(Some("claude_max_5x")).as_deref(),
+        Some("Max 5x")
+    );
     assert_eq!(
         format_plan_label(Some("enterprise")).as_deref(),
         Some("Enterprise")
     );
     assert_eq!(format_plan_label(Some("")), None);
     assert_eq!(format_plan_label(Some("very_long_custom_tier_name_over_24")), None);
+
+    assert_eq!(
+        claude_plan_label(Some("max"), Some("default_claude_max_20x")).as_deref(),
+        Some("Max 20x")
+    );
+    assert_eq!(
+        claude_plan_label(Some("max"), Some("default_claude_max_5x")).as_deref(),
+        Some("Max 5x")
+    );
+    assert_eq!(
+        claude_plan_label(Some("pro"), Some("default_claude_ai")).as_deref(),
+        Some("Pro")
+    );
 }
 
 #[test]
@@ -317,4 +340,107 @@ fn credentials_debug_and_redaction_never_expose_secrets() {
     assert!(!sanitized.contains("acct-private-xyz987"));
     assert!(sanitized.contains("[redacted]"));
     assert!(sanitized.chars().count() <= 160);
+}
+
+#[test]
+fn regression_keychain_error_unmasked_bounded_files_codex_claims_and_prefix_redaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now_ms = 1_800_000_000_000;
+
+    // 1. Partial file (`mcpOAuth` only) must NOT mask a Keychain error or malformed payload.
+    let partial_dir = tmp.path().join("partial");
+    fs::create_dir_all(&partial_dir).unwrap();
+    fs::write(
+        partial_dir.join(".credentials.json"),
+        r#"{"mcpOAuth":{"context7":{"accessToken":"mcp-only"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        load_claude_credentials_with(&partial_dir, now_ms, || {
+            Err("Keychain access unavailable".to_owned())
+        }),
+        CredentialLoadResult::Error("Keychain access unavailable".to_owned())
+    );
+    assert_eq!(
+        load_claude_credentials_with(&partial_dir, now_ms, || Ok(Some("{bad json".to_owned()))),
+        CredentialLoadResult::Error("malformed Claude credentials JSON".to_owned())
+    );
+    assert_eq!(
+        load_claude_credentials_with(&partial_dir, now_ms, || Ok(None)),
+        CredentialLoadResult::NotLoggedIn
+    );
+
+    // 2. Oversized files (> 1 MiB) and non-regular paths fail cleanly with Error.
+    let oversized_dir = tmp.path().join("oversized");
+    fs::create_dir_all(&oversized_dir).unwrap();
+    let big_bytes = vec![b' '; 1024 * 1024 + 32];
+    fs::write(oversized_dir.join(".credentials.json"), &big_bytes).unwrap();
+    fs::write(oversized_dir.join("auth.json"), &big_bytes).unwrap();
+    assert!(matches!(
+        load_claude_credentials_with(&oversized_dir, now_ms, || Ok(None)),
+        CredentialLoadResult::Error(_)
+    ));
+    assert!(matches!(
+        load_codex_credentials_from(&oversized_dir, now_ms),
+        CredentialLoadResult::Error(_)
+    ));
+
+    // 3. Codex `auth_mode: "apikey"` takes precedence over stale `tokens.access_token`.
+    let future_jwt = make_jwt(
+        r#"{"exp":1800003600.5,"https://api.openai.com/auth":{"chatgpt_account_id":"acct-from-jwt-999","chatgpt_plan_type":"free"}}"#,
+    );
+    let claims = extract_codex_jwt_claims(&future_jwt);
+    assert_eq!(claims.expires_at_ms, Some(1_800_003_600_500));
+    assert_eq!(claims.account_id.as_deref(), Some("acct-from-jwt-999"));
+    assert_eq!(claims.plan.as_deref(), Some("Free"));
+
+    let apikey_with_stale_tokens = serde_json::json!({
+        "auth_mode": "apikey",
+        "OPENAI_API_KEY": "sk-live-test-key",
+        "tokens": { "access_token": future_jwt, "account_id": "stale-acct" }
+    })
+    .to_string();
+    assert_eq!(
+        parse_codex_auth_json(&apikey_with_stale_tokens, now_ms),
+        CredentialLoadResult::ApiKeyOnly
+    );
+
+    // 4. Codex falls back to JWT `chatgpt_account_id` + carries `chatgpt_plan_type` into Loaded and AuthExpired.
+    let chatgpt_no_top_acct = serde_json::json!({
+        "auth_mode": "chatgpt",
+        "tokens": { "access_token": future_jwt }
+    })
+    .to_string();
+    let CredentialLoadResult::Loaded(codex_from_jwt) =
+        parse_codex_auth_json(&chatgpt_no_top_acct, now_ms)
+    else {
+        panic!("expected codex credentials with JWT claims");
+    };
+    assert_eq!(codex_from_jwt.account_id(), Some("acct-from-jwt-999"));
+    assert_eq!(codex_from_jwt.plan.as_deref(), Some("Free"));
+
+    let expired_jwt_with_plan = make_jwt(
+        r#"{"exp":"1799999000","https://api.openai.com/auth":{"chatgpt_plan_type":"plus"}}"#,
+    );
+    let expired_json = serde_json::json!({
+        "tokens": { "access_token": expired_jwt_with_plan }
+    })
+    .to_string();
+    assert_eq!(
+        parse_codex_auth_json(&expired_json, now_ms),
+        CredentialLoadResult::AuthExpired {
+            plan: Some("Plus".to_owned())
+        }
+    );
+
+    // 5. Prefix + superstring redaction and Bearer token scrubbing leave zero secret fragments.
+    let prefix_msg =
+        "failed with secret-longer-token and Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig;";
+    let scrubbed = redact_secrets(prefix_msg, &["secret", "secret-longer-token"]);
+    assert!(!scrubbed.contains("-longer-token"));
+    assert!(!scrubbed.contains("eyJhbGciOiJSUzI1NiJ9"));
+    assert_eq!(
+        scrubbed,
+        "failed with [redacted] and Authorization: Bearer [redacted];"
+    );
 }

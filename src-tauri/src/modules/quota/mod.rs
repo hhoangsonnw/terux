@@ -154,6 +154,12 @@ pub fn build_search_dirs(path_env: Option<&OsStr>, home_dir: Option<&Path>) -> V
         push(home.join(".npm-global/bin"));
         push(home.join(".opencode/bin"));
         push(home.join(".cargo/bin"));
+        push(home.join(".bun/bin"));
+        push(home.join(".volta/bin"));
+        #[cfg(target_os = "macos")]
+        push(home.join("Library/pnpm"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        push(home.join(".local/share/pnpm"));
     }
 
     #[cfg(unix)]
@@ -168,7 +174,7 @@ pub fn build_search_dirs(path_env: Option<&OsStr>, home_dir: Option<&Path>) -> V
 
 /// Resolves an executable binary inside `dirs`, verifying executable permissions on Unix.
 pub fn find_binary_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    if bin.trim().is_empty() {
+    if bin.trim().is_empty() || bin.contains('/') || bin.contains('\\') {
         return None;
     }
 
