@@ -6,8 +6,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use terax_orchestration::{OrchError, OrchHub};
 
 pub mod handlers;
+pub mod launcher;
 #[cfg(test)]
 mod tests;
+pub mod worker_ops;
 
 pub const ORCHESTRATION_CHANGED_EVENT: &str = "terax:orchestration-changed";
 
@@ -63,6 +65,25 @@ pub(crate) fn dispatch_core_for_app(
     let hub = service.hub(app)?;
     let (value, changed_run_id) =
         handlers::dispatch_core(&hub, method, params, caller_pane_id)?;
+    if let Some(run_id) = changed_run_id {
+        OrchestrationService::emit_changed(app, &run_id);
+    }
+    Ok(value)
+}
+
+pub(crate) fn dispatch_worker_for_app(
+    app: &AppHandle,
+    method: &str,
+    params: Value,
+    caller_pane_id: Option<u32>,
+) -> Result<Value, OrchError> {
+    let service = app
+        .try_state::<OrchestrationService>()
+        .ok_or_else(|| OrchError::Db("orchestration service is unavailable".into()))?;
+    let hub = service.hub(app)?;
+    let host = worker_ops::TauriWorkerHost(app);
+    let (value, changed_run_id) =
+        worker_ops::dispatch_worker(&hub, &host, method, params, caller_pane_id)?;
     if let Some(run_id) = changed_run_id {
         OrchestrationService::emit_changed(app, &run_id);
     }

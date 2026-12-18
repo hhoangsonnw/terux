@@ -398,6 +398,12 @@ mod hook_end_to_end {
             terax_control_protocol::METHOD_ORCH_MESSAGE_ASK,
             terax_control_protocol::METHOD_ORCH_MESSAGE_REPLY,
             terax_control_protocol::METHOD_ORCH_WORKER_DONE,
+            terax_control_protocol::METHOD_ORCH_WORKER_START,
+            terax_control_protocol::METHOD_ORCH_WORKER_LIST,
+            terax_control_protocol::METHOD_ORCH_WORKER_SHOW,
+            terax_control_protocol::METHOD_ORCH_WORKER_READ,
+            terax_control_protocol::METHOD_ORCH_WORKER_STOP,
+            terax_control_protocol::METHOD_ORCH_WORKER_RELEASE,
         ] {
             request.method = method.into();
             assert!(authenticate(&request, &server.state, server.host.as_ref()).is_ok());

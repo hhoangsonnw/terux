@@ -114,7 +114,7 @@ struct WorkerDoneParams {
     report_path: Option<String>,
 }
 
-fn parse_params<T: DeserializeOwned>(raw: Value, allow_null: bool) -> Result<T, OrchError> {
+pub(crate) fn parse_params<T: DeserializeOwned>(raw: Value, allow_null: bool) -> Result<T, OrchError> {
     let normalized = if allow_null && raw.is_null() {
         json!({})
     } else {
@@ -124,7 +124,7 @@ fn parse_params<T: DeserializeOwned>(raw: Value, allow_null: bool) -> Result<T, 
         .map_err(|err| OrchError::InvalidParams(format!("invalid parameters: {err}")))
 }
 
-fn resolve_default_run_id(
+pub(crate) fn resolve_default_run_id(
     store: &Store,
     caller_pane_id: Option<u32>,
 ) -> Result<String, OrchError> {
@@ -141,7 +141,7 @@ fn resolve_default_run_id(
     ))
 }
 
-fn resolve_run_id(
+pub(crate) fn resolve_run_id(
     store: &Store,
     explicit: Option<&str>,
     caller_pane_id: Option<u32>,

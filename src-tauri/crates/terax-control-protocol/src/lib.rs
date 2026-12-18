@@ -53,6 +53,12 @@ pub const METHOD_ORCH_MESSAGE_CHECK: &str = "orch.message.check";
 pub const METHOD_ORCH_MESSAGE_ASK: &str = "orch.message.ask";
 pub const METHOD_ORCH_MESSAGE_REPLY: &str = "orch.message.reply";
 pub const METHOD_ORCH_WORKER_DONE: &str = "orch.worker.done";
+pub const METHOD_ORCH_WORKER_START: &str = "orch.worker.start";
+pub const METHOD_ORCH_WORKER_LIST: &str = "orch.worker.list";
+pub const METHOD_ORCH_WORKER_SHOW: &str = "orch.worker.show";
+pub const METHOD_ORCH_WORKER_READ: &str = "orch.worker.read";
+pub const METHOD_ORCH_WORKER_STOP: &str = "orch.worker.stop";
+pub const METHOD_ORCH_WORKER_RELEASE: &str = "orch.worker.release";
 pub const SERVER_RESPONSE_ID: &str = "server";
 pub const METHODS: &[&str] = &[
     METHOD_PING,
@@ -100,6 +106,12 @@ pub const METHODS: &[&str] = &[
     METHOD_ORCH_MESSAGE_ASK,
     METHOD_ORCH_MESSAGE_REPLY,
     METHOD_ORCH_WORKER_DONE,
+    METHOD_ORCH_WORKER_START,
+    METHOD_ORCH_WORKER_LIST,
+    METHOD_ORCH_WORKER_SHOW,
+    METHOD_ORCH_WORKER_READ,
+    METHOD_ORCH_WORKER_STOP,
+    METHOD_ORCH_WORKER_RELEASE,
 ];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -315,6 +327,12 @@ mod tests {
                 "orch.message.ask",
                 "orch.message.reply",
                 "orch.worker.done",
+                "orch.worker.start",
+                "orch.worker.list",
+                "orch.worker.show",
+                "orch.worker.read",
+                "orch.worker.stop",
+                "orch.worker.release",
             ]
         );
         let unique: std::collections::HashSet<&str> = METHODS.iter().copied().collect();

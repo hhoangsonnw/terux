@@ -15,7 +15,9 @@ use terax_control_protocol::{
     METHOD_ORCH_MESSAGE_ASK, METHOD_ORCH_MESSAGE_CHECK, METHOD_ORCH_MESSAGE_REPLY,
     METHOD_ORCH_MESSAGE_SEND, METHOD_ORCH_RUN_CLOSE, METHOD_ORCH_RUN_CREATE, METHOD_ORCH_RUN_LIST,
     METHOD_ORCH_RUN_SHOW, METHOD_ORCH_TASK_CREATE, METHOD_ORCH_TASK_LIST, METHOD_ORCH_TASK_UPDATE,
-    METHOD_ORCH_WORKER_DONE, METHOD_PROJECT_LIST, METHOD_SPACE_FOCUS, METHOD_SPACE_LIST,
+    METHOD_ORCH_WORKER_DONE, METHOD_ORCH_WORKER_LIST, METHOD_ORCH_WORKER_READ,
+    METHOD_ORCH_WORKER_RELEASE, METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START,
+    METHOD_ORCH_WORKER_STOP, METHOD_PROJECT_LIST, METHOD_SPACE_FOCUS, METHOD_SPACE_LIST,
     METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_CREATE, METHOD_TERMINAL_LIST, METHOD_TERMINAL_READ,
     METHOD_TERMINAL_SEND, METHOD_TERMINAL_SPLIT, METHOD_TERMINAL_WAIT, METHOD_WORKTREE_ARCHIVE,
     METHOD_WORKTREE_CREATE, METHOD_WORKTREE_LIST, METHOD_WORKTREE_OPEN,
@@ -322,13 +324,13 @@ struct WorktreeEntryView {
 }
 
 #[derive(Debug)]
-struct ApiError {
-    code: &'static str,
-    message: String,
+pub(crate) struct ApiError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
 }
 
 impl ApiError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -388,6 +390,20 @@ pub(crate) fn dispatch(request: ControlRequest, app: &AppHandle) -> ControlRespo
             )
             .map_err(|err| ApiError::new(err.code(), err.to_string()))
         }
+        METHOD_ORCH_WORKER_START
+        | METHOD_ORCH_WORKER_LIST
+        | METHOD_ORCH_WORKER_SHOW
+        | METHOD_ORCH_WORKER_READ
+        | METHOD_ORCH_WORKER_STOP
+        | METHOD_ORCH_WORKER_RELEASE => {
+            crate::modules::orchestration::dispatch_worker_for_app(
+                app,
+                &request.method,
+                request.params,
+                caller_pane_id,
+            )
+            .map_err(|err| ApiError::new(err.code(), err.to_string()))
+        }
         _ => {
             return ControlResponse::failure(id, "unknown_method", "unknown control method");
         }
@@ -403,13 +419,13 @@ fn parse_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, ApiE
         .map_err(|err| ApiError::new("invalid_params", format!("invalid parameters: {err}")))
 }
 
-fn projects_state(app: &AppHandle) -> Result<ProjectsState, ApiError> {
+pub(crate) fn projects_state(app: &AppHandle) -> Result<ProjectsState, ApiError> {
     app.try_state::<ProjectsState>()
         .map(|s| s.inner().clone())
         .ok_or_else(|| ApiError::new("internal_error", "projects registry is unavailable"))
 }
 
-fn home_dir() -> Result<std::path::PathBuf, ApiError> {
+pub(crate) fn home_dir() -> Result<std::path::PathBuf, ApiError> {
     dirs::home_dir().ok_or_else(|| ApiError::new("internal_error", "home directory unavailable"))
 }
 
@@ -421,14 +437,14 @@ fn handle_project_list(app: &AppHandle) -> Result<Value, ApiError> {
         .map_err(|e| ApiError::new("internal_error", format!("serialize projects: {e}")))
 }
 
-fn canon_or_string(raw: &str) -> String {
+pub(crate) fn canon_or_string(raw: &str) -> String {
     let trimmed = raw.trim();
     std::fs::canonicalize(trimmed)
         .map(to_canon)
         .unwrap_or_else(|_| trimmed.to_owned())
 }
 
-fn resolve_project<'a>(
+pub(crate) fn resolve_project<'a>(
     projects: &'a [ProjectView],
     selector: &str,
 ) -> Result<&'a ProjectView, ApiError> {
@@ -535,7 +551,7 @@ fn handle_worktree_list(app: &AppHandle, raw_params: Value) -> Result<Value, Api
     Ok(json!({ "worktrees": out }))
 }
 
-fn parse_task_base(raw: Option<&str>) -> Result<Option<TaskBase>, ApiError> {
+pub(crate) fn parse_task_base(raw: Option<&str>) -> Result<Option<TaskBase>, ApiError> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -799,7 +815,7 @@ fn handle_space_focus(app: &AppHandle, raw_params: Value) -> Result<Value, ApiEr
     Ok(json!({ "space": space }))
 }
 
-fn map_workspace_err(err: String) -> ApiError {
+pub(crate) fn map_workspace_err(err: String) -> ApiError {
     if err.contains("UnknownSpace") {
         ApiError::new("space_not_found", "space was not found")
     } else if err.contains("UnknownPane") {
@@ -825,7 +841,7 @@ fn map_workspace_err(err: String) -> ApiError {
     }
 }
 
-fn poll_pane_pty(app: &AppHandle, pane_id: u32, wait_ms: u64) -> Option<u32> {
+pub(crate) fn poll_pane_pty(app: &AppHandle, pane_id: u32, wait_ms: u64) -> Option<u32> {
     let ptys = app.state::<PtyState>();
     if let Some(id) = ptys.pane_pty("main", pane_id) {
         return Some(id);
@@ -931,7 +947,7 @@ fn encode_terminal_input(
     Ok(bytes)
 }
 
-fn truncate_tail_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+pub(crate) fn truncate_tail_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     if text.len() <= max_bytes {
         return (text, false);
     }
