@@ -11,12 +11,14 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use credentials::{CredentialLoadResult, load_claude_credentials, load_codex_credentials};
 use providers::{CLAUDE_USAGE_URL, CODEX_USAGE_URL, FetchOutcome, build_http_client, fetch_claude_usage, fetch_codex_usage};
 
 const MAX_PERCENT: f64 = 999.0;
 pub const CACHE_TTL_MS: i64 = 60_000;
+pub const ERROR_CACHE_TTL_MS: i64 = 10_000;
 pub const FORCE_MIN_INTERVAL_MS: i64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -244,6 +246,58 @@ struct QuotaCache {
     snapshot: Option<QuotaSnapshot>,
     last_good: HashMap<String, ProviderQuota>,
     cooldown_until_ms: HashMap<String, i64>,
+    token_fingerprints: HashMap<String, [u8; 8]>,
+}
+
+fn token_fingerprint(token: &str) -> [u8; 8] {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&digest[..8]);
+    out
+}
+
+fn sync_provider_fingerprint(cache: &mut QuotaCache, id: &str, fingerprint: Option<[u8; 8]>) {
+    let prev = cache.token_fingerprints.get(id).copied();
+    if prev != fingerprint {
+        cache.last_good.remove(id);
+        cache.cooldown_until_ms.remove(id);
+        match fingerprint {
+            Some(fp) => {
+                cache.token_fingerprints.insert(id.to_owned(), fp);
+            }
+            None => {
+                cache.token_fingerprints.remove(id);
+            }
+        }
+    }
+}
+
+fn sync_fingerprint_from_auth<T>(
+    cache: &mut QuotaCache,
+    id: &str,
+    detected: bool,
+    auth: Option<&CredentialLoadResult<T>>,
+    token_of: impl FnOnce(&T) -> &str,
+) {
+    if !detected {
+        sync_provider_fingerprint(cache, id, None);
+        return;
+    }
+    let Some(res) = auth else {
+        return;
+    };
+    match res {
+        CredentialLoadResult::Loaded(creds) => {
+            sync_provider_fingerprint(cache, id, Some(token_fingerprint(token_of(creds))));
+        }
+        CredentialLoadResult::NotLoggedIn
+        | CredentialLoadResult::AuthExpired { .. }
+        | CredentialLoadResult::ApiKeyOnly => {
+            sync_provider_fingerprint(cache, id, None);
+        }
+        // Keep last_good and cooldown intact on transient file/keychain read errors.
+        CredentialLoadResult::Error(_) => {}
+    }
 }
 
 enum LiveResolution {
@@ -454,13 +508,17 @@ impl QuotaService {
     }
 
     fn cached_snapshot_if_fresh(&self, force: bool, now_ms: i64) -> Option<QuotaSnapshot> {
-        let min_age = if force {
-            FORCE_MIN_INTERVAL_MS
-        } else {
-            CACHE_TTL_MS
-        };
         let guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         guard.snapshot.as_ref().and_then(|snap| {
+            let min_age = if force {
+                FORCE_MIN_INTERVAL_MS
+            } else if snap.providers.iter().any(|p| {
+                p.detected && p.live_supported && p.status == ProviderQuotaStatus::Error
+            }) {
+                ERROR_CACHE_TTL_MS
+            } else {
+                CACHE_TTL_MS
+            };
             let age = now_ms - snap.fetched_at_ms;
             (age >= 0 && age < min_age).then(|| snap.clone())
         })
@@ -520,13 +578,14 @@ impl QuotaService {
         snapshot
     }
 
-    /// Computes a quota snapshot with singleflight coalescing, cache TTL, and cooldowns
-    /// using an injectable async fetcher callback for unit tests.
-    pub async fn snapshot_with<F, Fut>(
+    /// Computes a quota snapshot with singleflight coalescing, cache TTL, token-scoped
+    /// cooldowns, and an injectable async fetcher callback for unit tests.
+    pub async fn snapshot_with_tokens<F, Fut>(
         &self,
         force: bool,
         now_ms: i64,
         detected: Vec<(&'static ProviderSpec, bool)>,
+        token_keys: (Option<&str>, Option<&str>),
         fetch_live: F,
     ) -> QuotaSnapshot
     where
@@ -544,6 +603,26 @@ impl QuotaService {
         let is_detected = |id: &str| detected.iter().any(|(spec, ok)| spec.id == id && *ok);
         let claude_detected = is_detected("claude");
         let codex_detected = is_detected("codex");
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            sync_provider_fingerprint(
+                &mut cache,
+                "claude",
+                claude_detected
+                    .then_some(token_keys.0)
+                    .flatten()
+                    .map(token_fingerprint),
+            );
+            sync_provider_fingerprint(
+                &mut cache,
+                "codex",
+                codex_detected
+                    .then_some(token_keys.1)
+                    .flatten()
+                    .map(token_fingerprint),
+            );
+        }
+
         let claude_cooldown = self.in_cooldown("claude", now_ms);
         let codex_cooldown = self.in_cooldown("codex", now_ms);
 
@@ -570,8 +649,29 @@ impl QuotaService {
         self.store_live_snapshot(now_ms, &detected, claude_res, codex_res)
     }
 
+    pub async fn snapshot_with<F, Fut>(
+        &self,
+        force: bool,
+        now_ms: i64,
+        detected: Vec<(&'static ProviderSpec, bool)>,
+        fetch_live: F,
+    ) -> QuotaSnapshot
+    where
+        F: Fn(&'static str, bool) -> Fut,
+        Fut: Future<Output = FetchOutcome>,
+    {
+        self.snapshot_with_tokens(
+            force,
+            now_ms,
+            detected,
+            (Some("test-claude"), Some("test-codex")),
+            fetch_live,
+        )
+        .await
+    }
+
     /// Detects installed CLIs, reads local Claude/Codex credentials read-only,
-    /// and queries live usage APIs with caching and backoff.
+    /// and queries live usage APIs with token-scoped caching and backoff.
     pub async fn snapshot(&self, force: bool) -> QuotaSnapshot {
         let initial_now = current_epoch_ms();
         if let Some(cached) = self.cached_snapshot_if_fresh(force, initial_now) {
@@ -583,19 +683,16 @@ impl QuotaService {
             return cached;
         }
 
-        let claude_cooldown = self.in_cooldown("claude", now_ms);
-        let codex_cooldown = self.in_cooldown("codex", now_ms);
-
         let (detected, claude_auth, codex_auth) = match tokio::task::spawn_blocking(move || {
             let detected = detect_installed_providers();
             let claude_detected = detected.iter().any(|(s, ok)| s.id == "claude" && *ok);
             let codex_detected = detected.iter().any(|(s, ok)| s.id == "codex" && *ok);
-            let claude_auth = if claude_detected && !claude_cooldown {
+            let claude_auth = if claude_detected {
                 Some(load_claude_credentials(now_ms, true, force))
             } else {
                 None
             };
-            let codex_auth = if codex_detected && !codex_cooldown {
+            let codex_auth = if codex_detected {
                 Some(load_codex_credentials(now_ms))
             } else {
                 None
@@ -611,8 +708,30 @@ impl QuotaService {
             }
         };
 
+        let claude_detected = detected.iter().any(|(s, ok)| s.id == "claude" && *ok);
+        let codex_detected = detected.iter().any(|(s, ok)| s.id == "codex" && *ok);
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            sync_fingerprint_from_auth(
+                &mut cache,
+                "claude",
+                claude_detected,
+                claude_auth.as_ref(),
+                |c| c.access_token(),
+            );
+            sync_fingerprint_from_auth(&mut cache, "codex", codex_detected, codex_auth.as_ref(), |c| {
+                c.access_token()
+            });
+        }
+
+        let claude_cooldown = self.in_cooldown("claude", now_ms);
+        let codex_cooldown = self.in_cooldown("codex", now_ms);
+
         let claude_fut = async {
             let auth = claude_auth?;
+            if claude_cooldown && matches!(auth, CredentialLoadResult::Loaded(_)) {
+                return None;
+            }
             Some(match auth {
                 CredentialLoadResult::Loaded(creds) => match self.http_client() {
                     Ok(client) => LiveResolution::Outcome(
@@ -640,6 +759,9 @@ impl QuotaService {
 
         let codex_fut = async {
             let auth = codex_auth?;
+            if codex_cooldown && matches!(auth, CredentialLoadResult::Loaded(_)) {
+                return None;
+            }
             Some(match auth {
                 CredentialLoadResult::Loaded(creds) => match self.http_client() {
                     Ok(client) => LiveResolution::Outcome(

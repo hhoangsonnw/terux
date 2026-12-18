@@ -159,12 +159,15 @@ pub fn format_window_duration_label(window_secs: i64) -> String {
     format!("{window_secs}s")
 }
 
-/// Parses an HTTP `Retry-After` integer header, clamped to `[10, 3600]` seconds.
+/// Parses an HTTP `Retry-After` numeric header (integer or fractional seconds),
+/// rounding up and clamping to `[10, 3600]` seconds.
 pub fn parse_retry_after_secs(header: Option<&str>) -> u64 {
     let parsed = header
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u64>().ok());
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(|secs| secs.ceil().min(MAX_COOLDOWN_SECS as f64) as u64);
     match parsed {
         Some(secs) => secs.clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS),
         None => DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
@@ -332,7 +335,7 @@ fn parse_codex_window(
         .map_or_else(|| default_label.to_owned(), format_window_duration_label);
     let resets_at_ms = parse_epoch_or_iso(map.get("reset_at")).or_else(|| {
         json_i64(map.get("reset_after_seconds"))
-            .filter(|&secs| secs > 0)
+            .filter(|&secs| secs >= 0)
             .map(|secs| now_ms.saturating_add(secs.saturating_mul(1000)))
     });
 
@@ -384,6 +387,17 @@ pub fn parse_codex_usage_response(
                 windows.push(win);
             }
         }
+        if windows.is_empty()
+            && (rate_limit.get("limit_reached").and_then(Value::as_bool) == Some(true)
+                || rate_limit.get("allowed").and_then(Value::as_bool) == Some(false))
+        {
+            windows.push(QuotaWindow {
+                id: "rate_limit".to_owned(),
+                label: "Limit".to_owned(),
+                used_percent: 100.0,
+                resets_at_ms: None,
+            });
+        }
     }
 
     if let Some(additional) = map.get("additional_rate_limits").and_then(Value::as_array) {
@@ -391,28 +405,59 @@ pub fn parse_codex_usage_response(
             let Some(entry_map) = entry.as_object() else {
                 continue;
             };
-            let target = entry_map
-                .get("rate_limit")
-                .and_then(|rl| rl.get("primary_window"))
-                .filter(|v| !v.is_null())
-                .unwrap_or(entry);
-            let secs = target
-                .get("limit_window_seconds")
-                .and_then(|v| json_i64(Some(v)));
             let raw_name = entry_map
                 .get("limit_name")
                 .or_else(|| entry_map.get("name"))
                 .or_else(|| entry_map.get("metered_feature"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let label = compact_limit_label(raw_name, secs, idx);
-            if let Some(win) = parse_codex_window(target, &format!("additional_{idx}"), &label, now_ms)
-            {
-                let mut named_win = win;
-                if !raw_name.trim().is_empty() {
-                    named_win.label = label;
+
+            if let Some(rl) = entry_map.get("rate_limit").and_then(Value::as_object) {
+                let primary = rl
+                    .get("primary_window")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| {
+                        parse_codex_window(v, &format!("additional_{idx}_primary"), "5h", now_ms)
+                    });
+                let secondary = rl
+                    .get("secondary_window")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| {
+                        parse_codex_window(v, &format!("additional_{idx}_secondary"), "7d", now_ms)
+                    });
+                match (primary, secondary) {
+                    (Some(mut p), Some(mut s)) => {
+                        if !raw_name.trim().is_empty() {
+                            let base = compact_limit_label(raw_name, None, idx);
+                            p.label = format!("{base} {}", p.label);
+                            s.label = format!("{base} {}", s.label);
+                        }
+                        windows.push(p);
+                        windows.push(s);
+                    }
+                    (Some(mut single), None) | (None, Some(mut single)) => {
+                        if !raw_name.trim().is_empty() {
+                            single.label = compact_limit_label(raw_name, None, idx);
+                        } else if single.id.ends_with("_primary") {
+                            single.id = format!("additional_{idx}");
+                        }
+                        windows.push(single);
+                    }
+                    (None, None) => {}
                 }
-                windows.push(named_win);
+            } else {
+                let secs = entry_map
+                    .get("limit_window_seconds")
+                    .and_then(|v| json_i64(Some(v)));
+                let fallback = compact_limit_label(raw_name, secs, idx);
+                if let Some(mut win) =
+                    parse_codex_window(entry, &format!("additional_{idx}"), &fallback, now_ms)
+                {
+                    if !raw_name.trim().is_empty() {
+                        win.label = fallback;
+                    }
+                    windows.push(win);
+                }
             }
         }
     }
@@ -466,6 +511,7 @@ pub async fn fetch_claude_usage(
         .bearer_auth(creds.access_token())
         .header("anthropic-beta", "oauth-2025-04-20")
         .header(reqwest::header::USER_AGENT, "claude-code/2.1.0")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await

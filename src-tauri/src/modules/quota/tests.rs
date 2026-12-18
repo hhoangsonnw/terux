@@ -20,9 +20,9 @@ use super::providers::{
     parse_codex_usage_response, parse_iso8601_ms, parse_retry_after_secs,
 };
 use super::{
-    CACHE_TTL_MS, FORCE_MIN_INTERVAL_MS, PROVIDER_SPECS, ProviderQuota, ProviderQuotaStatus,
-    QuotaService, QuotaWindow, build_search_dirs, detect_installed_providers_in,
-    find_binary_in_dirs, sanitize_percent,
+    CACHE_TTL_MS, ERROR_CACHE_TTL_MS, FORCE_MIN_INTERVAL_MS, PROVIDER_SPECS, ProviderQuota,
+    ProviderQuotaStatus, QuotaService, QuotaSnapshot, QuotaWindow, build_search_dirs,
+    detect_installed_providers_in, find_binary_in_dirs, sanitize_percent,
 };
 
 fn make_jwt(payload_json: &str) -> String {
@@ -890,6 +890,10 @@ async fn http_fetchers_send_expected_headers_and_handle_200_401_429_and_redactio
             Some("oauth-2025-04-20")
         );
         assert_eq!(
+            headers[0].get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
             headers[2].get("authorization").map(String::as_str),
             Some(format!("Bearer {codex_jwt}").as_str())
         );
@@ -913,4 +917,225 @@ async fn http_fetchers_send_expected_headers_and_handle_200_401_429_and_redactio
     };
     assert!(!err_msg.contains(&codex_jwt));
     assert!(!err_msg.contains("acct-loopback-xyz"));
+}
+
+#[tokio::test]
+async fn regression_5b_retry_after_codex_limits_error_ttl_token_switch_and_json_shape() {
+    let now_ms = 1_800_000_000_000_i64;
+
+    // 1. Fractional and invalid Retry-After parsing.
+    assert_eq!(parse_retry_after_secs(Some("12.5")), 13);
+    assert_eq!(parse_retry_after_secs(Some("0.2")), 10);
+    assert_eq!(parse_retry_after_secs(Some("-5")), DEFAULT_RATE_LIMIT_COOLDOWN_SECS);
+    assert_eq!(parse_retry_after_secs(Some("0")), DEFAULT_RATE_LIMIT_COOLDOWN_SECS);
+
+    // 2. Codex limit_reached with null windows + reset_after_seconds: 0 + dual additional windows.
+    let limit_reached_json = serde_json::json!({
+        "plan_type": "pro",
+        "rate_limit": {
+            "allowed": false,
+            "limit_reached": true,
+            "primary_window": null,
+            "secondary_window": null
+        }
+    })
+    .to_string();
+    let throttled = parse_codex_usage_response(&limit_reached_json, None, now_ms).unwrap();
+    assert_eq!(throttled.windows.len(), 1);
+    assert_eq!(throttled.windows[0].label, "Limit");
+    assert_eq!(throttled.windows[0].used_percent, 100.0);
+
+    let dual_additional_json = serde_json::json!({
+        "rate_limit": {
+            "primary_window": {
+                "used_percent": 10,
+                "limit_window_seconds": 18000,
+                "reset_after_seconds": 0
+            }
+        },
+        "additional_rate_limits": [
+            {
+                "limit_name": "Code_Review",
+                "rate_limit": {
+                    "primary_window": { "used_percent": 20, "limit_window_seconds": 18000 },
+                    "secondary_window": { "used_percent": 50, "limit_window_seconds": 604800 }
+                }
+            }
+        ]
+    })
+    .to_string();
+    let dual = parse_codex_usage_response(&dual_additional_json, None, now_ms).unwrap();
+    assert_eq!(dual.windows[0].resets_at_ms, Some(now_ms));
+    assert_eq!(dual.windows.len(), 3);
+    assert_eq!(dual.windows[1].label, "Code Review 5h");
+    assert_eq!(dual.windows[1].used_percent, 20.0);
+    assert_eq!(dual.windows[2].label, "Code Review 7d");
+    assert_eq!(dual.windows[2].used_percent, 50.0);
+
+    // JSON round-trip preserves usedPercent as a non-null number.
+    let snap = QuotaSnapshot {
+        providers: vec![dual],
+        fetched_at_ms: now_ms,
+    };
+    let wire = serde_json::to_value(&snap).unwrap();
+    assert_eq!(wire["providers"][0]["windows"][0]["usedPercent"], 10.0);
+
+    // 3. ERROR_CACHE_TTL_MS (10s) governs Error snapshots without waiting 60s.
+    let detected: Vec<_> = PROVIDER_SPECS
+        .iter()
+        .map(|spec| (spec, spec.id == "claude"))
+        .collect();
+    let err_service = QuotaService::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let s_err = err_service
+        .snapshot_with_tokens(false, now_ms, detected.clone(), (Some("tok-a"), None), |_, _| {
+            let c = Arc::clone(&calls);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                FetchOutcome::Error("offline on wake".to_owned())
+            }
+        })
+        .await;
+    assert_eq!(s_err.providers[0].status, ProviderQuotaStatus::Error);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Cached inside 10s error TTL.
+    let _ = err_service
+        .snapshot_with_tokens(
+            false,
+            now_ms + ERROR_CACHE_TTL_MS - 1,
+            detected.clone(),
+            (Some("tok-a"), None),
+            |_, _| async { panic!("should cache transient error inside 10s") },
+        )
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Re-fetched cleanly after 10s without needing force or 60s.
+    let s_recovered = err_service
+        .snapshot_with_tokens(
+            false,
+            now_ms + ERROR_CACHE_TTL_MS + 1,
+            detected.clone(),
+            (Some("tok-a"), None),
+            |_, _| {
+                let c = Arc::clone(&calls);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    FetchOutcome::Ok(ProviderQuota {
+                        id: "claude".to_owned(),
+                        name: "Claude Code".to_owned(),
+                        detected: true,
+                        live_supported: true,
+                        status: ProviderQuotaStatus::Ok,
+                        plan: Some("Pro".to_owned()),
+                        windows: vec![QuotaWindow {
+                            id: "five_hour".to_owned(),
+                            label: "5h".to_owned(),
+                            used_percent: 12.0,
+                            resets_at_ms: None,
+                        }],
+                        credits: None,
+                        stale: false,
+                        message: None,
+                        updated_at_ms: None,
+                    })
+                }
+            },
+        )
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(s_recovered.providers[0].status, ProviderQuotaStatus::Ok);
+
+    // 4. Token change and logout immediately clear 429 cooldown & stale last_good.
+    let switch_service = QuotaService::default();
+    let _ = switch_service
+        .snapshot_with_tokens(false, now_ms, detected.clone(), (Some("tok-acct-1"), None), |_, _| async {
+            FetchOutcome::Ok(ProviderQuota {
+                id: "claude".to_owned(),
+                name: "Claude Code".to_owned(),
+                detected: true,
+                live_supported: true,
+                status: ProviderQuotaStatus::Ok,
+                plan: Some("Pro".to_owned()),
+                windows: vec![QuotaWindow {
+                    id: "five_hour".to_owned(),
+                    label: "5h".to_owned(),
+                    used_percent: 88.0,
+                    resets_at_ms: None,
+                }],
+                credits: None,
+                stale: false,
+                message: None,
+                updated_at_ms: None,
+            })
+        })
+        .await;
+    let _ = switch_service
+        .snapshot_with_tokens(
+            true,
+            now_ms + FORCE_MIN_INTERVAL_MS + 1000,
+            detected.clone(),
+            (Some("tok-acct-1"), None),
+            |_, _| async { FetchOutcome::RateLimited { retry_after_secs: 600 } },
+        )
+        .await;
+
+    // Switching to tok-acct-2 bypasses tok-acct-1's cooldown and drops acct-1's 88% stale window.
+    let switched = switch_service
+        .snapshot_with_tokens(
+            true,
+            now_ms + FORCE_MIN_INTERVAL_MS * 3,
+            detected.clone(),
+            (Some("tok-acct-2"), None),
+            |_, _| async {
+                FetchOutcome::Ok(ProviderQuota {
+                    id: "claude".to_owned(),
+                    name: "Claude Code".to_owned(),
+                    detected: true,
+                    live_supported: true,
+                    status: ProviderQuotaStatus::Ok,
+                    plan: Some("Max".to_owned()),
+                    windows: vec![QuotaWindow {
+                        id: "five_hour".to_owned(),
+                        label: "5h".to_owned(),
+                        used_percent: 5.0,
+                        resets_at_ms: None,
+                    }],
+                    credits: None,
+                    stale: false,
+                    message: None,
+                    updated_at_ms: None,
+                })
+            },
+        )
+        .await;
+    assert_eq!(switched.providers[0].status, ProviderQuotaStatus::Ok);
+    assert_eq!(switched.providers[0].windows[0].used_percent, 5.0);
+    assert!(!switched.providers[0].stale);
+
+    // Rate-limit acct-2, then log out (detected: false -> None fingerprint) clears stale data.
+    let _ = switch_service
+        .snapshot_with_tokens(
+            true,
+            now_ms + FORCE_MIN_INTERVAL_MS * 5,
+            detected,
+            (Some("tok-acct-2"), None),
+            |_, _| async { FetchOutcome::RateLimited { retry_after_secs: 600 } },
+        )
+        .await;
+    let undetected: Vec<_> = PROVIDER_SPECS.iter().map(|spec| (spec, false)).collect();
+    let logged_out = switch_service
+        .snapshot_with_tokens(
+            true,
+            now_ms + FORCE_MIN_INTERVAL_MS * 7,
+            undetected,
+            (None, None),
+            |_, _| async { panic!("should not fetch when logged out") },
+        )
+        .await;
+    assert!(!logged_out.providers[0].detected);
+    assert_eq!(logged_out.providers[0].status, ProviderQuotaStatus::NotLoggedIn);
+    assert!(logged_out.providers[0].windows.is_empty());
 }
