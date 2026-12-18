@@ -25,14 +25,61 @@ export const commands = {
 	browserSavedLogins: (options?: InvokeOptions) => __TAURI_INVOKE<SavedBrowserLogin[]>("browser_saved_logins", undefined, options),
 	browserFillLogin: (tabId: number, loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("browser_fill_login", { tabId, loginId }, options),
 	browserDeleteLogin: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_delete_login", { loginId }, options),
+	browserOmniboxLocal: (tabId: number, query: string, options?: InvokeOptions) => __TAURI_INVOKE<BrowserOmniboxSuggestion_Serialize[]>("browser_omnibox_local", { tabId, query }, options),
+	browserOmniboxRemote: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<BrowserOmniboxSuggestion_Serialize[]>("browser_omnibox_remote", { query }, options),
+	browserHistoryRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_history_remove", { id }, options),
+	browserHistoryClear: (options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_history_clear", undefined, options),
+	browserAdblockStatus: (url: string | null, options?: InvokeOptions) => __TAURI_INVOKE<BrowserAdblockStatus_Serialize>("browser_adblock_status", { url }, options),
+	browserAdblockSetEnabled: (enabled: boolean, activeUrl: string | null, options?: InvokeOptions) => __TAURI_INVOKE<BrowserAdblockStatus_Serialize>("browser_adblock_set_enabled", { enabled, activeUrl }, options),
+	browserAdblockToggleSite: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<BrowserAdblockStatus_Serialize>("browser_adblock_toggle_site", { url }, options),
 };
 
 /* Types */
+export type BrowserAdblockStatus = BrowserAdblockStatus_Serialize | BrowserAdblockStatus_Deserialize;
+
+export type BrowserAdblockStatus_Deserialize = {
+	enabled: boolean,
+	sitePaused: boolean,
+	siteHost?: string | null,
+	ruleCount: number,
+};
+
+export type BrowserAdblockStatus_Serialize = {
+	enabled: boolean,
+	sitePaused: boolean,
+	siteHost: string | null,
+	ruleCount: number,
+};
+
 export type BrowserBounds = {
 	x: number | null,
 	y: number | null,
 	width: number | null,
 	height: number | null,
+};
+
+export type BrowserOmniboxSuggestion = BrowserOmniboxSuggestion_Serialize | BrowserOmniboxSuggestion_Deserialize;
+
+export type BrowserOmniboxSuggestion_Deserialize = {
+	id: string,
+	kind: string,
+	label: string,
+	secondary?: string | null,
+	url: string,
+	fillText: string,
+	tabId?: number | null,
+	removableId?: string | null,
+};
+
+export type BrowserOmniboxSuggestion_Serialize = {
+	id: string,
+	kind: string,
+	label: string,
+	secondary: string | null,
+	url: string,
+	fillText: string,
+	tabId: number | null,
+	removableId: string | null,
 };
 
 export type BrowserStateSnapshot = BrowserStateSnapshot_Serialize | BrowserStateSnapshot_Deserialize;

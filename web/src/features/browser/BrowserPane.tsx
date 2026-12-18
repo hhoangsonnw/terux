@@ -1,10 +1,11 @@
 import {
+  type BrowserAdblockStatus_Serialize,
   type BrowserBounds,
   type BrowserStateSnapshot_Serialize,
   commands as browserCommands,
   type SavedBrowserLogin,
 } from "@/core/browserBindings";
-import type { WorkspaceEnv } from "@/core/commands";
+import { commands, type WorkspaceEnv } from "@/core/commands";
 import { watchPreviewFile } from "@/core/watchPreviewFile";
 import { fileUrlToPath } from "@/features/browser/lib/artifact";
 import { createOverlayOccluded } from "@/features/browser/lib/overlayWatch";
@@ -97,6 +98,13 @@ export function BrowserPane(props: {
   const [hasWebview, setHasWebview] = createSignal(false);
   const [credentialsOpen, setCredentialsOpen] = createSignal(false);
   const [savedLogins, setSavedLogins] = createSignal<SavedBrowserLogin[]>([]);
+  const [adblockStatus, setAdblockStatus] =
+    createSignal<BrowserAdblockStatus_Serialize>({
+      enabled: true,
+      sitePaused: false,
+      siteHost: null,
+      ruleCount: 0,
+    });
 
   const liveUrl = createMemo(
     () => snapshot()?.url ?? pendingUrl() ?? props.url,
@@ -252,6 +260,12 @@ export function BrowserPane(props: {
         if (!disposed) setSavedLogins(list);
       })
       .catch(() => {});
+    void browserCommands
+      .browserAdblockStatus(untrack(() => liveUrl()) || null)
+      .then((status) => {
+        if (!disposed) setAdblockStatus(status);
+      })
+      .catch(() => {});
     let stopListener: (() => void) | undefined;
     void listen<BrowserStateSnapshot_Serialize>(
       BROWSER_STATE_EVENT,
@@ -331,6 +345,17 @@ export function BrowserPane(props: {
   );
 
   createEffect(
+    () => currentOrigin(),
+    (origin) => {
+      if (!native) return;
+      void browserCommands
+        .browserAdblockStatus(origin)
+        .then((status) => setAdblockStatus(status))
+        .catch(() => {});
+    },
+  );
+
+  createEffect(
     () => artifactPath(),
     (path) => {
       if (!native || !path) return;
@@ -354,6 +379,8 @@ export function BrowserPane(props: {
       }}
     >
       <BrowserAddressBar
+        tabId={props.tabId}
+        native={native}
         visible={props.visible}
         url={liveUrl()}
         loading={loading()}
@@ -364,6 +391,10 @@ export function BrowserPane(props: {
         findOpen={findOpen()}
         hasTarget={hasTarget()}
         savedLoginCount={savedLoginCount()}
+        adblockEnabled={adblockStatus().enabled}
+        adblockSitePaused={adblockStatus().sitePaused}
+        adblockSiteHost={adblockStatus().siteHost}
+        adblockRuleCount={adblockStatus().ruleCount}
         onNavigate={(nextUrl) => void openTarget(nextUrl)}
         onBack={() =>
           void browserCommands.browserBack(props.tabId).catch(() => {})
@@ -389,6 +420,36 @@ export function BrowserPane(props: {
             .catch(() => {})
         }
         onOpenCredentials={() => setCredentialsOpen(true)}
+        onSwitchTab={(targetTabId) =>
+          void commands
+            .workspaceCommand({ kind: "focusTab", tabId: targetTabId })
+            .catch(() => {})
+        }
+        onToggleAdblock={() => {
+          const next = !adblockStatus().enabled;
+          void browserCommands
+            .browserAdblockSetEnabled(next, liveUrl() || null)
+            .then((status) => {
+              setAdblockStatus(status);
+              if (hasWebview()) {
+                void browserCommands.browserReload(props.tabId).catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }}
+        onToggleAdblockSite={() => {
+          const current = liveUrl();
+          if (!current) return;
+          void browserCommands
+            .browserAdblockToggleSite(current)
+            .then((status) => {
+              setAdblockStatus(status);
+              if (hasWebview()) {
+                void browserCommands.browserReload(props.tabId).catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }}
       />
       <Show when={findOpen()}>
         <div class="flex h-8 shrink-0 items-center gap-1 border-b border-border/60 bg-card/30 px-2">

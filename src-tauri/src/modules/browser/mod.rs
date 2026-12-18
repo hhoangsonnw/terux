@@ -1,4 +1,6 @@
+pub mod adblock;
 pub mod credentials;
+pub mod omnibox;
 pub mod platform;
 pub mod policy;
 
@@ -152,7 +154,6 @@ impl BrowserState {
         guard.get(&tab_id).map(|entry| entry.snapshot.clone())
     }
 
-    #[allow(dead_code)]
     pub fn list(&self) -> Vec<BrowserStateSnapshot> {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = guard.values().map(|e| e.snapshot.clone()).collect();
@@ -184,6 +185,9 @@ impl BrowserState {
         if let Some(child) = app.get_webview(&webview_label(tab_id)) {
             let _ = child.hide();
             let _ = child.close();
+        }
+        if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
+            adblock_state.on_tab_closed(tab_id);
         }
     }
 
@@ -277,7 +281,13 @@ async fn open_validated_target(
     let load_app = app.clone();
     let new_win_app = app.clone();
 
-    let builder = WebviewBuilder::new(&label, initial_url).devtools(true);
+    let mut builder = WebviewBuilder::new(&label, initial_url).devtools(true);
+    if adblock::is_enabled_for_app(&app) {
+        builder = builder.initialization_script(adblock::YOUTUBE_ADBLOCK_SCRIPT);
+        if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
+            adblock_state.mark_yt_script_attached(tab_id);
+        }
+    }
     #[cfg(target_os = "macos")]
     let builder = builder.data_store_identifier(policy::browser_data_store_id(&app.config().identifier));
     #[cfg(not(target_os = "macos"))]
@@ -297,11 +307,16 @@ async fn open_validated_target(
             if trimmed.is_empty() {
                 return;
             }
-            title_app
+            if let Some(snapshot) = title_app
                 .state::<BrowserState>()
                 .update_and_emit(&title_app, tab_id, |entry| {
-                    entry.snapshot.title = trimmed;
-                });
+                    entry.snapshot.title = trimmed.clone();
+                })
+            {
+                if let Some(history) = title_app.try_state::<omnibox::BrowserHistoryState>() {
+                    omnibox::update_visit_title(&title_app, &history, &snapshot.url, &trimmed);
+                }
+            }
         })
         .on_page_load(move |child, payload| {
             let url = payload.url().clone();
@@ -309,6 +324,9 @@ async fn open_validated_target(
             // Avoid overwriting the artifact target URL with the initial blank bootstrap load.
             if url.as_str() == "about:blank" {
                 return;
+            }
+            if url.scheme() == "http" || url.scheme() == "https" {
+                adblock::sync_page_flag(&child, adblock::is_effective_for_app(&load_app, url.as_str()));
             }
             let loading = matches!(event, PageLoadEvent::Started);
             let favicon = default_favicon_url(&url);
@@ -320,7 +338,7 @@ async fn open_validated_target(
                         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 })
                 .flatten();
-            load_app
+            let updated_snapshot = load_app
                 .state::<BrowserState>()
                 .update_and_emit(&load_app, tab_id, |entry| {
                     entry.snapshot.url = updated_url;
@@ -333,6 +351,19 @@ async fn open_validated_target(
                     }
                 });
             if matches!(event, PageLoadEvent::Finished) {
+                if let Some(snapshot) = updated_snapshot {
+                    if snapshot.artifact_path.is_none() {
+                        if let Some(history) = load_app.try_state::<omnibox::BrowserHistoryState>()
+                        {
+                            omnibox::record_navigation(
+                                &load_app,
+                                &history,
+                                &snapshot.url,
+                                Some(&snapshot.title),
+                            );
+                        }
+                    }
+                }
                 let app_handle = load_app.clone();
                 let child_handle = child.clone();
                 tauri::async_runtime::spawn(async move {
@@ -372,6 +403,15 @@ async fn open_validated_target(
         .map_err(|e| e.to_string())?;
 
     platform::enable_inspector(&child);
+    if let Some(adblock_state) = app.try_state::<adblock::BrowserAdblockState>() {
+        adblock::apply_to_webview(
+            &app,
+            &child,
+            tab_id,
+            &adblock_state,
+            Some(snapshot.url.as_str()),
+        );
+    }
     if !visible || !bounds.is_non_empty() {
         let _ = child.hide();
     }
@@ -403,7 +443,13 @@ pub async fn browser_navigate(
     require_main(&webview)?;
     let app = webview.app_handle().clone();
     let target = validate_target(&url, &app.state::<WorkspaceRegistry>())?;
-    open_validated_target(webview, tab_id, target, bounds, visible).await
+    let snapshot = open_validated_target(webview, tab_id, target, bounds, visible).await?;
+    if snapshot.artifact_path.is_none() {
+        if let Some(history) = app.try_state::<omnibox::BrowserHistoryState>() {
+            omnibox::record_navigation(&app, &history, &snapshot.url, Some(&snapshot.title));
+        }
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]

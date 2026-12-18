@@ -460,6 +460,13 @@ command_group!(
         modules::browser::credentials::browser_saved_logins,
         modules::browser::credentials::browser_fill_login,
         modules::browser::credentials::browser_delete_login,
+        modules::browser::omnibox::browser_omnibox_local,
+        modules::browser::omnibox::browser_omnibox_remote,
+        modules::browser::omnibox::browser_history_remove,
+        modules::browser::omnibox::browser_history_clear,
+        modules::browser::adblock::browser_adblock_status,
+        modules::browser::adblock::browser_adblock_set_enabled,
+        modules::browser::adblock::browser_adblock_toggle_site,
     ]
 );
 
@@ -706,6 +713,8 @@ pub fn run() {
         .manage(modules::projects::ProjectsState::default())
         .manage(modules::browser::BrowserState::default())
         .manage(modules::browser::credentials::BrowserCredentialsState::default())
+        .manage(modules::browser::omnibox::BrowserHistoryState::default())
+        .manage(modules::browser::adblock::BrowserAdblockState::default())
         .invoke_handler(move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
             if invoke.message.webview().label().starts_with("browser-") {
                 invoke

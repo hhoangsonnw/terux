@@ -10,6 +10,9 @@ const RESERVED_HOSTS = new Set([
 
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const LOCAL_PATH_RE = /^(?:\/|~\/|~\\|[A-Za-z]:[/\\])/;
+const NON_HTTP_SCHEME_RE =
+  /^(?:javascript|data|file|about|blob|mailto|tel|view-source):/i;
+const BARE_DOMAIN_RE = /^[a-z0-9.-]+\.[a-z]{2,}$/i;
 
 export type PortPreset = {
   port: number;
@@ -121,6 +124,35 @@ export function normalizeBrowserInput(
   }
 
   return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+}
+
+export function shouldRequestRemoteSuggest(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || trimmed.length > 200) return false;
+  if (LOCAL_PATH_RE.test(trimmed) || trimmed.startsWith(":")) return false;
+  if (trimmed.includes("://") || NON_HTTP_SCHEME_RE.test(trimmed)) return false;
+  if (/\s/.test(trimmed)) return true;
+
+  if (trimmed.includes("/") || trimmed.includes("\\")) return false;
+  const beforeFragment = trimmed.split(/[?#]/, 1)[0] ?? trimmed;
+  const hostPart = beforeFragment.startsWith("[")
+    ? beforeFragment
+    : (beforeFragment.split(":", 1)[0] ?? beforeFragment);
+  const normalized = hostPart.replace(/\.+$/, "").toLowerCase();
+  if (
+    normalized === "localhost" ||
+    normalized === "[::1]" ||
+    RESERVED_HOSTS.has(normalized) ||
+    IPV4_RE.test(normalized)
+  ) {
+    return false;
+  }
+  if (beforeFragment.includes(":")) return false;
+  return !(
+    !beforeFragment.startsWith(".") &&
+    !beforeFragment.endsWith(".") &&
+    BARE_DOMAIN_RE.test(normalized)
+  );
 }
 
 export async function probeUrl(url: string): Promise<boolean> {

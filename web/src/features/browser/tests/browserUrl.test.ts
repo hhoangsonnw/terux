@@ -7,6 +7,7 @@ import {
   isAllowedBrowserUrl,
   isAllowedExternalUrl,
   normalizeBrowserInput,
+  shouldRequestRemoteSuggest,
 } from "@/features/browser/lib/browserUrl";
 import { describe, expect, it } from "vitest";
 
@@ -114,5 +115,35 @@ describe("browser URL validation and input normalization", () => {
     expect(normalizeBrowserInput("/etc/passwd", tauriOrigin)).toBeNull();
     expect(normalizeBrowserInput("~/notes.txt", tauriOrigin)).toBeNull();
     expect(normalizeBrowserInput("tauri.localhost", tauriOrigin)).toBeNull();
+  });
+
+  it("gates remote search suggestions away from URLs, ports, localhost, and private paths", () => {
+    for (const blocked of [
+      "",
+      "a",
+      "https://github.com/login",
+      "http://localhost:3000",
+      "github.com",
+      "docs.rs/tokio",
+      "localhost",
+      "localhost:5173",
+      ":5173",
+      "127.0.0.1:8080",
+      "/Users/alice/secret.html",
+      "~/Desktop/index.html",
+      "C:\\Users\\demo\\a.html",
+      "javascript:alert(1)",
+      "tauri.localhost",
+    ]) {
+      expect(shouldRequestRemoteSuggest(blocked)).toBe(false);
+    }
+
+    for (const allowed of [
+      "ru",
+      "rust tokio tutorial",
+      "solidjs createEffect vs react 19.1",
+    ]) {
+      expect(shouldRequestRemoteSuggest(allowed)).toBe(true);
+    }
   });
 });

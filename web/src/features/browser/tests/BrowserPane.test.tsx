@@ -24,6 +24,14 @@ const mocks = vi.hoisted(() => ({
   browserSavedLogins: vi.fn(),
   browserFillLogin: vi.fn(),
   browserDeleteLogin: vi.fn(),
+  browserOmniboxLocal: vi.fn(),
+  browserOmniboxRemote: vi.fn(),
+  browserHistoryRemove: vi.fn(),
+  browserHistoryClear: vi.fn(),
+  browserAdblockStatus: vi.fn(),
+  browserAdblockSetEnabled: vi.fn(),
+  browserAdblockToggleSite: vi.fn(),
+  workspaceCommand: vi.fn(),
   openUrl: vi.fn(),
   revealItemInDir: vi.fn(),
   watchCallback: null as null | (() => void),
@@ -52,6 +60,20 @@ vi.mock("@/core/browserBindings", () => ({
     browserSavedLogins: mocks.browserSavedLogins,
     browserFillLogin: mocks.browserFillLogin,
     browserDeleteLogin: mocks.browserDeleteLogin,
+    browserOmniboxLocal: mocks.browserOmniboxLocal,
+    browserOmniboxRemote: mocks.browserOmniboxRemote,
+    browserHistoryRemove: mocks.browserHistoryRemove,
+    browserHistoryClear: mocks.browserHistoryClear,
+    browserAdblockStatus: mocks.browserAdblockStatus,
+    browserAdblockSetEnabled: mocks.browserAdblockSetEnabled,
+    browserAdblockToggleSite: mocks.browserAdblockToggleSite,
+  },
+}));
+
+vi.mock("@/core/commands", async (original) => ({
+  ...(await original<typeof import("@/core/commands")>()),
+  commands: {
+    workspaceCommand: mocks.workspaceCommand,
   },
 }));
 
@@ -146,6 +168,34 @@ beforeEach(() => {
   mocks.browserSavedLogins.mockResolvedValue([]);
   mocks.browserFillLogin.mockResolvedValue(true);
   mocks.browserDeleteLogin.mockResolvedValue(null);
+  mocks.browserOmniboxLocal.mockResolvedValue([]);
+  mocks.browserOmniboxRemote.mockResolvedValue([]);
+  mocks.browserHistoryRemove.mockResolvedValue(null);
+  mocks.browserHistoryClear.mockResolvedValue(null);
+  mocks.browserAdblockStatus.mockResolvedValue({
+    enabled: true,
+    sitePaused: false,
+    siteHost: null,
+    ruleCount: 47,
+  });
+  mocks.browserAdblockSetEnabled.mockResolvedValue({
+    enabled: false,
+    sitePaused: false,
+    siteHost: null,
+    ruleCount: 47,
+  });
+  mocks.browserAdblockToggleSite.mockResolvedValue({
+    enabled: true,
+    sitePaused: true,
+    siteHost: "youtube.com",
+    ruleCount: 47,
+  });
+  mocks.workspaceCommand.mockResolvedValue(null);
+  try {
+    localStorage.clear();
+  } catch {
+    // ignore
+  }
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
     new DOMRect(20, 80, 900, 600),
   );
@@ -439,6 +489,195 @@ describe("BrowserPane", () => {
       expect(mocks.browserFillLogin).toHaveBeenCalledWith(
         42,
         "login-github-alice",
+      ),
+    );
+  });
+
+  it("shows recent searches, open-tab switches, live Google suggestions, keyboard navigation, and privacy gating", async () => {
+    let removedRustAsync = false;
+    mocks.browserHistoryRemove.mockImplementation(async (id: string) => {
+      if (id === "s:rust async") removedRustAsync = true;
+      return null;
+    });
+    mocks.browserOmniboxLocal.mockImplementation(
+      async (_tabId: number, query: string) => {
+        const recent = removedRustAsync
+          ? []
+          : [
+              {
+                id: "s:rust async",
+                kind: "recent_search",
+                label: "rust async",
+                secondary: "Recent search",
+                url: "https://www.google.com/search?q=rust%20async",
+                fillText: "rust async",
+                tabId: null,
+                removableId: "s:rust async",
+              },
+            ];
+        if (!query) {
+          return [
+            {
+              id: "tab:9",
+              kind: "open_tab",
+              label: "Docs Tab",
+              secondary: "https://docs.rs",
+              url: "https://docs.rs",
+              fillText: "https://docs.rs",
+              tabId: 9,
+              removableId: null,
+            },
+            ...recent,
+          ];
+        }
+        return recent;
+      },
+    );
+    mocks.browserOmniboxRemote.mockResolvedValue([
+      {
+        id: "remote:rust tokio guide",
+        kind: "remote_search",
+        label: "rust tokio guide",
+        secondary: "Google Search",
+        url: "https://www.google.com/search?q=rust%20tokio%20guide",
+        fillText: "rust tokio guide",
+        tabId: null,
+        removableId: null,
+      },
+    ]);
+
+    const ui = render(() => (
+      <BrowserPane
+        tabId={42}
+        url=""
+        visible={true}
+        workspace={{ kind: "local" }}
+        onStateChange={vi.fn()}
+      />
+    ));
+    flush();
+
+    const address = ui.getByLabelText("Browser address") as HTMLInputElement;
+    fireEvent.focus(address);
+    flush();
+
+    await screen.findByText("Docs Tab");
+    await screen.findByText("rust async");
+
+    fireEvent.click(screen.getByRole("option", { name: /Docs Tab/ }));
+    expect(mocks.workspaceCommand).toHaveBeenCalledWith({
+      kind: "focusTab",
+      tabId: 9,
+    });
+
+    fireEvent.focus(address);
+    fireEvent.input(address, { target: { value: "rust" } });
+    flush();
+
+    await vi.waitFor(() =>
+      expect(mocks.browserOmniboxRemote).toHaveBeenCalledWith("rust"),
+    );
+    await screen.findByText("rust tokio guide");
+
+    // ArrowDown twice selects "rust tokio guide" (0: rust async, 1: rust tokio guide), Tab completes text without navigating.
+    fireEvent.keyDown(address, { key: "ArrowDown" });
+    fireEvent.keyDown(address, { key: "ArrowDown" });
+    fireEvent.keyDown(address, { key: "Tab" });
+    flush();
+    expect(address.value).toBe("rust tokio guide");
+
+    // Remove the recent item via button.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove rust async from history" }),
+    );
+    flush();
+    expect(mocks.browserHistoryRemove).toHaveBeenCalledWith("s:rust async");
+    await vi.waitFor(() => expect(screen.queryByText("rust async")).toBeNull());
+
+    // ArrowDown selects "rust tokio guide" and Enter navigates.
+    fireEvent.keyDown(address, { key: "ArrowDown" });
+    fireEvent.keyDown(address, { key: "Enter" });
+    await vi.waitFor(() =>
+      expect(mocks.browserNavigate).toHaveBeenCalledWith(
+        42,
+        "https://www.google.com/search?q=rust%20tokio%20guide",
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+
+    // Local paths never hit Google Suggest.
+    mocks.browserOmniboxRemote.mockClear();
+    fireEvent.focus(address);
+    fireEvent.input(address, { target: { value: "/tmp/index.html" } });
+    flush();
+    await new Promise((r) => setTimeout(r, 230));
+    expect(mocks.browserOmniboxRemote).not.toHaveBeenCalled();
+
+    // Toggling live Google suggestions off suppresses remote lookups on search terms.
+    fireEvent.click(
+      screen.getByRole("button", { name: /Live Google suggestions: On/ }),
+    );
+    flush();
+    await screen.findByRole("button", { name: /Live Google suggestions: Off/ });
+    fireEvent.input(address, { target: { value: "solidjs signals" } });
+    flush();
+    await new Promise((r) => setTimeout(r, 230));
+    expect(mocks.browserOmniboxRemote).not.toHaveBeenCalled();
+  });
+
+  it("toggles global and per-site WebKit/YouTube ad blocker and reloads active tab", async () => {
+    mocks.browserNavigate.mockResolvedValue(
+      makeSnapshot({
+        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title: "YouTube",
+      }),
+    );
+    mocks.browserAdblockStatus.mockResolvedValue({
+      enabled: true,
+      sitePaused: false,
+      siteHost: "www.youtube.com",
+      ruleCount: 47,
+    });
+
+    const ui = render(() => (
+      <BrowserPane
+        tabId={42}
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        visible={true}
+        workspace={{ kind: "local" }}
+        onStateChange={vi.fn()}
+      />
+    ));
+    await vi.waitFor(() => expect(mocks.browserNavigate).toHaveBeenCalled());
+
+    const shield = ui.getByRole("button", { name: "Ad blocker" });
+    fireEvent.click(shield);
+    flush();
+
+    const pauseItem = await screen.findByRole("menuitem", {
+      name: /Pause on www\.youtube\.com/,
+    });
+    fireEvent.click(pauseItem);
+    await vi.waitFor(() =>
+      expect(mocks.browserAdblockToggleSite).toHaveBeenCalledWith(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.browserReload).toHaveBeenCalledWith(42),
+    );
+
+    fireEvent.click(shield);
+    flush();
+    const toggleGlobal = await screen.findByRole("menuitemcheckbox", {
+      name: /Ad & YouTube Blocker/,
+    });
+    fireEvent.click(toggleGlobal);
+    await vi.waitFor(() =>
+      expect(mocks.browserAdblockSetEnabled).toHaveBeenCalledWith(
+        false,
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
       ),
     );
   });

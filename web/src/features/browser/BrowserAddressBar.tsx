@@ -1,9 +1,14 @@
+import {
+  type BrowserOmniboxSuggestion_Serialize,
+  commands as browserCommands,
+} from "@/core/browserBindings";
 import { fileUrlToPath } from "@/features/browser/lib/artifact";
 import {
   isAllowedExternalUrl,
   normalizeBrowserInput,
   PORT_PRESETS,
   probeUrl,
+  shouldRequestRemoteSuggest,
 } from "@/features/browser/lib/browserUrl";
 import { Button } from "@/ui/button";
 import { Icon } from "@/ui/Icon";
@@ -16,15 +21,66 @@ import {
   ArrowRight01Icon,
   Cancel01Icon,
   CodeIcon,
+  Delete02Icon,
   Globe02Icon,
   Key01Icon,
   LinkSquare02Icon,
   Search01Icon,
+  Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
-import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
+import {
+  createMemo,
+  createSignal,
+  createUniqueId,
+  For,
+  onCleanup,
+  onSettled,
+  Show,
+} from "solid-js";
+
+const LIVE_SUGGEST_KEY = "terux:browser:live-suggest";
+const REMOTE_DEBOUNCE_MS = 180;
+
+function readLiveSuggestPref(): boolean {
+  try {
+    return typeof localStorage !== "undefined"
+      ? localStorage.getItem(LIVE_SUGGEST_KEY) !== "0"
+      : true;
+  } catch {
+    return true;
+  }
+}
+
+function writeLiveSuggestPref(enabled: boolean): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(LIVE_SUGGEST_KEY, enabled ? "1" : "0");
+    }
+  } catch {
+    // ignore storage errors in restricted environments
+  }
+}
+
+function kindBadge(kind: string): string {
+  switch (kind) {
+    case "open_tab":
+      return "Switch to tab";
+    case "recent_search":
+    case "recent_visit":
+      return "Recent";
+    case "port":
+      return "Port";
+    case "remote_search":
+      return "Google";
+    default:
+      return "";
+  }
+}
 
 export function BrowserAddressBar(props: {
+  tabId: number;
+  native: boolean;
   url: string;
   visible: boolean;
   loading: boolean;
@@ -35,6 +91,10 @@ export function BrowserAddressBar(props: {
   findOpen: boolean;
   hasTarget: boolean;
   savedLoginCount: number;
+  adblockEnabled: boolean;
+  adblockSitePaused: boolean;
+  adblockSiteHost: string | null;
+  adblockRuleCount: number;
   onNavigate(url: string): void;
   onBack(): void;
   onForward(): void;
@@ -43,17 +103,67 @@ export function BrowserAddressBar(props: {
   onToggleFind(): void;
   onToggleDevtools(): void;
   onOpenCredentials(): void;
+  onSwitchTab(tabId: number): void;
+  onToggleAdblock(): void;
+  onToggleAdblockSite(): void;
 }) {
   let input!: HTMLInputElement;
+  const listboxId = createUniqueId();
   const [draft, setDraft] = createSignal(() => props.url);
   const [notice, setNotice] = createSignal<string | null>(null);
   const [checkingPort, setCheckingPort] = createSignal<number | null>(null);
   const [faviconFailedUrl, setFaviconFailedUrl] = createSignal<string | null>(
     null,
   );
+  const [dropdownOpen, setDropdownOpen] = createSignal(false);
+  const [inputFocused, setInputFocused] = createSignal(false);
+  const [localSuggestions, setLocalSuggestions] = createSignal<
+    BrowserOmniboxSuggestion_Serialize[]
+  >([]);
+  const [remoteSuggestions, setRemoteSuggestions] = createSignal<
+    BrowserOmniboxSuggestion_Serialize[]
+  >([]);
+  const [activeIndex, setActiveIndex] = createSignal(-1);
+  const [liveSuggestEnabled, setLiveSuggestEnabled] = createSignal(
+    readLiveSuggestPref(),
+  );
+
   let request = 0;
+  let localReqId = 0;
+  let remoteReqId = 0;
+  let remoteTimer: ReturnType<typeof setTimeout> | undefined;
+  let liveDropdownOpen = false;
+  let liveActiveIndex = -1;
+  let liveSuggestPref = readLiveSuggestPref();
+
+  function setDropdownSync(next: boolean) {
+    liveDropdownOpen = next;
+    setDropdownOpen(next);
+  }
+
+  function setIndexSync(next: number) {
+    liveActiveIndex = next;
+    setActiveIndex(next);
+  }
+
+  function setLiveSuggestSync(next: boolean) {
+    liveSuggestPref = next;
+    setLiveSuggestEnabled(next);
+    writeLiveSuggestPref(next);
+  }
+
+  function clearRemoteTimer() {
+    if (remoteTimer !== undefined) {
+      clearTimeout(remoteTimer);
+      remoteTimer = undefined;
+    }
+  }
+
   onCleanup(() => {
     ++request;
+    ++localReqId;
+    ++remoteReqId;
+    clearRemoteTimer();
   });
   onSettled(() => {
     if (!props.url && props.visible) {
@@ -62,8 +172,113 @@ export function BrowserAddressBar(props: {
     }
   });
 
+  const mergedSuggestions = createMemo(() => {
+    const locals = localSuggestions();
+    const remotes = remoteSuggestions();
+    if (remotes.length === 0) return locals;
+    const seen = new Set(
+      locals.flatMap((item) => [
+        item.label.trim().toLowerCase(),
+        item.fillText.trim().toLowerCase(),
+      ]),
+    );
+    const filteredRemotes = remotes.filter(
+      (item) => !seen.has(item.label.trim().toLowerCase()),
+    );
+    return [...locals, ...filteredRemotes];
+  });
+
+  const showListbox = createMemo(
+    () => dropdownOpen() && (mergedSuggestions().length > 0 || inputFocused()),
+  );
+
+  const activeSuggestion = createMemo(() => {
+    const idx = activeIndex();
+    const list = mergedSuggestions();
+    return idx >= 0 && idx < list.length ? list[idx] : undefined;
+  });
+
+  function refreshSuggestions(rawQuery: string) {
+    if (!props.native) return;
+    const req = ++localReqId;
+    void browserCommands
+      .browserOmniboxLocal(props.tabId, rawQuery)
+      .then((items) => {
+        if (req !== localReqId) return;
+        setLocalSuggestions(items);
+      })
+      .catch(() => {});
+
+    clearRemoteTimer();
+    const rReq = ++remoteReqId;
+    if (!liveSuggestPref || !shouldRequestRemoteSuggest(rawQuery)) {
+      setRemoteSuggestions([]);
+      return;
+    }
+    remoteTimer = setTimeout(() => {
+      remoteTimer = undefined;
+      void browserCommands
+        .browserOmniboxRemote(rawQuery)
+        .then((items) => {
+          if (rReq !== remoteReqId) return;
+          setRemoteSuggestions(items);
+        })
+        .catch(() => {});
+    }, REMOTE_DEBOUNCE_MS);
+  }
+
+  function closeDropdown() {
+    clearRemoteTimer();
+    ++localReqId;
+    ++remoteReqId;
+    setDropdownSync(false);
+    setIndexSync(-1);
+  }
+
+  function activateSuggestion(item: BrowserOmniboxSuggestion_Serialize) {
+    closeDropdown();
+    setNotice(null);
+    if (item.kind === "open_tab" && item.tabId !== null) {
+      props.onSwitchTab(item.tabId);
+      return;
+    }
+    setDraft(item.fillText);
+    input.value = item.fillText;
+    if (item.url !== props.url) props.onNavigate(item.url);
+    else props.onReload();
+  }
+
+  function removeHistoryItem(id: string) {
+    ++localReqId;
+    setLocalSuggestions((prev) => prev.filter((item) => item.id !== id));
+    setIndexSync(-1);
+    void browserCommands.browserHistoryRemove(id).catch(() => {});
+  }
+
+  function clearAllHistory() {
+    ++localReqId;
+    setLocalSuggestions((prev) =>
+      prev.filter((item) => item.removableId === null),
+    );
+    setIndexSync(-1);
+    void browserCommands.browserHistoryClear().catch(() => {});
+  }
+
+  function toggleLiveSuggest() {
+    const next = !liveSuggestPref;
+    setLiveSuggestSync(next);
+    if (!next) {
+      clearRemoteTimer();
+      ++remoteReqId;
+      setRemoteSuggestions([]);
+    } else if (liveDropdownOpen) {
+      refreshSuggestions(input.value || draft());
+    }
+  }
+
   function submit() {
     ++request;
+    closeDropdown();
     setCheckingPort(null);
     const next = normalizeBrowserInput(draft());
     if (!next) {
@@ -100,7 +315,7 @@ export function BrowserAddressBar(props: {
       : null;
 
   return (
-    <div class="shrink-0 border-b border-border/60">
+    <div class="relative shrink-0 border-b border-border/60">
       <div class="flex h-9 items-center gap-1 bg-card/40 px-1.5">
         <Button
           type="button"
@@ -203,19 +418,111 @@ export function BrowserAddressBar(props: {
             value={draft()}
             placeholder="Search Google, enter a URL, or /path/to/file.html"
             aria-label="Browser address"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={showListbox() ? "true" : "false"}
+            aria-controls={showListbox() ? listboxId : undefined}
+            aria-activedescendant={
+              showListbox() && activeSuggestion()
+                ? `${listboxId}-${activeIndex()}`
+                : undefined
+            }
             spellcheck={false}
             autocomplete="off"
             class="h-7 w-full bg-muted/60 pr-2 pl-7 text-xs placeholder:text-muted-foreground/70 focus-visible:ring-0"
-            onInput={(e) => setDraft(e.currentTarget.value)}
+            onFocus={() => {
+              setInputFocused(true);
+              if (props.native) {
+                setDropdownSync(true);
+                refreshSuggestions(input.value || draft());
+              }
+            }}
+            onBlur={() => {
+              setInputFocused(false);
+              closeDropdown();
+            }}
+            onInput={(e) => {
+              const value = e.currentTarget.value;
+              setDraft(value);
+              setIndexSync(-1);
+              if (props.native) {
+                setDropdownSync(true);
+                refreshSuggestions(value);
+              }
+            }}
             onKeyDown={(e) => {
+              const list = mergedSuggestions();
+              const chosen =
+                liveActiveIndex >= 0 && liveActiveIndex < list.length
+                  ? list[liveActiveIndex]
+                  : undefined;
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                if (!liveDropdownOpen && props.native) {
+                  setDropdownSync(true);
+                  refreshSuggestions(input.value || draft());
+                  return;
+                }
+                if (list.length > 0) {
+                  const nextIdx =
+                    liveActiveIndex + 1 >= list.length
+                      ? 0
+                      : liveActiveIndex + 1;
+                  setIndexSync(nextIdx);
+                }
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                if (!liveDropdownOpen && props.native) {
+                  setDropdownSync(true);
+                  refreshSuggestions(input.value || draft());
+                  return;
+                }
+                if (list.length > 0) {
+                  const prevIdx =
+                    liveActiveIndex <= 0
+                      ? list.length - 1
+                      : liveActiveIndex - 1;
+                  setIndexSync(prevIdx);
+                }
+                return;
+              }
+              if (e.key === "Tab") {
+                if (liveDropdownOpen && chosen) {
+                  e.preventDefault();
+                  setDraft(chosen.fillText);
+                  input.value = chosen.fillText;
+                  setIndexSync(-1);
+                  refreshSuggestions(chosen.fillText);
+                }
+                return;
+              }
+              if (e.shiftKey && (e.key === "Backspace" || e.key === "Delete")) {
+                if (liveDropdownOpen && chosen?.removableId) {
+                  e.preventDefault();
+                  removeHistoryItem(chosen.removableId);
+                }
+                return;
+              }
               if (e.key === "Enter") {
                 e.preventDefault();
-                submit();
-              } else if (e.key === "Escape") {
+                if (liveDropdownOpen && chosen) {
+                  activateSuggestion(chosen);
+                } else {
+                  submit();
+                }
+                return;
+              }
+              if (e.key === "Escape") {
                 e.preventDefault();
-                setDraft(props.url);
-                setNotice(null);
-                input.blur();
+                if (liveDropdownOpen) {
+                  closeDropdown();
+                } else {
+                  setDraft(props.url);
+                  setNotice(null);
+                  input.blur();
+                }
               }
             }}
           />
@@ -238,6 +545,70 @@ export function BrowserAddressBar(props: {
         >
           <Icon icon={Search01Icon} size={14} strokeWidth={1.75} />
         </Button>
+        <DropdownMenu
+          label="Ad blocker"
+          class="[--menu-content-min-width:14rem]"
+          trigger={(trigger) => (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              title={
+                !props.adblockEnabled
+                  ? "Ad blocker off"
+                  : props.adblockSitePaused && props.adblockSiteHost
+                    ? `Ad blocker paused on ${props.adblockSiteHost}`
+                    : "Ad & YouTube blocker active"
+              }
+              aria-label="Ad blocker"
+              aria-haspopup="menu"
+              aria-expanded={trigger.open() ? "true" : "false"}
+              aria-controls={trigger.id}
+              id={trigger.triggerId}
+              onKeyDown={trigger.onKeyDown}
+              onClick={trigger.toggle}
+              class={[
+                "size-7 shrink-0 rounded-md hover:bg-accent hover:text-foreground",
+                props.adblockEnabled && !props.adblockSitePaused
+                  ? "text-emerald-500"
+                  : "text-muted-foreground opacity-65",
+              ]}
+            >
+              <Icon icon={Shield01Icon} size={14} strokeWidth={1.75} />
+            </Button>
+          )}
+        >
+          {() => (
+            <>
+              <MenuItem
+                kind="checkbox"
+                checked={props.adblockEnabled}
+                onSelect={props.onToggleAdblock}
+              >
+                <span class="flex-1">Ad &amp; YouTube Blocker</span>
+              </MenuItem>
+              <Show when={props.adblockSiteHost}>
+                {(host) => (
+                  <MenuItem
+                    disabled={!props.adblockEnabled}
+                    onSelect={props.onToggleAdblockSite}
+                  >
+                    <span class="truncate">
+                      {props.adblockSitePaused
+                        ? `Resume on ${host()}`
+                        : `Pause on ${host()}`}
+                    </span>
+                  </MenuItem>
+                )}
+              </Show>
+              <MenuItem disabled>
+                <span class="text-xs text-muted-foreground">
+                  {props.adblockRuleCount} WebKit rules + YouTube skip
+                </span>
+              </MenuItem>
+            </>
+          )}
+        </DropdownMenu>
         <Button
           type="button"
           variant="ghost"
@@ -304,6 +675,121 @@ export function BrowserAddressBar(props: {
           <Icon icon={LinkSquare02Icon} size={14} strokeWidth={1.75} />
         </Button>
       </div>
+      <Show when={showListbox()}>
+        <div
+          id={listboxId}
+          role="listbox"
+          aria-label="Browser suggestions"
+          class="absolute top-full right-2 left-2 z-40 mt-0.5 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg"
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <Show
+            when={mergedSuggestions().length > 0}
+            fallback={
+              <div class="px-3 py-2 text-xs text-muted-foreground">
+                Type to search Google, open a site, or type :port
+              </div>
+            }
+          >
+            <div class="max-h-72 overflow-y-auto py-1">
+              <For each={mergedSuggestions()}>
+                {(item, idx) => {
+                  const isActive = () => activeIndex() === idx();
+                  const badge = () => kindBadge(item.kind);
+                  return (
+                    <div
+                      class={[
+                        "flex items-center gap-1 px-1.5",
+                        isActive() ? "bg-accent text-accent-foreground" : "",
+                      ].join(" ")}
+                    >
+                      <button
+                        type="button"
+                        id={`${listboxId}-${idx()}`}
+                        tabindex="-1"
+                        role="option"
+                        aria-selected={isActive() ? "true" : "false"}
+                        class="flex min-w-0 flex-1 items-center gap-2 rounded py-1.5 px-1.5 text-left text-xs"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onPointerMove={() => setIndexSync(idx())}
+                        onClick={() => activateSuggestion(item)}
+                      >
+                        <Icon
+                          icon={
+                            item.kind === "remote_search" ||
+                            item.kind === "recent_search"
+                              ? Search01Icon
+                              : Globe02Icon
+                          }
+                          size={13}
+                          strokeWidth={1.75}
+                          class="shrink-0 text-muted-foreground"
+                        />
+                        <span class="truncate font-medium">{item.label}</span>
+                        <Show when={item.secondary}>
+                          {(sec) => (
+                            <span class="truncate text-[11px] text-muted-foreground">
+                              {sec()}
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={badge()}>
+                          {(tag) => (
+                            <span class="ml-auto shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                              {tag()}
+                            </span>
+                          )}
+                        </Show>
+                      </button>
+                      <Show when={item.removableId}>
+                        {(remId) => (
+                          <button
+                            type="button"
+                            tabindex="-1"
+                            aria-label={`Remove ${item.label} from history`}
+                            title="Remove from history (Shift+Backspace)"
+                            class="shrink-0 rounded p-1 text-muted-foreground opacity-70 hover:bg-muted hover:text-destructive hover:opacity-100"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => removeHistoryItem(remId())}
+                          >
+                            <Icon
+                              icon={Delete02Icon}
+                              size={12}
+                              strokeWidth={1.75}
+                            />
+                          </button>
+                        )}
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+          <div class="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/30 px-2.5 py-1 text-[11px] text-muted-foreground">
+            <button
+              type="button"
+              tabindex="-1"
+              class="hover:text-foreground"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={toggleLiveSuggest}
+            >
+              Live Google suggestions: {liveSuggestEnabled() ? "On" : "Off"}
+            </button>
+            <Show when={localSuggestions().some((s) => s.removableId !== null)}>
+              <button
+                type="button"
+                tabindex="-1"
+                class="hover:text-destructive"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={clearAllHistory}
+              >
+                Clear recent
+              </button>
+            </Show>
+          </div>
+        </div>
+      </Show>
       <Show when={notice()}>
         <div class="flex items-center gap-1.5 bg-amber-500/8 px-3 py-1 text-[11px] text-amber-600 dark:text-amber-400">
           <span class="truncate">{notice()}</span>
