@@ -518,6 +518,19 @@ impl Workspace {
             .map(|(space, _)| &self.spaces[space])
     }
 
+    /// Marks an existing tab as warm so background PTYs can mount before first focus.
+    pub fn warm_tab(&mut self, id: TabId) -> bool {
+        let Ok((space, index)) = self.tab_location(id) else {
+            return false;
+        };
+        let tab = &mut self.spaces[space].tabs[index];
+        if !tab.cold {
+            return false;
+        }
+        tab.cold = false;
+        true
+    }
+
     pub fn view(&self) -> WorkspaceView {
         WorkspaceView {
             open_editors: self

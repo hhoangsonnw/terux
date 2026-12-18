@@ -90,6 +90,10 @@ pub(crate) trait WorkerHost {
     fn read_pane_tail(&self, pane_id: u32, lines: u32) -> Result<(u32, String), OrchError>;
     fn stop_pane(&self, pane_id: u32) -> Result<(), OrchError>;
     fn close_pane_force(&self, pane_id: u32) -> Result<(), OrchError>;
+    fn active_space_id(&self) -> Option<String> {
+        None
+    }
+    fn focus_space(&self, _space_id: &str) {}
 }
 
 pub(crate) struct TauriWorkerHost<'a>(pub(crate) &'a AppHandle);
@@ -244,6 +248,10 @@ impl WorkerHost for TauriWorkerHost<'_> {
         )
         .map_err(|err| (None, err))?;
 
+        if !record.active_space {
+            let _ = workspace_state::focus_space(self.0, &record.space_id);
+        }
+
         let Some(pty_id) = poll_pane_pty(self.0, record.pane_id, wait_ready_ms) else {
             return Err((
                 Some(record.pane_id),
@@ -314,6 +322,14 @@ impl WorkerHost for TauriWorkerHost<'_> {
             Err(err) if err.contains("UnknownPane") => Ok(()),
             Err(err) => Err(OrchError::Db(format!("close worker pane {pane_id}: {err}"))),
         }
+    }
+
+    fn active_space_id(&self) -> Option<String> {
+        workspace_state::active_space_id(self.0).ok().flatten()
+    }
+
+    fn focus_space(&self, space_id: &str) {
+        let _ = workspace_state::focus_space(self.0, space_id);
     }
 }
 
@@ -599,6 +615,12 @@ fn handle_worker_start(
         ..Default::default()
     };
 
+    let prior_space = if !focus {
+        host.active_space_id()
+    } else {
+        None
+    };
+
     let placement = match worktree_target {
         WorktreeTarget::Current => {
             host.resolve_current_space(params.space_id.as_deref(), caller_pane_id)
@@ -623,8 +645,22 @@ fn handle_worker_start(
         focus,
         wait_ready_ms,
     ) {
-        Ok((_pane_id, spawned)) => spawned,
+        Ok((_pane_id, spawned)) => {
+            if let Some(prev) = prior_space
+                .as_deref()
+                .filter(|id| *id != placement.space_id)
+            {
+                host.focus_space(prev);
+            }
+            spawned
+        }
         Err((maybe_pane, reason)) => {
+            if let Some(prev) = prior_space
+                .as_deref()
+                .filter(|id| *id != placement.space_id)
+            {
+                host.focus_space(prev);
+            }
             residual.pane_id = maybe_pane;
             return Err(fail_worker_start(
                 hub,

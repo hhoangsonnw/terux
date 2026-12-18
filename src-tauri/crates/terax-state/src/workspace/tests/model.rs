@@ -513,6 +513,30 @@ fn preview_rename_and_terminal_titles_follow_explicit_commands() {
 }
 
 #[test]
+fn warm_tab_clears_cold_without_changing_active_tab() {
+    let mut ws = Workspace::new();
+    let space = create(&mut ws, "A");
+    let first = ids(&ws, &space)[0];
+    let bg = open(
+        &mut ws,
+        &space,
+        OpenTab::Terminal {
+            cwd: Some("/workspace/project".to_owned()),
+            blocks: false,
+            private: false,
+        },
+        false,
+    );
+    assert!(tab(&ws, bg).cold);
+    assert_eq!(ws.space_view(&space).unwrap().active_tab_id, Some(first));
+    assert!(ws.warm_tab(bg));
+    assert!(!tab(&ws, bg).cold);
+    assert!(!ws.warm_tab(bg));
+    assert!(!ws.warm_tab(999_999));
+    assert_eq!(ws.space_view(&space).unwrap().active_tab_id, Some(first));
+}
+
+#[test]
 fn commands_reject_invalid_targets_without_touching_live_state() {
     let mut ws = Workspace::new();
     let space = create(&mut ws, "A");

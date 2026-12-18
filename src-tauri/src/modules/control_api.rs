@@ -1083,9 +1083,22 @@ fn handle_terminal_create(app: &AppHandle, raw_params: Value) -> Result<Value, A
         (None, false, false) => 0,
     };
 
-    let record = workspace_state::create_terminal_tab(app, space_id, cwd, params.title, focus)
+    let prior_space = workspace_state::active_space_id(app).ok().flatten();
+    let mut record = workspace_state::create_terminal_tab(app, space_id, cwd, params.title, focus)
         .map_err(map_workspace_err)?;
+    if !record.active_space && (focus || wait_ms > 0) {
+        let _ = workspace_state::focus_space(app, &record.space_id);
+    }
     let pty_id = poll_pane_pty(app, record.pane_id, wait_ms);
+    if !focus {
+        if let Some(prev) = prior_space
+            .as_deref()
+            .filter(|id| *id != record.space_id)
+        {
+            let _ = workspace_state::focus_space(app, prev);
+            record.active_space = false;
+        }
+    }
 
     let mut command_sent = false;
     if let Some(cmd) = command {

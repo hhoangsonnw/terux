@@ -343,6 +343,11 @@ pub(crate) fn focus_space(app: &AppHandle, space_id: &str) -> Result<SpaceSummar
     })
 }
 
+pub(crate) fn active_space_id(app: &AppHandle) -> Result<Option<String>, String> {
+    app.state::<WorkspaceService>()
+        .with_session(|s| Ok(s.model.active_id().map(str::to_owned)))
+}
+
 pub(crate) fn open_worktree_space(
     app: &AppHandle,
     project_id: Option<String>,
@@ -594,6 +599,9 @@ pub(crate) fn create_terminal_tab(
             )
             .map_err(|e| format!("{e:?}"))?
             .ok_or_else(|| "could not create terminal tab".to_owned())?;
+        if !activate {
+            s.model.warm_tab(tab_id);
+        }
         if let Some(clean_title) = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
             let _ = s.model.apply(
                 WorkspaceCommand::RenameTab {
