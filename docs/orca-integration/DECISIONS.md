@@ -16,6 +16,7 @@
 14. **Phase order:** P1 Projects + worktrees + git colors -> P2 Browser tab + web artifacts -> P3 `terux` CLI + skill guide -> P4 orchestration v1 -> P5 quota tracking.
 15. **Platform:** macOS-first per phase; keep code cross-platform where free; track Windows/Linux gaps as follow-ups.
 16. **Delivery:** All phases on `feat/orca-embed` in `/Users/hoangson/Documents/Terux-orca`; after each phase, build a side-by-side "Terux Dev" app (different bundle id and name, separate settings) so `/Applications/Terux.app` stays stable; merge to `main` only on the user's approval.
+17. **Sidebar agent tree:** Under each worktree row in the lazy-loaded Projects sidebar, show live AI terminal sessions with status badges (Running, Asking, Finished, Exited, Failed), nested in-session hook subagents (`session.subagents`), and nested P4 orchestrated child workers (`parentPaneId`, up to depth 3). Clicking a row activates that Space, tab, and pane. Implemented inside the lazy Projects chunk so startup JS stays within budget.
 
 ## Roadmap
 
@@ -24,9 +25,9 @@
 | P1 | Projects + worktrees + git colors (tab titles & worktree rows) | Add/clone/open/archive flows tested and size budget passes |
 | P2 | Native Browser tab + web artifacts + Preview migration | Browse any URL, back/forward, artifact open + live reload, Preview migration tested |
 | P3 | Universal `terux` CLI + agent skill guide | An agent in a Terux PTY lists worktrees/terminals and drives the browser via `terux` |
-| P4 | Orchestration v1 (`rusqlite` WAL, runs, tasks, mailbox, workers) | Coordinator + 2 workers round-trip in tests |
+| P4 | Orchestration v1 (`rusqlite` WAL, runs, tasks, mailbox, workers) + left-sidebar agent & subagent tree | Coordinator + 2 workers round-trip in tests; sidebar renders live agent states, hook subagents, and nested workers without startup JS growth |
 | P5 | Quota tracking (Claude Code + Codex live limits, status-bar chip) | Claude/Codex windows render, 80% amber chip, focused-only polling verified |
 
 ## Supersedes
 
-Decisions 6, 11, 12, 13, and 14 replace the corresponding parts of `STAGE-4.md` (no Orca-compatible CLI or `ORCA_CLI_COMMAND`; browser is a full tab kind rather than only a preview host; updated P1 -> P5 phase order; quota tracking added).
+Decisions 6, 11, 12, 13, and 14 replace the corresponding parts of `STAGE-4.md` (no Orca-compatible CLI or `ORCA_CLI_COMMAND`; browser is a full tab kind rather than only a preview host; updated P1 -> P5 phase order; quota tracking added). `P4-ORCHESTRATION.md` specifies the v1 schema, control protocol, CLI commands, worker launch contract, and sidebar agent tree details for Decisions 9, 10, and 17.
