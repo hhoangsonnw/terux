@@ -17,6 +17,13 @@ const mocks = vi.hoisted(() => ({
   browserFindClear: vi.fn(),
   browserToggleDevtools: vi.fn(),
   browserClose: vi.fn(),
+  browserDetectCredentialSources: vi.fn(),
+  browserImportLogins: vi.fn(),
+  browserImportCookies: vi.fn(),
+  browserImportCsv: vi.fn(),
+  browserSavedLogins: vi.fn(),
+  browserFillLogin: vi.fn(),
+  browserDeleteLogin: vi.fn(),
   openUrl: vi.fn(),
   revealItemInDir: vi.fn(),
   watchCallback: null as null | (() => void),
@@ -38,6 +45,13 @@ vi.mock("@/core/browserBindings", () => ({
     browserFindClear: mocks.browserFindClear,
     browserToggleDevtools: mocks.browserToggleDevtools,
     browserClose: mocks.browserClose,
+    browserDetectCredentialSources: mocks.browserDetectCredentialSources,
+    browserImportLogins: mocks.browserImportLogins,
+    browserImportCookies: mocks.browserImportCookies,
+    browserImportCsv: mocks.browserImportCsv,
+    browserSavedLogins: mocks.browserSavedLogins,
+    browserFillLogin: mocks.browserFillLogin,
+    browserDeleteLogin: mocks.browserDeleteLogin,
   },
 }));
 
@@ -113,6 +127,25 @@ beforeEach(() => {
   mocks.browserFindClear.mockResolvedValue(null);
   mocks.browserToggleDevtools.mockResolvedValue(true);
   mocks.browserClose.mockResolvedValue(null);
+  mocks.browserDetectCredentialSources.mockResolvedValue([]);
+  mocks.browserImportLogins.mockResolvedValue({
+    importedLogins: 1,
+    importedCookies: 0,
+    skipped: 0,
+  });
+  mocks.browserImportCookies.mockResolvedValue({
+    importedLogins: 0,
+    importedCookies: 3,
+    skipped: 0,
+  });
+  mocks.browserImportCsv.mockResolvedValue({
+    importedLogins: 0,
+    importedCookies: 0,
+    skipped: 0,
+  });
+  mocks.browserSavedLogins.mockResolvedValue([]);
+  mocks.browserFillLogin.mockResolvedValue(true);
+  mocks.browserDeleteLogin.mockResolvedValue(null);
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
     new DOMRect(20, 80, 900, 600),
   );
@@ -255,6 +288,157 @@ describe("BrowserPane", () => {
         42,
         { x: 20, y: 80, width: 900, height: 600 },
         true,
+      ),
+    );
+  });
+
+  it("submits non-URL queries as Google searches and imports/fills browser credentials", async () => {
+    mocks.browserNavigate.mockResolvedValue(
+      makeSnapshot({ url: "https://github.com/login", title: "Sign in" }),
+    );
+    mocks.browserDetectCredentialSources.mockResolvedValue([
+      {
+        sourceId: "chrome::Default",
+        browserName: "Google Chrome",
+        profileName: "Work",
+        family: "chromium",
+        logins: [
+          {
+            id: 7,
+            origin: "https://github.com",
+            actionUrl: "https://github.com/session",
+            username: "alice",
+          },
+        ],
+        cookieDomains: [{ host: "github.com", cookieCount: 4 }],
+      },
+    ]);
+    let savedList: Array<{
+      id: string;
+      origin: string;
+      actionUrl: string;
+      username: string;
+      sourceBrowser: string;
+      updatedAt: number;
+    }> = [];
+    mocks.browserSavedLogins.mockImplementation(async () => savedList);
+    mocks.browserImportLogins.mockImplementation(async () => {
+      savedList = [
+        {
+          id: "login-github-alice",
+          origin: "https://github.com",
+          actionUrl: "https://github.com/session",
+          username: "alice",
+          sourceBrowser: "Google Chrome",
+          updatedAt: 1_700_000_000,
+        },
+      ];
+      return { importedLogins: 1, importedCookies: 0, skipped: 0 };
+    });
+
+    const onStateChange = vi.fn();
+    const ui = render(() => (
+      <BrowserPane
+        tabId={42}
+        url=""
+        visible={true}
+        workspace={{ kind: "local" }}
+        onStateChange={onStateChange}
+      />
+    ));
+    flush();
+
+    const address = ui.getByLabelText("Browser address") as HTMLInputElement;
+    mocks.browserNavigate.mockResolvedValueOnce(
+      makeSnapshot({
+        url: "https://www.google.com/search?q=rust%20tokio%20tutorial",
+        title: "Google Search",
+      }),
+    );
+    fireEvent.input(address, { target: { value: "rust tokio tutorial" } });
+    flush();
+    fireEvent.keyDown(address, { key: "Enter" });
+    await vi.waitFor(() =>
+      expect(mocks.browserNavigate).toHaveBeenCalledWith(
+        42,
+        "https://www.google.com/search?q=rust%20tokio%20tutorial",
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(onStateChange).toHaveBeenCalledWith(
+        "https://www.google.com/search?q=rust%20tokio%20tutorial",
+        "Google Search",
+      ),
+    );
+
+    mocks.browserNavigate.mockResolvedValueOnce(
+      makeSnapshot({ url: "https://github.com/login", title: "Sign in" }),
+    );
+    fireEvent.input(address, { target: { value: "https://github.com/login" } });
+    flush();
+    fireEvent.keyDown(address, { key: "Enter" });
+    await vi.waitFor(() =>
+      expect(mocks.browserNavigate).toHaveBeenLastCalledWith(
+        42,
+        "https://github.com/login",
+        { x: 20, y: 80, width: 900, height: 600 },
+        true,
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(onStateChange).toHaveBeenCalledWith(
+        "https://github.com/login",
+        "Sign in",
+      ),
+    );
+
+    fireEvent.click(ui.getByRole("button", { name: "Browser credentials" }));
+
+    await screen.findByText("Google Chrome");
+    expect(mocks.browserDetectCredentialSources).toHaveBeenCalled();
+
+    await screen.findByText("alice");
+    const loginCheckbox = await screen.findByRole("checkbox");
+    fireEvent.click(loginCheckbox);
+    flush();
+
+    fireEvent.click(screen.getByRole("button", { name: /Signed-in Sessions/ }));
+    flush();
+    await screen.findByText(/4 cookies/);
+    const domainCheckbox = await screen.findByRole("checkbox");
+    fireEvent.click(domainCheckbox);
+    flush();
+
+    const importBtn = await screen.findByRole("button", {
+      name: "Import Selected (2)",
+    });
+    fireEvent.click(importBtn);
+
+    await vi.waitFor(() =>
+      expect(mocks.browserImportLogins).toHaveBeenCalledWith(
+        "chrome::Default",
+        [7],
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.browserImportCookies).toHaveBeenCalledWith(
+        "chrome::Default",
+        ["github.com"],
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.browserReload).toHaveBeenCalledWith(42),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Saved in Terux/ }));
+    const fillBtn = await screen.findByRole("button", { name: "Fill" });
+    fireEvent.click(fillBtn);
+    await vi.waitFor(() =>
+      expect(mocks.browserFillLogin).toHaveBeenCalledWith(
+        42,
+        "login-github-alice",
       ),
     );
   });

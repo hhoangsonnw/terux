@@ -61,6 +61,19 @@ pub fn validate_web_url(raw: &str) -> Result<tauri::Url, String> {
     Ok(parsed)
 }
 
+fn expand_home_path(raw: &str) -> std::borrow::Cow<'_, str> {
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"));
+    if let (Some(rest), Some(home)) = (rest, dirs::home_dir()) {
+        return std::borrow::Cow::Owned(home.join(rest).to_string_lossy().into_owned());
+    }
+    if raw == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return std::borrow::Cow::Owned(home.to_string_lossy().into_owned());
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 pub fn validate_artifact_path(
     raw_path: &str,
     registry: &WorkspaceRegistry,
@@ -69,7 +82,8 @@ pub fn validate_artifact_path(
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("invalid artifact file path".into());
     }
-    let canonical = std::fs::canonicalize(trimmed)
+    let expanded = expand_home_path(trimmed);
+    let canonical = std::fs::canonicalize(expanded.as_ref())
         .map_err(|e| format!("could not resolve artifact path: {e}"))?;
     if !canonical.is_file() {
         return Err("artifact path must point to a regular file".into());
@@ -106,7 +120,11 @@ pub fn validate_target(raw: &str, registry: &WorkspaceRegistry) -> Result<Valida
         let path = parsed
             .to_file_path()
             .map_err(|()| "file URL must point to a local file path".to_owned())?;
-        return validate_artifact_path(&path.to_string_lossy(), registry);
+        let path_str = path.to_string_lossy();
+        let candidate = path_str
+            .strip_prefix("/~/")
+            .map(|rest| format!("~/{rest}"));
+        return validate_artifact_path(candidate.as_deref().unwrap_or(&path_str), registry);
     }
     Ok(ValidatedTarget::Web(validate_web_url(trimmed)?))
 }
@@ -241,6 +259,19 @@ mod tests {
             validate_target(file_url.as_str(), &registry).unwrap(),
             ValidatedTarget::Artifact { .. }
         ));
+    }
+
+    #[test]
+    fn expand_home_path_handles_tilde_prefixes_safely() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(
+            super::expand_home_path("~/docs/index.html").as_ref(),
+            home.join("docs/index.html").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            super::expand_home_path("/abs/path.html").as_ref(),
+            "/abs/path.html"
+        );
     }
 
     #[test]

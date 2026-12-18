@@ -25,6 +25,7 @@ export function fileUrlToPath(rawUrl: string): string | null {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "file:") return null;
     const decoded = decodeURIComponent(parsed.pathname);
+    if (decoded.startsWith("/~/")) return `~/${decoded.slice(3)}`;
     if (/^\/[A-Za-z]:\//.test(decoded)) return decoded.slice(1);
     return decoded || null;
   } catch {

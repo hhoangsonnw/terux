@@ -36,6 +36,10 @@ describe("web artifact path and file URL helpers", () => {
     expect(winUrl).toBe("file:///C:/work/web%20build/app.html");
     expect(fileUrlToPath(winUrl)).toBe("C:/work/web build/app.html");
 
+    const tildeUrl = pathToFileUrl("~/site/demo.html");
+    expect(tildeUrl).toBe("file:///~/site/demo.html");
+    expect(fileUrlToPath(tildeUrl)).toBe("~/site/demo.html");
+
     expect(fileUrlToPath("https://example.com/a.html")).toBeNull();
   });
 });
@@ -60,7 +64,7 @@ describe("browser URL validation and input normalization", () => {
     }
   });
 
-  it("normalizes ports, localhost, and bare domains into valid URLs", () => {
+  it("normalizes ports, localhost, bare domains, local artifacts, and falls back to Google search", () => {
     const tauriOrigin = "tauri://localhost";
     expect(normalizeBrowserInput(":5173", tauriOrigin)).toBe(
       "http://localhost:5173",
@@ -80,14 +84,35 @@ describe("browser URL validation and input normalization", () => {
     expect(normalizeBrowserInput("file:///tmp/demo.html", tauriOrigin)).toBe(
       "file:///tmp/demo.html",
     );
+    expect(normalizeBrowserInput("/tmp/my report.html", tauriOrigin)).toBe(
+      "file:///tmp/my%20report.html",
+    );
+    expect(normalizeBrowserInput("~/docs/spec.pdf", tauriOrigin)).toBe(
+      "file:///~/docs/spec.pdf",
+    );
+
+    expect(normalizeBrowserInput("weather", tauriOrigin)).toBe(
+      "https://www.google.com/search?q=weather",
+    );
+    expect(
+      normalizeBrowserInput("rust tauri multiwebview & macOS", tauriOrigin),
+    ).toBe(
+      "https://www.google.com/search?q=rust%20tauri%20multiwebview%20%26%20macOS",
+    );
+    expect(normalizeBrowserInput("c++ vector vs array", tauriOrigin)).toBe(
+      "https://www.google.com/search?q=c%2B%2B%20vector%20vs%20array",
+    );
 
     expect(normalizeBrowserInput("", tauriOrigin)).toBeNull();
+    expect(normalizeBrowserInput("   ", tauriOrigin)).toBeNull();
     expect(
       normalizeBrowserInput("javascript:alert(1)", tauriOrigin),
     ).toBeNull();
     expect(
       normalizeBrowserInput("data:text/html,test", tauriOrigin),
     ).toBeNull();
-    expect(normalizeBrowserInput("not a domain", tauriOrigin)).toBeNull();
+    expect(normalizeBrowserInput("/etc/passwd", tauriOrigin)).toBeNull();
+    expect(normalizeBrowserInput("~/notes.txt", tauriOrigin)).toBeNull();
+    expect(normalizeBrowserInput("tauri.localhost", tauriOrigin)).toBeNull();
   });
 });

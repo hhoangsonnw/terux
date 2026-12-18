@@ -1,4 +1,4 @@
-import { fileUrlToPath, isWebArtifactPath } from "./artifact";
+import { fileUrlToPath, isWebArtifactPath, pathToFileUrl } from "./artifact";
 
 const RESERVED_HOSTS = new Set([
   "asset.localhost",
@@ -9,6 +9,7 @@ const RESERVED_HOSTS = new Set([
 ]);
 
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const LOCAL_PATH_RE = /^(?:\/|~\/|~\\|[A-Za-z]:[/\\])/;
 
 export type PortPreset = {
   port: number;
@@ -78,7 +79,12 @@ export function normalizeBrowserInput(
     return isAllowedBrowserUrl(trimmed, appOrigin) ? trimmed : null;
   }
 
-  const portHostMatch = /^(\[::1\]|[a-zA-Z0-9.-]+):(\d+(?:[/?#].*)?)$/.exec(
+  // Resolve local paths before search fallback so private paths are never sent to Google.
+  if (LOCAL_PATH_RE.test(trimmed)) {
+    return isWebArtifactPath(trimmed) ? pathToFileUrl(trimmed) : null;
+  }
+
+  const portHostMatch = /^(\[::1\]|[^\s:/?#]+):(\d+(?:[/?#][^\s]*)?)$/.exec(
     trimmed,
   );
   if (portHostMatch) {
@@ -109,12 +115,12 @@ export function normalizeBrowserInput(
     return isAllowedBrowserUrl(candidate, appOrigin) ? candidate : null;
   }
 
-  if (/^[\w.-]+\.[a-z]{2,}(?:[/?#]|$)/i.test(trimmed)) {
+  if (!/\s/.test(trimmed) && /^[\w.-]+\.[a-z]{2,}(?:[/?#]|$)/i.test(trimmed)) {
     const candidate = `https://${trimmed}`;
     return isAllowedBrowserUrl(candidate, appOrigin) ? candidate : null;
   }
 
-  return null;
+  return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
 }
 
 export async function probeUrl(url: string): Promise<boolean> {

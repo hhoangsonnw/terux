@@ -18,6 +18,13 @@ export const commands = {
 	browserToggleDevtools: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("browser_toggle_devtools", { tabId }, options),
 	browserClose: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_close", { tabId }, options),
 	browserState: (tabId: number, options?: InvokeOptions) => __TAURI_INVOKE<BrowserStateSnapshot_Serialize | null>("browser_state", { tabId }, options),
+	browserDetectCredentialSources: (options?: InvokeOptions) => __TAURI_INVOKE<DetectedCredentialSource[]>("browser_detect_credential_sources", undefined, options),
+	browserImportLogins: (sourceId: string, loginIds: number[], options?: InvokeOptions) => __TAURI_INVOKE<ImportCredentialsResult>("browser_import_logins", { sourceId, loginIds }, options),
+	browserImportCookies: (sourceId: string, domains: string[], options?: InvokeOptions) => __TAURI_INVOKE<ImportCredentialsResult>("browser_import_cookies", { sourceId, domains }, options),
+	browserImportCsv: (csvText: string, sourceLabel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImportCredentialsResult>("browser_import_csv", { csvText, sourceLabel }, options),
+	browserSavedLogins: (options?: InvokeOptions) => __TAURI_INVOKE<SavedBrowserLogin[]>("browser_saved_logins", undefined, options),
+	browserFillLogin: (tabId: number, loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("browser_fill_login", { tabId, loginId }, options),
+	browserDeleteLogin: (loginId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("browser_delete_login", { loginId }, options),
 };
 
 /* Types */
@@ -52,4 +59,44 @@ export type BrowserStateSnapshot_Serialize = {
 	canGoForward: boolean,
 	devtoolsOpen: boolean,
 	artifactPath: string | null,
+};
+
+export type DetectedCookieDomain = {
+	host: string,
+	cookieCount: number,
+};
+
+export type DetectedCredentialSource = {
+	sourceId: string,
+	browserName: string,
+	profileName: string,
+	family: string,
+	logins: DetectedLoginCandidate[],
+	cookieDomains: DetectedCookieDomain[],
+};
+
+export type DetectedLoginCandidate = {
+	id: number,
+	origin: string,
+	actionUrl: string,
+	username: string,
+};
+
+export type ImportCredentialsResult = {
+	importedLogins: number,
+	importedCookies: number,
+	skipped: number,
+};
+
+/**
+ *  Metadata for a login saved in Terux's browser store. Passwords live solely in
+ *  the OS keychain (via `crate::modules::secrets`) under `id`.
+ */
+export type SavedBrowserLogin = {
+	id: string,
+	origin: string,
+	actionUrl: string,
+	username: string,
+	sourceBrowser: string,
+	updatedAt: number,
 };

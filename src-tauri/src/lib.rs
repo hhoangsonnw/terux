@@ -453,6 +453,13 @@ command_group!(
         modules::browser::browser_toggle_devtools,
         modules::browser::browser_close,
         modules::browser::browser_state,
+        modules::browser::credentials::browser_detect_credential_sources,
+        modules::browser::credentials::browser_import_logins,
+        modules::browser::credentials::browser_import_cookies,
+        modules::browser::credentials::browser_import_csv,
+        modules::browser::credentials::browser_saved_logins,
+        modules::browser::credentials::browser_fill_login,
+        modules::browser::credentials::browser_delete_login,
     ]
 );
 
@@ -698,6 +705,7 @@ pub fn run() {
         .manage(modules::workspace_state::WorkspaceService::default())
         .manage(modules::projects::ProjectsState::default())
         .manage(modules::browser::BrowserState::default())
+        .manage(modules::browser::credentials::BrowserCredentialsState::default())
         .invoke_handler(move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
             if invoke.message.webview().label().starts_with("browser-") {
                 invoke

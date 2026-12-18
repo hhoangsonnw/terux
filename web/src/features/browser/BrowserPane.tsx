@@ -2,6 +2,7 @@ import {
   type BrowserBounds,
   type BrowserStateSnapshot_Serialize,
   commands as browserCommands,
+  type SavedBrowserLogin,
 } from "@/core/browserBindings";
 import type { WorkspaceEnv } from "@/core/commands";
 import { watchPreviewFile } from "@/core/watchPreviewFile";
@@ -23,13 +24,44 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  Loading,
+  lazy,
   onSettled,
   Show,
   untrack,
 } from "solid-js";
 import { BrowserAddressBar } from "./BrowserAddressBar";
 
+const BrowserCredentialsDialog = lazy(
+  () => import("./BrowserCredentialsDialog"),
+  { export: "BrowserCredentialsDialog" },
+);
+
 const BROWSER_STATE_EVENT = "terax:browser-state";
+
+function parseUrlOriginHost(rawUrl: string): {
+  origin: string | null;
+  host: string | null;
+} {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { origin: null, host: null };
+    }
+    return {
+      origin: parsed.origin,
+      host: parsed.hostname.toLowerCase().replace(/^\.+/, ""),
+    };
+  } catch {
+    return { origin: null, host: null };
+  }
+}
+
+function cookieMatchesHost(cookieDomain: string, pageHost: string): boolean {
+  const dom = cookieDomain.trim().toLowerCase().replace(/^\.+/, "");
+  if (!dom || !pageHost) return false;
+  return pageHost === dom || pageHost.endsWith(`.${dom}`);
+}
 
 function readElementBounds(element: HTMLElement | undefined): BrowserBounds {
   if (!element) return { x: 0, y: 0, width: 0, height: 0 };
@@ -63,10 +95,20 @@ export function BrowserPane(props: {
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
   const [hasWebview, setHasWebview] = createSignal(false);
+  const [credentialsOpen, setCredentialsOpen] = createSignal(false);
+  const [savedLogins, setSavedLogins] = createSignal<SavedBrowserLogin[]>([]);
 
   const liveUrl = createMemo(
     () => snapshot()?.url ?? pendingUrl() ?? props.url,
   );
+  const urlMeta = createMemo(() => parseUrlOriginHost(liveUrl()));
+  const currentOrigin = createMemo(() => urlMeta().origin);
+  const currentHost = createMemo(() => urlMeta().host);
+  const savedLoginCount = createMemo(() => {
+    const origin = currentOrigin();
+    if (!origin) return 0;
+    return savedLogins().filter((item) => item.origin === origin).length;
+  });
   const loading = createMemo(() => snapshot()?.loading ?? false);
   const canGoBack = createMemo(() => snapshot()?.canGoBack ?? false);
   const canGoForward = createMemo(() => snapshot()?.canGoForward ?? false);
@@ -76,9 +118,18 @@ export function BrowserPane(props: {
   const artifactPath = createMemo(
     () => snapshot()?.artifactPath ?? fileUrlToPath(liveUrl()),
   );
+  const effectiveOccluded = createMemo(() => occluded() || credentialsOpen());
   const nativeVisible = createMemo(
-    () => props.visible && !occluded() && hasTarget(),
+    () => props.visible && !effectiveOccluded() && hasTarget(),
   );
+
+  function refreshSavedLogins() {
+    if (!native) return;
+    void browserCommands
+      .browserSavedLogins()
+      .then((list) => setSavedLogins(list))
+      .catch(() => {});
+  }
 
   let lastSyncedUrl = "";
   let lastSyncedTitle = "";
@@ -121,7 +172,7 @@ export function BrowserPane(props: {
     }
     const generation = ++openGeneration;
     const bounds = readElementBounds(viewport);
-    const show = untrack(() => props.visible && !occluded());
+    const show = untrack(() => props.visible && !effectiveOccluded());
     const localPath = fileUrlToPath(targetUrl);
     try {
       const next = localPath
@@ -195,6 +246,12 @@ export function BrowserPane(props: {
     if (!native) return releaseSearch;
 
     let disposed = false;
+    void browserCommands
+      .browserSavedLogins()
+      .then((list) => {
+        if (!disposed) setSavedLogins(list);
+      })
+      .catch(() => {});
     let stopListener: (() => void) | undefined;
     void listen<BrowserStateSnapshot_Serialize>(
       BROWSER_STATE_EVENT,
@@ -306,6 +363,7 @@ export function BrowserPane(props: {
         devtoolsOpen={devtoolsOpen()}
         findOpen={findOpen()}
         hasTarget={hasTarget()}
+        savedLoginCount={savedLoginCount()}
         onNavigate={(nextUrl) => void openTarget(nextUrl)}
         onBack={() =>
           void browserCommands.browserBack(props.tabId).catch(() => {})
@@ -330,6 +388,7 @@ export function BrowserPane(props: {
             })
             .catch(() => {})
         }
+        onOpenCredentials={() => setCredentialsOpen(true)}
       />
       <Show when={findOpen()}>
         <div class="flex h-8 shrink-0 items-center gap-1 border-b border-border/60 bg-card/30 px-2">
@@ -424,18 +483,41 @@ export function BrowserPane(props: {
               </div>
             )}
           </Show>
-          <Show when={!error() && occluded()}>
+          <Show when={!error() && effectiveOccluded()}>
             <div class="flex h-full items-center justify-center bg-muted/20 text-xs text-muted-foreground">
               Browser hidden while overlay is open
             </div>
           </Show>
-          <Show when={!error() && !occluded() && !native}>
+          <Show when={!error() && !effectiveOccluded() && !native}>
             <div class="flex h-full items-center justify-center text-xs text-muted-foreground">
               Browser: {liveUrl()}
             </div>
           </Show>
         </Show>
       </div>
+      <Show when={credentialsOpen()}>
+        <Loading>
+          <BrowserCredentialsDialog
+            tabId={props.tabId}
+            currentOrigin={currentOrigin()}
+            preferSavedTab={savedLoginCount() > 0}
+            onClose={() => setCredentialsOpen(false)}
+            onSavedChanged={refreshSavedLogins}
+            onImported={(notice) => {
+              refreshSavedLogins();
+              const host = currentHost();
+              if (
+                notice.importedCookies > 0 &&
+                hasWebview() &&
+                host &&
+                notice.domains.some((dom) => cookieMatchesHost(dom, host))
+              ) {
+                void browserCommands.browserReload(props.tabId).catch(() => {});
+              }
+            }}
+          />
+        </Loading>
+      </Show>
     </div>
   );
 }

@@ -17,6 +17,7 @@ import {
   Cancel01Icon,
   CodeIcon,
   Globe02Icon,
+  Key01Icon,
   LinkSquare02Icon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
@@ -33,6 +34,7 @@ export function BrowserAddressBar(props: {
   devtoolsOpen: boolean;
   findOpen: boolean;
   hasTarget: boolean;
+  savedLoginCount: number;
   onNavigate(url: string): void;
   onBack(): void;
   onForward(): void;
@@ -40,6 +42,7 @@ export function BrowserAddressBar(props: {
   onStop(): void;
   onToggleFind(): void;
   onToggleDevtools(): void;
+  onOpenCredentials(): void;
 }) {
   let input!: HTMLInputElement;
   const [draft, setDraft] = createSignal(() => props.url);
@@ -64,9 +67,7 @@ export function BrowserAddressBar(props: {
     setCheckingPort(null);
     const next = normalizeBrowserInput(draft());
     if (!next) {
-      setNotice(
-        "Enter a valid http(s) URL, localhost port, or file:// artifact.",
-      );
+      setNotice("Unsupported scheme, internal host, or non-web file path.");
       return;
     }
     setNotice(null);
@@ -200,7 +201,7 @@ export function BrowserAddressBar(props: {
           <Input
             ref={input}
             value={draft()}
-            placeholder="https://example.com or http://localhost:3000"
+            placeholder="Search Google, enter a URL, or /path/to/file.html"
             aria-label="Browser address"
             spellcheck={false}
             autocomplete="off"
@@ -236,6 +237,26 @@ export function BrowserAddressBar(props: {
           ]}
         >
           <Icon icon={Search01Icon} size={14} strokeWidth={1.75} />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={props.onOpenCredentials}
+          title={
+            props.savedLoginCount > 0
+              ? `Browser credentials (${props.savedLoginCount} saved for this site)`
+              : "Browser credentials & import"
+          }
+          aria-label="Browser credentials"
+          class="relative size-7 shrink-0 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          <Icon icon={Key01Icon} size={14} strokeWidth={1.75} />
+          <Show when={props.savedLoginCount > 0}>
+            <span class="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-[9px] font-semibold leading-none text-primary-foreground">
+              {props.savedLoginCount}
+            </span>
+          </Show>
         </Button>
         <Button
           type="button"
