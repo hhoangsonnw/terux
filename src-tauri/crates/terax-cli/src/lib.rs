@@ -2361,12 +2361,15 @@ Usage:\n\
   {bin} orch task-create --title <title> --spec <text> [--deps <id,id>] [--run <run_id>] [--json]\n\
   {bin} orch task-list [--run <run_id>] [--status <status>] [--json]\n\
   {bin} orch task-update --task <task_id> --status <status> [--note <text>] [--json]\n\
-  {bin} orch worker-start (--spec <text> | --task <task_id>) [--title <title>] [--worktree <new:<name>|current>] [--project <id|name|path>] [--base <ref>] [--space <space_id>] (--agent <name> | --command <cmd>) [--run <run_id>] [--no-focus] [--wait-ready-ms <ms>] [--json]\n\
+  {bin} orch worker-start (--spec <text> | --task <task_id>) [--title <title>] [--worktree <new:<name>|current>] [--project <id|name|path>] [--base <ref>] [--space <space_id>] [--pane <pane_id>] [--retry-of <dispatch_id>] [--lease-ms <0|10000..3600000>] (--agent <name> | --command <cmd>) [--run <run_id>] [--no-focus] [--wait-ready-ms <ms>] [--json]\n\
   {bin} orch worker-list [--run <run_id>] [--json]\n\
   {bin} orch worker-show --dispatch <dispatch_id> [--json]\n\
   {bin} orch worker-read --dispatch <dispatch_id> [--lines <n>] [--json]\n\
   {bin} orch worker-stop --dispatch <dispatch_id> [--reason <text>] [--json]\n\
   {bin} orch worker-release --dispatch <dispatch_id> [--json]\n\
+  {bin} orch heartbeat [--dispatch <dispatch_id>] [--phase <text>] [--json]\n\
+  {bin} orch worker-retain --dispatch <dispatch_id> [--json]\n\
+  {bin} orch worker-abandon --dispatch <dispatch_id> [--reason <text>] [--json]\n\
   {bin} orch send --to <coordinator|dispatch_id> --type <type> --body <text> [--reply-to <message_id>] [--run <run_id>] [--json]\n\
   {bin} orch check [--wait] [--types <a,b>] [--timeout-ms <n>] [--ack <delivery_id>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]\n\
   {bin} orch ask (--body <text> | --resume <message_id>) [--timeout-ms <n>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]\n\

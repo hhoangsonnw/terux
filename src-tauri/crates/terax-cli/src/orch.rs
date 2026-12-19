@@ -8,8 +8,9 @@ use terax_control_protocol::{
     METHOD_ORCH_MESSAGE_ASK, METHOD_ORCH_MESSAGE_CHECK, METHOD_ORCH_MESSAGE_REPLY,
     METHOD_ORCH_MESSAGE_SEND, METHOD_ORCH_RUN_CLOSE, METHOD_ORCH_RUN_CREATE, METHOD_ORCH_RUN_LIST,
     METHOD_ORCH_RUN_SHOW, METHOD_ORCH_TASK_CREATE, METHOD_ORCH_TASK_LIST, METHOD_ORCH_TASK_UPDATE,
-    METHOD_ORCH_WORKER_DONE, METHOD_ORCH_WORKER_LIST, METHOD_ORCH_WORKER_READ,
-    METHOD_ORCH_WORKER_RELEASE, METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START,
+    METHOD_ORCH_WORKER_ABANDON, METHOD_ORCH_WORKER_DONE, METHOD_ORCH_WORKER_HEARTBEAT,
+    METHOD_ORCH_WORKER_LIST, METHOD_ORCH_WORKER_READ, METHOD_ORCH_WORKER_RELEASE,
+    METHOD_ORCH_WORKER_RETAIN, METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START,
     METHOD_ORCH_WORKER_STOP, PROTOCOL_VERSION,
 };
 
@@ -25,6 +26,10 @@ const DEFAULT_WAIT_READY_MS: u64 = 8_000;
 const MAX_WAIT_READY_MS: u64 = 30_000;
 const MAX_READ_LINES: u32 = 2_000;
 const MAX_WORKTREE_SLUG_LEN: usize = 120;
+const MIN_LEASE_TTL_MS: u64 = 10_000;
+const MAX_LEASE_TTL_MS: u64 = 3_600_000;
+const MAX_HEARTBEAT_PHASE_BYTES: usize = 64;
+const MAX_RETRY_ID_BYTES: usize = 128;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum OrchWaitAction {
@@ -66,6 +71,9 @@ pub(crate) fn parse_orch(mut args: Vec<OsString>) -> Result<Action, CliError> {
         "worker-release" => {
             parse_dispatch_only(args, METHOD_ORCH_WORKER_RELEASE, "worker-release", Some(15_000))
         }
+        "heartbeat" | "worker-heartbeat" => parse_worker_heartbeat(args),
+        "worker-retain" => parse_dispatch_only(args, METHOD_ORCH_WORKER_RETAIN, "worker-retain", None),
+        "worker-abandon" => parse_worker_abandon(args),
         "send" => parse_send(args),
         "check" => parse_check(args),
         "ask" => parse_ask(args),
@@ -78,7 +86,7 @@ pub(crate) fn parse_orch(mut args: Vec<OsString>) -> Result<Action, CliError> {
         other => Err(CliError::new(
             "unsupported_command",
             format!(
-                "unsupported orchestration subcommand '{other}'; expected: run-create, run-list, run-show, run-close, task-create, task-list, task-update, worker-start, worker-list, worker-show, worker-read, worker-stop, worker-release, send, check, ask, reply, worker-done, gate-create, gate-list, gate-resolve, gate-wait"
+                "unsupported orchestration subcommand '{other}'; expected: run-create, run-list, run-show, run-close, task-create, task-list, task-update, worker-start, worker-list, worker-show, worker-read, worker-stop, worker-release, heartbeat, worker-retain, worker-abandon, send, check, ask, reply, worker-done, gate-create, gate-list, gate-resolve, gate-wait"
             ),
             EXIT_USAGE,
         )),
@@ -437,6 +445,9 @@ fn parse_worker_start(args: Vec<OsString>) -> Result<Action, CliError> {
     let mut command: Option<String> = None;
     let mut focus = true;
     let mut wait_ready_ms: Option<u64> = None;
+    let mut pane_id: Option<u32> = None;
+    let mut retry_of: Option<String> = None;
+    let mut lease_ms: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -469,6 +480,30 @@ fn parse_worker_start(args: Vec<OsString>) -> Result<Action, CliError> {
                     MAX_WAIT_READY_MS,
                 )?);
             }
+            Some("--pane") => {
+                pane_id = Some(parse_u32_range_flag(&args, &mut i, "--pane", 1, u32::MAX)?);
+            }
+            Some("--retry-of") => {
+                let raw = take_flag_value(&args, &mut i, "--retry-of")?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.contains('\0') || trimmed.len() > MAX_RETRY_ID_BYTES {
+                    return Err(usage_error("--retry-of requires a valid dispatch id"));
+                }
+                retry_of = Some(trimmed.to_owned());
+            }
+            Some("--lease-ms") => {
+                let raw = take_flag_value(&args, &mut i, "--lease-ms")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value == 0 || (MIN_LEASE_TTL_MS..=MAX_LEASE_TTL_MS).contains(value))
+                    .ok_or_else(|| {
+                        usage_error(format!(
+                            "--lease-ms requires 0 or an integer between {MIN_LEASE_TTL_MS} and {MAX_LEASE_TTL_MS}"
+                        ))
+                    })?;
+                lease_ms = Some(parsed);
+            }
             Some("--help" | "-h") => return Ok(Action::Help),
             _ => return Err(reject_extra_arg("worker-start", &args[i])),
         }
@@ -499,6 +534,21 @@ fn parse_worker_start(args: Vec<OsString>) -> Result<Action, CliError> {
             "--space cannot be combined with --worktree new:<name>",
         ));
     }
+    if pane_id.is_some() && worktree_is_new {
+        return Err(usage_error(
+            "--pane cannot be combined with --worktree new:<name>",
+        ));
+    }
+    if pane_id.is_some() && (project.is_some() || base.is_some()) {
+        return Err(usage_error(
+            "--pane cannot be combined with --project or --base",
+        ));
+    }
+    if retry_of.is_some() && spec.is_some() {
+        return Err(usage_error(
+            "--retry-of requires --task <task_id> and cannot be combined with --spec",
+        ));
+    }
 
     let ready = wait_ready_ms.unwrap_or(DEFAULT_WAIT_READY_MS);
     let base_buffer = if worktree_is_new {
@@ -508,22 +558,35 @@ fn parse_worker_start(args: Vec<OsString>) -> Result<Action, CliError> {
     };
     let req_timeout = ready.saturating_add(base_buffer).min(MAX_TIMEOUT_MS);
 
+    let mut params = json!({
+        "runId": run_id,
+        "spec": spec,
+        "taskId": task_id,
+        "title": title,
+        "worktree": worktree,
+        "project": project,
+        "base": base,
+        "spaceId": space_id,
+        "agent": agent,
+        "command": command,
+        "focus": focus,
+        "waitReadyMs": wait_ready_ms,
+    });
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(pid) = pane_id {
+            obj.insert("paneId".to_owned(), json!(pid));
+        }
+        if let Some(ref retry) = retry_of {
+            obj.insert("retryOf".to_owned(), json!(retry));
+        }
+        if let Some(lease) = lease_ms {
+            obj.insert("leaseMs".to_owned(), json!(lease));
+        }
+    }
+
     Ok(Action::Request {
         method: METHOD_ORCH_WORKER_START,
-        params: json!({
-            "runId": run_id,
-            "spec": spec,
-            "taskId": task_id,
-            "title": title,
-            "worktree": worktree,
-            "project": project,
-            "base": base,
-            "spaceId": space_id,
-            "agent": agent,
-            "command": command,
-            "focus": focus,
-            "waitReadyMs": wait_ready_ms,
-        }),
+        params,
         timeout_ms: Some(req_timeout),
     })
 }
@@ -557,7 +620,12 @@ fn parse_dispatch_only(
     while i < args.len() {
         match args[i].to_str() {
             Some("--dispatch") => {
-                dispatch_id = Some(take_flag_value(&args, &mut i, "--dispatch")?);
+                let raw = take_flag_value(&args, &mut i, "--dispatch")?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.contains('\0') {
+                    return Err(usage_error("--dispatch must not be empty"));
+                }
+                dispatch_id = Some(trimmed.to_owned());
             }
             Some("--help" | "-h") => return Ok(Action::Help),
             _ => return Err(reject_extra_arg(cmd, &args[i])),
@@ -570,6 +638,87 @@ fn parse_dispatch_only(
         method,
         params: json!({ "dispatchId": dispatch_id }),
         timeout_ms,
+    })
+}
+
+fn parse_worker_heartbeat(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut dispatch_id: Option<String> = None;
+    let mut phase: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--dispatch") => {
+                let raw = take_flag_value(&args, &mut i, "--dispatch")?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.contains('\0') {
+                    return Err(usage_error("--dispatch must not be empty"));
+                }
+                dispatch_id = Some(trimmed.to_owned());
+            }
+            Some("--phase") => {
+                let raw = take_flag_value(&args, &mut i, "--phase")?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.contains('\0')
+                    || trimmed.len() > MAX_HEARTBEAT_PHASE_BYTES
+                {
+                    return Err(usage_error(format!(
+                        "--phase must be 1-{MAX_HEARTBEAT_PHASE_BYTES} bytes without NUL"
+                    )));
+                }
+                phase = Some(trimmed.to_owned());
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            _ => return Err(reject_extra_arg("heartbeat", &args[i])),
+        }
+        i += 1;
+    }
+    Ok(Action::Request {
+        method: METHOD_ORCH_WORKER_HEARTBEAT,
+        params: json!({
+            "dispatchId": dispatch_id,
+            "phase": phase,
+        }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_worker_abandon(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut dispatch_id: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--dispatch") => {
+                let raw = take_flag_value(&args, &mut i, "--dispatch")?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.contains('\0') {
+                    return Err(usage_error("--dispatch must not be empty"));
+                }
+                dispatch_id = Some(trimmed.to_owned());
+            }
+            Some("--reason") => {
+                let raw = take_flag_value(&args, &mut i, "--reason")?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.contains('\0') {
+                    return Err(usage_error("--reason must not be empty"));
+                }
+                reason = Some(trimmed.to_owned());
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            _ => return Err(reject_extra_arg("worker-abandon", &args[i])),
+        }
+        i += 1;
+    }
+    let dispatch_id = dispatch_id
+        .ok_or_else(|| usage_error("orch worker-abandon requires --dispatch <dispatch_id>"))?;
+    Ok(Action::Request {
+        method: METHOD_ORCH_WORKER_ABANDON,
+        params: json!({
+            "dispatchId": dispatch_id,
+            "reason": reason,
+        }),
+        timeout_ms: None,
     })
 }
 
@@ -1476,14 +1625,55 @@ pub(crate) fn format_orch_result(method: &str, result: &Value) -> Option<String>
         }
         METHOD_ORCH_WORKER_RELEASE => {
             let worker = &result["worker"];
-            let pane = result
-                .get("closedPaneId")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            if let Some(pane) = result.get("closedPaneId").and_then(Value::as_u64) {
+                let _ = writeln!(
+                    out,
+                    "Released worker {} (closed pane {pane}, worktree retained)",
+                    str_field(worker, "id"),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Released worker {} (pane preserved, worktree retained)",
+                    str_field(worker, "id"),
+                );
+            }
+        }
+        METHOD_ORCH_WORKER_HEARTBEAT => {
+            let dispatch = &result["dispatch"];
+            let phase = dispatch
+                .get("heartbeatPhase")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
             let _ = writeln!(
                 out,
-                "Released worker {} (closed pane {pane}, worktree retained)",
+                "Heartbeat {} [{}]  phase={phase}",
+                str_field(dispatch, "id"),
+                str_field(dispatch, "status"),
+            );
+        }
+        METHOD_ORCH_WORKER_RETAIN => {
+            let worker = &result["worker"];
+            let _ = writeln!(
+                out,
+                "Retained worker {} (dispatch={})",
                 str_field(worker, "id"),
+                str_field(worker, "dispatchId"),
+            );
+        }
+        METHOD_ORCH_WORKER_ABANDON => {
+            let worker = &result["worker"];
+            let dispatch = &result["dispatch"];
+            let task = &result["task"];
+            let _ = writeln!(
+                out,
+                "Abandoned worker {} (dispatch={} [{}], task={} [{}], terminal retained)",
+                str_field(worker, "id"),
+                str_field(dispatch, "id"),
+                str_field(dispatch, "status"),
+                str_field(task, "id"),
+                str_field(task, "status"),
             );
         }
         METHOD_ORCH_MESSAGE_SEND | METHOD_ORCH_MESSAGE_REPLY => {

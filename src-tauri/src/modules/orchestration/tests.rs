@@ -11,8 +11,9 @@ use terax_control_protocol::{
     METHOD_ORCH_GATE_WAIT, METHOD_ORCH_MESSAGE_ASK, METHOD_ORCH_MESSAGE_CHECK,
     METHOD_ORCH_MESSAGE_REPLY, METHOD_ORCH_MESSAGE_SEND, METHOD_ORCH_RUN_CLOSE,
     METHOD_ORCH_RUN_CREATE, METHOD_ORCH_RUN_LIST, METHOD_ORCH_RUN_SHOW, METHOD_ORCH_TASK_CREATE,
-    METHOD_ORCH_TASK_LIST, METHOD_ORCH_TASK_UPDATE, METHOD_ORCH_WORKER_DONE,
-    METHOD_ORCH_WORKER_LIST, METHOD_ORCH_WORKER_READ, METHOD_ORCH_WORKER_RELEASE,
+    METHOD_ORCH_TASK_LIST, METHOD_ORCH_TASK_UPDATE, METHOD_ORCH_WORKER_ABANDON,
+    METHOD_ORCH_WORKER_DONE, METHOD_ORCH_WORKER_HEARTBEAT, METHOD_ORCH_WORKER_LIST,
+    METHOD_ORCH_WORKER_READ, METHOD_ORCH_WORKER_RELEASE, METHOD_ORCH_WORKER_RETAIN,
     METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START, METHOD_ORCH_WORKER_STOP,
 };
 use terax_orchestration::{
@@ -21,12 +22,17 @@ use terax_orchestration::{
 };
 use terax_state::agents::reducer::AgentState;
 
-use super::handlers::dispatch_core;
+use super::handlers::{dispatch_core, dispatch_core_with_host, dispatch_core_with_host_at};
 use super::launcher::{
     MAX_INLINE_PREAMBLE_BYTES, PreambleContext, build_launch_plan, classify_liveness,
     posix_single_quote,
 };
-use super::worker_ops::{PaneProbe, SpacePlacement, TerminalSpawned, WorkerHost, dispatch_worker};
+use super::worker_ops::{
+    PaneProbe, SpacePlacement, TerminalSpawned, WorkerHost, dispatch_worker,
+    dispatch_worker_with_events, dispatch_worker_with_events_at, is_active_agent_state,
+    should_auto_renew_lease, sweep_leases_at,
+};
+use super::{run_lease_sweeper_loop, run_lease_sweeper_loop_with_recheck};
 
 #[test]
 fn handler_run_task_and_default_run_resolution_flow() {
@@ -4152,5 +4158,1932 @@ fn collect_worker_nodes_deduplicates_reused_panes() {
     assert_eq!(nodes[4].status, "failed");
     assert_eq!(nodes[4].agent, "gemini");
     assert_eq!(nodes[4].updated_at_ms, settled_54b_ms);
+}
+
+#[test]
+fn handler_worker_heartbeat_retain_abandon_and_fencing_flow() {
+    use super::launcher::render_preamble;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("hb_ret_ab.sqlite3")).unwrap();
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    let (r, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Heartbeat & Abandon" }),
+        Some(10),
+    )
+    .unwrap();
+    let run_id = r["run"]["id"].as_str().unwrap().to_owned();
+
+    // Start leased W1 on pane 20 with minimum valid TTL 10_000 ms.
+    let (w1, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Primary worker", "command": "echo W1", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let t1_id = w1["task"]["id"].as_str().unwrap().to_owned();
+    let dsp1_id = w1["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane1 = w1["paneId"].as_u64().unwrap() as u32;
+    let init_exp = w1["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    let init_created = w1["dispatch"]["createdAtMs"].as_i64().unwrap();
+    assert!(init_exp >= init_created + 10_000);
+
+    // Preamble includes Rule 6 heartbeat command targeting this dispatch.
+    let rendered = render_preamble(
+        &PreambleContext {
+            run_id: &run_id,
+            task_id: &t1_id,
+            dispatch_id: &dsp1_id,
+            parent_pane_id: Some(10),
+            task_title: "Primary worker",
+            task_spec: "Spec",
+            decision_gates: &[],
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        rendered
+            .inline_prompt
+            .contains(&format!("terux orch heartbeat --dispatch {dsp1_id} --phase"))
+    );
+
+    // Inferred active worker heartbeat updates phase and returns changed = None (no UI churn).
+    std::thread::sleep(Duration::from_millis(2));
+    let (hb1, hb1_changed) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_HEARTBEAT,
+        json!({ "phase": "compiling" }),
+        Some(pane1),
+    )
+    .unwrap();
+    assert_eq!(hb1_changed, None);
+    assert_eq!(hb1["dispatch"]["id"], dsp1_id);
+    assert_eq!(hb1["dispatch"]["heartbeatPhase"], "compiling");
+    assert!(hb1["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap() >= init_exp);
+
+    // Explicit heartbeat omitting phase preserves existing heartbeatPhase.
+    let (hb2, hb2_changed) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_HEARTBEAT,
+        json!({ "dispatchId": dsp1_id }),
+        Some(pane1),
+    )
+    .unwrap();
+    assert_eq!(hb2_changed, None);
+    assert_eq!(hb2["dispatch"]["heartbeatPhase"], "compiling");
+
+    // Coordinator pane without active worker calling heartbeat without dispatchId -> wrong_terminal.
+    assert_eq!(
+        dispatch_worker(&hub, &host, METHOD_ORCH_WORKER_HEARTBEAT, Value::Null, Some(10))
+            .unwrap_err()
+            .code(),
+        "wrong_terminal"
+    );
+    // Blank dispatchId -> invalid_params; mismatched pane -> wrong_terminal.
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_HEARTBEAT,
+            json!({ "dispatchId": "   " }),
+            Some(pane1)
+        )
+        .unwrap_err()
+        .code(),
+        "invalid_params"
+    );
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_HEARTBEAT,
+            json!({ "dispatchId": dsp1_id }),
+            Some(999)
+        )
+        .unwrap_err()
+        .code(),
+        "wrong_terminal"
+    );
+
+    // Active W1 spawns unleased child C1 and unleased child C2.
+    let (c1, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Child 1", "command": "echo C1", "leaseMs": 0 }),
+        Some(pane1),
+    )
+    .unwrap();
+    let c1_task_id = c1["task"]["id"].as_str().unwrap().to_owned();
+    let c1_dsp_id = c1["dispatch"]["id"].as_str().unwrap().to_owned();
+    let c1_pane = c1["paneId"].as_u64().unwrap() as u32;
+    assert!(c1["dispatch"]["leaseExpiresAtMs"].is_null());
+
+    let (hb_unleased, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_HEARTBEAT,
+        json!({ "phase": "unleased step" }),
+        Some(c1_pane),
+    )
+    .unwrap();
+    assert!(hb_unleased["dispatch"]["lastHeartbeatAtMs"].is_i64());
+    assert!(hb_unleased["dispatch"]["leaseExpiresAtMs"].is_null());
+    assert_eq!(hb_unleased["dispatch"]["heartbeatPhase"], "unleased step");
+
+    // Unauthorized sibling/unrelated pane cannot retain or abandon W1.
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_RETAIN,
+            json!({ "dispatchId": dsp1_id }),
+            Some(c1_pane)
+        )
+        .unwrap_err()
+        .code(),
+        "wrong_terminal"
+    );
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_ABANDON,
+            json!({ "dispatchId": dsp1_id }),
+            Some(c1_pane)
+        )
+        .unwrap_err()
+        .code(),
+        "wrong_terminal"
+    );
+
+    // Coordinator retains W1 -> emits event once; repeat retain is idempotent with changed = None.
+    let (ret1, ret1_changed) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RETAIN,
+        json!({ "dispatchId": dsp1_id }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(ret1["retained"], true);
+    assert_eq!(ret1["worker"]["retained"], true);
+    assert_eq!(ret1_changed.as_deref(), Some(run_id.as_str()));
+
+    let (ret2, ret2_changed) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RETAIN,
+        json!({ "dispatchId": dsp1_id }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(ret2["retained"], true);
+    assert_eq!(ret2_changed, None);
+
+    // Active parent W1 can retain its own child C1 cleanly.
+    let (c1_ret, c1_ret_changed) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RETAIN,
+        json!({ "dispatchId": c1_dsp_id }),
+        Some(pane1),
+    )
+    .unwrap();
+    assert_eq!(c1_ret["retained"], true);
+    assert_eq!(c1_ret_changed.as_deref(), Some(run_id.as_str()));
+
+    // Spawn C2 under W1 and abandon C2 from active parent W1.
+    let (c2, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Child 2", "command": "echo C2" }),
+        Some(pane1),
+    )
+    .unwrap();
+    let c2_dsp_id = c2["dispatch"]["id"].as_str().unwrap().to_owned();
+    let (c2_ab, c2_ab_changed) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_ABANDON,
+        json!({ "dispatchId": c2_dsp_id, "reason": "parent stopped waiting" }),
+        Some(pane1),
+    )
+    .unwrap();
+    assert_eq!(c2_ab["abandoned"], true);
+    assert_eq!(c2_ab["dispatch"]["status"], "stopped");
+    assert_eq!(c2_ab["dispatch"]["summary"], "parent stopped waiting");
+    assert_eq!(c2_ab["dispatch"]["failureReason"], "abandoned");
+    assert_eq!(c2_ab["worker"]["retained"], true);
+    assert_eq!(c2_ab["worker"]["terminalState"], "live");
+    assert_eq!(c2_ab_changed.as_deref(), Some(run_id.as_str()));
+
+    // Unbound caller_pane_id=None without dispatchId on heartbeat returns wrong_terminal (not invalid_params).
+    assert_eq!(
+        dispatch_worker(&hub, &host, METHOD_ORCH_WORKER_HEARTBEAT, Value::Null, None)
+            .unwrap_err()
+            .code(),
+        "wrong_terminal"
+    );
+
+    // Settle C1 and verify heartbeat refuses settled dispatch.
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": c1_task_id, "dispatchId": c1_dsp_id, "outcome": "succeeded", "summary": "done" }),
+        Some(c1_pane),
+    )
+    .unwrap();
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_HEARTBEAT,
+            json!({ "dispatchId": c1_dsp_id }),
+            Some(c1_pane)
+        )
+        .unwrap_err()
+        .code(),
+        "already_settled"
+    );
+
+    // Coordinator abandons W1: zero PTY stop/close actions, worker retained, task Failed, zombie W1 fenced.
+    let (ab1, ab1_changed) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_ABANDON,
+        json!({ "dispatchId": dsp1_id, "reason": "stuck on prompt" }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(ab1["abandoned"], true);
+    assert_eq!(ab1["dispatch"]["status"], "stopped");
+    assert_eq!(ab1["dispatch"]["summary"], "stuck on prompt");
+    assert_eq!(ab1["dispatch"]["failureReason"], "abandoned");
+    assert_eq!(ab1["task"]["status"], "failed");
+    assert_eq!(ab1["worker"]["retained"], true);
+    assert_eq!(ab1["worker"]["terminalState"], "live");
+    assert!(ab1["worker"]["abandonedAtMs"].is_i64());
+    assert_eq!(ab1_changed.as_deref(), Some(run_id.as_str()));
+    assert!(host.stopped_panes.lock().unwrap().is_empty());
+    assert!(host.closed_panes.lock().unwrap().is_empty());
+
+    // Abandoned zombie W1 (pane1) gets consumer_fenced on heartbeat AND cannot stop/release its former child C1!
+    for params in [Value::Null, json!({ "dispatchId": dsp1_id })] {
+        assert_eq!(
+            dispatch_worker(
+                &hub,
+                &host,
+                METHOD_ORCH_WORKER_HEARTBEAT,
+                params,
+                Some(pane1)
+            )
+            .unwrap_err()
+            .code(),
+            "consumer_fenced"
+        );
+    }
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_RELEASE,
+            json!({ "dispatchId": c1_dsp_id }),
+            Some(pane1)
+        )
+        .unwrap_err()
+        .code(),
+        "consumer_fenced"
+    );
+    // Coordinator still retains authority to release settled C1.
+    let (rel_c1, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": c1_dsp_id }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(rel_c1["released"], true);
+    assert_eq!(rel_c1["paneClosed"], true);
+
+    // Retry circuit-breaker after abandon: check 128/129-byte retryOf boundary first, then attempts 2 & 3 succeed, attempt 4 hits retry_limit_exceeded.
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_START,
+            json!({ "taskId": t1_id, "retryOf": "   ", "command": "echo R" }),
+            Some(10)
+        )
+        .unwrap_err()
+        .code(),
+        "invalid_params"
+    );
+    let retry_129 = "r".repeat(129);
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_START,
+            json!({ "taskId": t1_id, "retryOf": retry_129, "command": "echo R" }),
+            Some(10)
+        )
+        .unwrap_err()
+        .code(),
+        "invalid_params"
+    );
+    let retry_128 = "r".repeat(128);
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_START,
+            json!({ "taskId": t1_id, "retryOf": retry_128, "command": "echo R" }),
+            Some(10)
+        )
+        .unwrap_err()
+        .code(),
+        "dispatch_not_found"
+    );
+    let (retry2, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "taskId": t1_id, "retryOf": dsp1_id, "command": "echo W1_A2" }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(retry2["dispatch"]["attempt"], 2);
+    let dsp2_id = retry2["dispatch"]["id"].as_str().unwrap().to_owned();
+    let ab2 = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_ABANDON,
+        json!({ "dispatchId": dsp2_id }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(ab2.0["dispatch"]["summary"], "worker abandoned");
+
+    let (retry3, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "taskId": t1_id, "command": "echo W1_A3" }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(retry3["dispatch"]["attempt"], 3);
+    assert_eq!(retry3["dispatch"]["retryOfDispatchId"], dsp2_id);
+    let dsp3_id = retry3["dispatch"]["id"].as_str().unwrap().to_owned();
+    dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_ABANDON,
+        json!({ "dispatchId": dsp3_id }),
+        Some(10),
+    )
+    .unwrap();
+
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_START,
+            json!({ "taskId": t1_id, "command": "echo W1_A4" }),
+            Some(10)
+        )
+        .unwrap_err()
+        .code(),
+        "retry_limit_exceeded"
+    );
+
+    // DEFECT-01 regression A: finished parent worker pane reused by unrelated W2 loses authority over parent's child.
+    let (w_fin, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Fin parent", "command": "echo WP_FIN" }),
+        Some(10),
+    )
+    .unwrap();
+    let wp_fin_task = w_fin["task"]["id"].as_str().unwrap().to_owned();
+    let wp_fin_dsp = w_fin["dispatch"]["id"].as_str().unwrap().to_owned();
+    let wp_fin_pane = w_fin["paneId"].as_u64().unwrap() as u32;
+    let (c_orph, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Child of finished parent", "command": "echo C_ORPH" }),
+        Some(wp_fin_pane),
+    )
+    .unwrap();
+    let c_orph_dsp = c_orph["dispatch"]["id"].as_str().unwrap().to_owned();
+    let (c_orph_done, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Settled child of finished parent", "command": "echo C_ORPH_D" }),
+        Some(wp_fin_pane),
+    )
+    .unwrap();
+    let c_orph_done_t = c_orph_done["task"]["id"].as_str().unwrap().to_owned();
+    let c_orph_done_dsp = c_orph_done["dispatch"]["id"].as_str().unwrap().to_owned();
+    let c_orph_done_pane = c_orph_done["paneId"].as_u64().unwrap() as u32;
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": c_orph_done_t, "dispatchId": c_orph_done_dsp, "outcome": "succeeded", "summary": "done" }),
+        Some(c_orph_done_pane),
+    )
+    .unwrap();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": wp_fin_task, "dispatchId": wp_fin_dsp, "outcome": "succeeded", "summary": "parent done" }),
+        Some(wp_fin_pane),
+    )
+    .unwrap();
+    host.set_pane_probe(
+        wp_fin_pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(810),
+            agent_state: Some(AgentState::Exited),
+            agent_name: None,
+            last_output_ms_ago: Some(100),
+        },
+    );
+    let (w2_reused, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Unrelated W2 on pane", "paneId": wp_fin_pane, "command": "echo W2" }),
+        Some(10),
+    )
+    .unwrap();
+    let w2_task = w2_reused["task"]["id"].as_str().unwrap().to_owned();
+    let w2_dsp = w2_reused["dispatch"]["id"].as_str().unwrap().to_owned();
+    // While unrelated W2 is active on wp_fin_pane -> wrong_terminal across stop/retain/abandon/release.
+    for (method, target_dsp) in [
+        (METHOD_ORCH_WORKER_STOP, c_orph_dsp.as_str()),
+        (METHOD_ORCH_WORKER_RETAIN, c_orph_dsp.as_str()),
+        (METHOD_ORCH_WORKER_ABANDON, c_orph_dsp.as_str()),
+        (METHOD_ORCH_WORKER_RELEASE, c_orph_done_dsp.as_str()),
+    ] {
+        assert_eq!(
+            dispatch_worker(
+                &hub,
+                &host,
+                method,
+                json!({ "dispatchId": target_dsp }),
+                Some(wp_fin_pane)
+            )
+            .unwrap_err()
+            .code(),
+            "wrong_terminal",
+            "active unrelated occupant must not touch old child via {method}"
+        );
+    }
+    // After W2 settles, old parent_dispatch_id is fenced -> consumer_fenced on wp_fin_pane!
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": w2_task, "dispatchId": w2_dsp, "outcome": "succeeded", "summary": "w2 done" }),
+        Some(wp_fin_pane),
+    )
+    .unwrap();
+    for (method, target_dsp) in [
+        (METHOD_ORCH_WORKER_STOP, c_orph_dsp.as_str()),
+        (METHOD_ORCH_WORKER_RETAIN, c_orph_dsp.as_str()),
+        (METHOD_ORCH_WORKER_ABANDON, c_orph_dsp.as_str()),
+        (METHOD_ORCH_WORKER_RELEASE, c_orph_done_dsp.as_str()),
+    ] {
+        assert_eq!(
+            dispatch_worker(
+                &hub,
+                &host,
+                method,
+                json!({ "dispatchId": target_dsp }),
+                Some(wp_fin_pane)
+            )
+            .unwrap_err()
+            .code(),
+            "consumer_fenced",
+            "superseded parent must be consumer_fenced on {method}"
+        );
+    }
+
+    // DEFECT-01 regression B: abandoned + released user pane reused by W3 never restores old zombie parent's authority.
+    host.register_user_pane(
+        80,
+        "sp-u80",
+        "/tmp/u80",
+        false,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(880),
+            agent_state: Some(AgentState::Exited),
+            agent_name: None,
+            last_output_ms_ago: Some(100),
+        },
+    );
+    let (w_user_ab, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "User pane worker", "paneId": 80, "command": "echo U80" }),
+        Some(10),
+    )
+    .unwrap();
+    let w_uab_dsp = w_user_ab["dispatch"]["id"].as_str().unwrap().to_owned();
+    let (c_uab, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Child on user pane parent", "command": "echo CU80" }),
+        Some(80),
+    )
+    .unwrap();
+    let c_uab_dsp = c_uab["dispatch"]["id"].as_str().unwrap().to_owned();
+    dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_ABANDON,
+        json!({ "dispatchId": w_uab_dsp, "reason": "hung" }),
+        Some(10),
+    )
+    .unwrap();
+    let (rel_u80, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": w_uab_dsp }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(rel_u80["paneClosed"], false);
+    let (w3_u80, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Reuse user pane 80", "paneId": 80, "command": "echo W3" }),
+        Some(10),
+    )
+    .unwrap();
+    let w3_task = w3_u80["task"]["id"].as_str().unwrap().to_owned();
+    let w3_dsp = w3_u80["dispatch"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_STOP,
+            json!({ "dispatchId": c_uab_dsp }),
+            Some(80)
+        )
+        .unwrap_err()
+        .code(),
+        "wrong_terminal"
+    );
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": w3_task, "dispatchId": w3_dsp, "outcome": "succeeded", "summary": "w3 done" }),
+        Some(80),
+    )
+    .unwrap();
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_ABANDON,
+            json!({ "dispatchId": c_uab_dsp }),
+            Some(80)
+        )
+        .unwrap_err()
+        .code(),
+        "consumer_fenced"
+    );
+
+    // DEFECT-01 regression C: unbound coordinator run (coordinator_pane_id = None) still refuses active worker touching root dispatch.
+    let (r_unbound, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Unbound coord" }),
+        None,
+    )
+    .unwrap();
+    let u_run_id = r_unbound["run"]["id"].as_str().unwrap().to_owned();
+    host.register_user_pane(
+        82,
+        "sp-u82",
+        "/tmp/u82",
+        false,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(882),
+            agent_state: Some(AgentState::Exited),
+            agent_name: None,
+            last_output_ms_ago: Some(100),
+        },
+    );
+    let (w_root_u, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": u_run_id, "spec": "Root worker", "command": "echo RU" }),
+        Some(82),
+    )
+    .unwrap();
+    let w_root_u_dsp = w_root_u["dispatch"]["id"].as_str().unwrap().to_owned();
+    let (w_other_u, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": u_run_id, "paneId": 82, "spec": "Active pane 82 worker", "command": "echo OU" }),
+        None,
+    )
+    .unwrap();
+    assert_ne!(w_other_u["dispatch"]["id"], w_root_u_dsp);
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_STOP,
+            json!({ "dispatchId": w_root_u_dsp }),
+            Some(82)
+        )
+        .unwrap_err()
+        .code(),
+        "wrong_terminal"
+    );
+
+    // Group 5a regression: normally settled unfenced parent (never reused/abandoned) retains authority to release its settled child.
+    let (w_ok_p, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Settled parent", "command": "echo OK_P" }),
+        Some(10),
+    )
+    .unwrap();
+    let ok_p_task = w_ok_p["task"]["id"].as_str().unwrap().to_owned();
+    let ok_p_dsp = w_ok_p["dispatch"]["id"].as_str().unwrap().to_owned();
+    let ok_p_pane = w_ok_p["paneId"].as_u64().unwrap() as u32;
+    let (c_ok_p, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Child of settled parent", "command": "echo OK_C" }),
+        Some(ok_p_pane),
+    )
+    .unwrap();
+    let c_ok_task = c_ok_p["task"]["id"].as_str().unwrap().to_owned();
+    let c_ok_dsp = c_ok_p["dispatch"]["id"].as_str().unwrap().to_owned();
+    let c_ok_pane = c_ok_p["paneId"].as_u64().unwrap() as u32;
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": c_ok_task, "dispatchId": c_ok_dsp, "outcome": "succeeded", "summary": "child done" }),
+        Some(c_ok_pane),
+    )
+    .unwrap();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": ok_p_task, "dispatchId": ok_p_dsp, "outcome": "succeeded", "summary": "parent done" }),
+        Some(ok_p_pane),
+    )
+    .unwrap();
+    let (rel_by_settled_p, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": c_ok_dsp }),
+        Some(ok_p_pane),
+    )
+    .unwrap();
+    assert_eq!(rel_by_settled_p["released"], true);
+    assert_eq!(rel_by_settled_p["paneClosed"], true);
+}
+
+#[test]
+fn lease_sweeper_two_tier_policy_boundaries_and_sync_hooks() {
+    use super::worker_ops::LEASE_SWEEP_INTERVAL_MS;
+
+    assert_eq!(LEASE_SWEEP_INTERVAL_MS, 15_000);
+    for st in [
+        AgentState::Working,
+        AgentState::Starting,
+        AgentState::NeedsInput,
+        AgentState::NeedsApproval,
+    ] {
+        assert!(is_active_agent_state(Some(st)));
+        assert!(should_auto_renew_lease(
+            &PaneProbe {
+                pty_alive: true,
+                pty_id: Some(1),
+                agent_state: Some(st),
+                agent_name: Some("claude".into()),
+                last_output_ms_ago: Some(999_999),
+            },
+            10_000,
+            0
+        ));
+    }
+    for st in [AgentState::Idle, AgentState::Done, AgentState::Exited, AgentState::Error] {
+        assert!(!is_active_agent_state(Some(st)));
+    }
+    assert!(!is_active_agent_state(None));
+    // Dead PTY or lease_ttl_ms == 0 never auto-renews even if AgentState::Working.
+    assert!(!should_auto_renew_lease(
+        &PaneProbe {
+            pty_alive: false,
+            pty_id: Some(1),
+            agent_state: Some(AgentState::Working),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(0),
+        },
+        10_000,
+        0
+    ));
+    assert!(!should_auto_renew_lease(
+        &PaneProbe {
+            pty_alive: true,
+            pty_id: Some(1),
+            agent_state: Some(AgentState::Working),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(0),
+        },
+        0,
+        0
+    ));
+    // Recent-output boundary: ago + remaining_ms < ttl (true) vs == ttl (false), None (false).
+    assert!(should_auto_renew_lease(
+        &PaneProbe {
+            pty_alive: true,
+            pty_id: Some(1),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: Some(9_999),
+        },
+        10_000,
+        0
+    ));
+    assert!(!should_auto_renew_lease(
+        &PaneProbe {
+            pty_alive: true,
+            pty_id: Some(1),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: Some(10_000),
+        },
+        10_000,
+        0
+    ));
+    assert!(!should_auto_renew_lease(
+        &PaneProbe {
+            pty_alive: true,
+            pty_id: Some(1),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: Some(5_000),
+        },
+        10_000,
+        5_000
+    ));
+    assert!(should_auto_renew_lease(
+        &PaneProbe {
+            pty_alive: true,
+            pty_id: Some(1),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: Some(4_999),
+        },
+        10_000,
+        5_000
+    ));
+    assert!(!should_auto_renew_lease(
+        &PaneProbe {
+            pty_alive: true,
+            pty_id: Some(1),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: None,
+        },
+        10_000,
+        0
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("sweep.sqlite3")).unwrap();
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    let (r, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Lease Sweep" }),
+        Some(10),
+    )
+    .unwrap();
+    let run_id = r["run"]["id"].as_str().unwrap().to_owned();
+
+    let (wa, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Worker A", "command": "echo A", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp_a = wa["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane_a = wa["paneId"].as_u64().unwrap() as u32;
+    let exp_a = wa["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+
+    let mut fresh_events = Vec::new();
+    let fresh_list = dispatch_worker_with_events(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_LIST,
+        json!({ "runId": run_id }),
+        Some(10),
+        |rid| fresh_events.push(rid.to_owned()),
+    )
+    .unwrap();
+    assert!(fresh_events.is_empty());
+    assert_eq!(fresh_list["workers"].as_array().unwrap().len(), 1);
+
+    // Before near_due_window (ttl=10_000 -> window=5_000): 0 mutations.
+    host.set_pane_probe(
+        pane_a,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(100),
+            agent_state: Some(AgentState::Working),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(50_000),
+        },
+    );
+    assert!(sweep_leases_at(&hub, &host, exp_a - 5_001).unwrap().is_empty());
+    assert_eq!(
+        hub.read(|s| s.dispatch_get(&dsp_a)).unwrap().lease_expires_at_ms,
+        Some(exp_a)
+    );
+
+    // Near-due + Working (even with old output) -> Tier 1 proactive renew!
+    let near_t = exp_a - 5_000;
+    assert!(sweep_leases_at(&hub, &host, near_t).unwrap().is_empty());
+    let renewed_a = hub.read(|s| s.dispatch_get(&dsp_a)).unwrap();
+    assert_eq!(renewed_a.last_heartbeat_at_ms, Some(near_t));
+    let exp_a_2 = renewed_a.lease_expires_at_ms.unwrap();
+    assert_eq!(exp_a_2, near_t + 10_000);
+
+    // Near-due (exp_a_2 - 1) + dead PTY -> neither renews nor expires early!
+    host.set_pane_probe(
+        pane_a,
+        PaneProbe {
+            pty_alive: false,
+            pty_id: Some(100),
+            agent_state: Some(AgentState::Working),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(0),
+        },
+    );
+    assert!(sweep_leases_at(&hub, &host, exp_a_2 - 1).unwrap().is_empty());
+    let still_active = hub.read(|s| s.dispatch_get(&dsp_a)).unwrap();
+    assert_eq!(still_active.status, DispatchStatus::Active);
+    assert_eq!(still_active.lease_expires_at_ms, Some(exp_a_2));
+
+    // Overdue + dead PTY (even with AgentState::Working) -> Tier 2 expires & escalates cleanly.
+    let expired = sweep_leases_at(&hub, &host, exp_a_2).unwrap();
+    assert_eq!(expired, vec![run_id.clone()]);
+    let settled_a = hub.read(|s| s.dispatch_get(&dsp_a)).unwrap();
+    assert_eq!(settled_a.status, DispatchStatus::Stopped);
+    assert_eq!(settled_a.failure_reason.as_deref(), Some("lease_expired"));
+    let worker_a = hub.read(|s| s.worker_get_by_dispatch(&dsp_a)).unwrap();
+    assert!(worker_a.retained);
+    assert_eq!(worker_a.abandoned_at_ms, Some(exp_a_2));
+    assert!(host.stopped_panes.lock().unwrap().is_empty());
+    assert!(host.closed_panes.lock().unwrap().is_empty());
+
+    // Coordinator receives System escalation via message.check and can inspect via worker.list.
+    let check_res = dispatch_core_with_host(
+        &hub,
+        &host,
+        METHOD_ORCH_MESSAGE_CHECK,
+        json!({ "runId": run_id }),
+        Some(10),
+        |_| {},
+    )
+    .unwrap();
+    let msgs = check_res["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["msgType"], "escalation");
+    assert_eq!(msgs[0]["metadata"]["event"], "lease_expired");
+    assert_eq!(msgs[0]["metadata"]["dispatchId"], dsp_a);
+    let ack_id = check_res["deliveryId"].as_str().unwrap().to_owned();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_MESSAGE_CHECK,
+        json!({ "runId": run_id, "ack": ack_id }),
+        Some(10),
+    )
+    .unwrap();
+
+    // Synchronous hooks on dispatch_core_with_host_at & dispatch_worker_with_events_at:
+    // Start W_B (stale Idle -> expires on worker.show) and W_C (overdue -> worker's own message.check STILL emits on_changed despite ConsumerFenced!).
+    let (wb, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Worker B", "command": "echo B", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp_b = wb["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane_b = wb["paneId"].as_u64().unwrap() as u32;
+    let exp_b = wb["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    host.set_pane_probe(
+        pane_b,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(101),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(10_000),
+        },
+    );
+    let mut emitted_b = Vec::new();
+    let show_b = dispatch_worker_with_events_at(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_SHOW,
+        json!({ "dispatchId": dsp_b }),
+        Some(10),
+        exp_b,
+        |rid| emitted_b.push(rid.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(emitted_b, vec![run_id.clone()]);
+    assert_eq!(show_b["dispatch"]["status"], "stopped");
+    assert_eq!(show_b["dispatch"]["failureReason"], "lease_expired");
+    assert_eq!(show_b["task"]["status"], "failed");
+
+    // W_C expires via worker's own overdue message.check -> emits on_changed BEFORE returning consumer_fenced.
+    let (wc, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Worker C", "command": "echo C", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let pane_c = wc["paneId"].as_u64().unwrap() as u32;
+    let exp_c = wc["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    host.set_pane_probe(
+        pane_c,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(102),
+            agent_state: Some(AgentState::Done),
+            agent_name: Some("codex".into()),
+            last_output_ms_ago: Some(20_000),
+        },
+    );
+    let mut emitted_c = Vec::new();
+    let err_c = dispatch_core_with_host_at(
+        &hub,
+        &host,
+        METHOD_ORCH_MESSAGE_CHECK,
+        json!({}),
+        Some(pane_c),
+        exp_c,
+        |rid| emitted_c.push(rid.to_owned()),
+    )
+    .unwrap_err();
+    assert_eq!(err_c.code(), "consumer_fenced");
+    assert_eq!(emitted_c, vec![run_id.clone()]);
+
+    // Coordinator run.show confirms both escalations and settled dispatches synchronously.
+    let (wd, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Worker D", "command": "echo D", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp_d = wd["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane_d = wd["paneId"].as_u64().unwrap() as u32;
+    let exp_d = wd["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    host.set_pane_probe(
+        pane_d,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(103),
+            agent_state: Some(AgentState::Error),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(10_000),
+        },
+    );
+    let mut emitted_d = Vec::new();
+    let show_run = dispatch_core_with_host_at(
+        &hub,
+        &host,
+        METHOD_ORCH_RUN_SHOW,
+        json!({ "runId": run_id }),
+        Some(10),
+        exp_d,
+        |rid| emitted_d.push(rid.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(emitted_d, vec![run_id]);
+    let dsp_d_row = show_run["dispatches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == dsp_d)
+        .unwrap();
+    assert_eq!(dsp_d_row["status"], "stopped");
+    assert_eq!(dsp_d_row["failureReason"], "lease_expired");
+
+    // GAP-01.2: mixed-TTL non-early-break test (D_short sorts ahead of D_long by expires_at, only D_long is near-due).
+    let (d_short_res, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Short TTL", "command": "echo DS", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let (d_long_res, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Long TTL", "command": "echo DL", "leaseMs": 60_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp_short = d_short_res["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane_short = d_short_res["paneId"].as_u64().unwrap() as u32;
+    let dsp_long = d_long_res["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane_long = d_long_res["paneId"].as_u64().unwrap() as u32;
+    let base_exp_long = d_long_res["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    // Push D_short expiry to (base_exp_long - 8_000) so exp_short < exp_long while remaining (8_000ms) > 5_000ms near_due window.
+    let renew_short_at = base_exp_long - 18_000;
+    hub.renew_dispatch_lease(&dsp_short, renew_short_at).unwrap();
+    let mixed_now = base_exp_long - 14_000; // Inside D_long 15_000ms window, BEFORE D_short 5_000ms window!
+    host.set_pane_probe(
+        pane_short,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(210),
+            agent_state: Some(AgentState::Idle),
+            agent_name: None,
+            last_output_ms_ago: Some(50_000),
+        },
+    );
+    host.set_pane_probe(
+        pane_long,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(211),
+            agent_state: Some(AgentState::Working),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(50_000),
+        },
+    );
+    assert!(sweep_leases_at(&hub, &host, mixed_now).unwrap().is_empty());
+    let short_after = hub.read(|s| s.dispatch_get(&dsp_short)).unwrap();
+    let long_after = hub.read(|s| s.dispatch_get(&dsp_long)).unwrap();
+    assert_eq!(short_after.lease_expires_at_ms, Some(renew_short_at + 10_000));
+    assert_eq!(long_after.last_heartbeat_at_ms, Some(mixed_now));
+    assert_eq!(long_after.lease_expires_at_ms, Some(mixed_now + 60_000));
+
+    // Cleanly finish D_short and D_long before testing lock-free probe_pane + workerless overdue dispatch.
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": d_short_res["task"]["id"], "dispatchId": dsp_short, "outcome": "succeeded", "summary": "done" }),
+        Some(pane_short),
+    )
+    .unwrap();
+
+    // GAP-01.3: negative now_ms -> invalid_params; lock-free probe_pane re-enters hub.read & handles concurrent AlreadySettled cleanly; workerless overdue dispatch expires.
+    assert_eq!(
+        sweep_leases_at(&hub, &host, -1).unwrap_err().code(),
+        "invalid_params"
+    );
+
+    let (workerless_dsp, workerless_exp) = hub
+        .write(|s| {
+            let t = s.task_create(terax_orchestration::CreateTaskInput {
+                run_id: r["run"]["id"].as_str().unwrap().to_owned(),
+                title: "Workerless overdue".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let d = s.dispatch_create(CreateDispatchInput {
+                task_id: t.id,
+                lease_ttl_ms: Some(10_000),
+                ..Default::default()
+            })?;
+            Ok((d.id, d.lease_expires_at_ms.unwrap()))
+        })
+        .unwrap();
+
+    struct ReentrantProbeHost<'a> {
+        inner: &'a FakeWorkerHost,
+        hub: &'a OrchHub,
+        settle_on_probe: Option<(String, String, u32)>,
+    }
+    impl WorkerHost for ReentrantProbeHost<'_> {
+        fn prompts_dir(&self) -> Result<PathBuf, OrchError> { self.inner.prompts_dir() }
+        fn binary_exists(&self, bin: &str) -> bool { self.inner.binary_exists(bin) }
+        fn resolve_current_space(&self, s: Option<&str>, p: Option<u32>) -> Result<SpacePlacement, String> { self.inner.resolve_current_space(s, p) }
+        fn create_worktree_space(&self, p: Option<&str>, sl: &str, b: Option<&str>, c: Option<u32>) -> Result<SpacePlacement, String> { self.inner.create_worktree_space(p, sl, b, c) }
+        fn create_and_wait_terminal(&self, s: &str, c: &str, t: &str, f: bool, w: u64) -> Result<(Option<u32>, TerminalSpawned), (Option<u32>, String)> { self.inner.create_and_wait_terminal(s, c, t, f, w) }
+        fn send_command_to_pane(&self, p: u32, pt: u32, c: &str) -> Result<(), String> { self.inner.send_command_to_pane(p, pt, c) }
+        fn probe_pane(&self, pane_id: u32) -> PaneProbe {
+            // Prove hub mutex is NOT held across probe_pane by calling hub.read AND mutating concurrently.
+            let _ = self.hub.read(|s| s.run_list(None)).unwrap();
+            if let Some((ref tid, ref did, target_pane)) = self.settle_on_probe {
+                if pane_id == target_pane {
+                    let _ = self.hub.write(|s| {
+                        let _ = s.dispatch_settle(did, DispatchStatus::Succeeded, Some("raced".into()), vec![], None);
+                        let _ = tid;
+                        Ok(())
+                    });
+                }
+            }
+            self.inner.probe_pane(pane_id)
+        }
+        fn inspect_existing_pane(&self, p: u32) -> Result<(TerminalSpawned, SpacePlacement, PaneProbe), OrchError> { self.inner.inspect_existing_pane(p) }
+        fn read_pane_tail(&self, p: u32, l: u32) -> Result<(u32, String), OrchError> { self.inner.read_pane_tail(p, l) }
+        fn stop_pane(&self, p: u32) -> Result<(), OrchError> { self.inner.stop_pane(p) }
+        fn close_pane_force(&self, p: u32) -> Result<(), OrchError> { self.inner.close_pane_force(p) }
+    }
+
+    host.set_pane_probe(
+        pane_long,
+        PaneProbe {
+            pty_alive: false,
+            pty_id: Some(211),
+            agent_state: Some(AgentState::Exited),
+            agent_name: None,
+            last_output_ms_ago: Some(90_000),
+        },
+    );
+    let reentrant_host = ReentrantProbeHost {
+        inner: &host,
+        hub: &hub,
+        settle_on_probe: Some((
+            d_long_res["task"]["id"].as_str().unwrap().to_owned(),
+            dsp_long.clone(),
+            pane_long,
+        )),
+    };
+    let sweep_at_t = workerless_exp.max(mixed_now + 60_000);
+    let expired_with_race = sweep_leases_at(&hub, &reentrant_host, sweep_at_t).unwrap();
+    // D_long raced to Succeeded inside probe_pane (benign AlreadySettled ignored), while workerless overdue dispatch expired cleanly!
+    assert_eq!(expired_with_race, vec![r["run"]["id"].as_str().unwrap().to_owned()]);
+    assert_eq!(
+        hub.read(|s| s.dispatch_get(&dsp_long)).unwrap().status,
+        DispatchStatus::Succeeded
+    );
+    let workerless_settled = hub.read(|s| s.dispatch_get(&workerless_dsp)).unwrap();
+    assert_eq!(workerless_settled.status, DispatchStatus::Stopped);
+    assert_eq!(workerless_settled.failure_reason.as_deref(), Some("lease_expired"));
+
+    // drain existing workerless/other escalation from mailbox before Group 1-3 & 5d tests.
+    let pre_drain = dispatch_core(
+        &hub,
+        METHOD_ORCH_MESSAGE_CHECK,
+        json!({ "runId": r["run"]["id"] }),
+        Some(10),
+    )
+    .unwrap();
+    if let Some(del_id) = pre_drain.0["deliveryId"].as_str() {
+        dispatch_core(
+            &hub,
+            METHOD_ORCH_MESSAGE_CHECK,
+            json!({ "runId": r["run"]["id"], "ack": del_id }),
+            Some(10),
+        )
+        .unwrap();
+    }
+
+    // Group 5d(a): now_ms == 0 allowed cleanly (kills now_ms < 0 -> now_ms <= 0).
+    assert!(sweep_leases_at(&hub, &host, 0).unwrap().is_empty());
+
+    // Group 1: sweep_leases_at remaining_ms calculation for non-hooked shell (agent_state: None, pty_alive: true).
+    let (shell_out, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Shell output renewal", "command": "echo SH_OUT", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp_sh_out = shell_out["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane_sh_out = shell_out["paneId"].as_u64().unwrap() as u32;
+    let exp_sh_out = shell_out["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    let near_sh_t = exp_sh_out - 4_000; // remaining_ms = 4_000
+    host.set_pane_probe(
+        pane_sh_out,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(301),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: Some(6_000), // 6_000 + 4_000 == 10_000 -> must NOT renew
+        },
+    );
+    assert!(sweep_leases_at(&hub, &host, near_sh_t).unwrap().is_empty());
+    assert_eq!(
+        hub.read(|s| s.dispatch_get(&dsp_sh_out)).unwrap().lease_expires_at_ms,
+        Some(exp_sh_out)
+    );
+    host.set_pane_probe(
+        pane_sh_out,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(301),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: Some(5_999), // 5_999 + 4_000 == 9_999 < 10_000 -> MUST renew!
+        },
+    );
+    assert!(sweep_leases_at(&hub, &host, near_sh_t).unwrap().is_empty());
+    let sh_renewed = hub.read(|s| s.dispatch_get(&dsp_sh_out)).unwrap();
+    assert_eq!(sh_renewed.last_heartbeat_at_ms, Some(near_sh_t));
+    assert_eq!(sh_renewed.lease_expires_at_ms, Some(near_sh_t + 10_000));
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": shell_out["task"]["id"], "dispatchId": dsp_sh_out, "outcome": "succeeded", "summary": "ok" }),
+        Some(pane_sh_out),
+    )
+    .unwrap();
+
+    // Group 2: exact LEASE_SWEEP_INTERVAL_MS (15_000ms) cap on 60_000ms TTL near_due_window.
+    let (cap_res, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Cap 15000", "command": "echo CAP", "leaseMs": 60_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp_cap = cap_res["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane_cap = cap_res["paneId"].as_u64().unwrap() as u32;
+    let exp_cap = cap_res["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    host.set_pane_probe(
+        pane_cap,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(302),
+            agent_state: Some(AgentState::Working),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(50_000),
+        },
+    );
+    assert!(sweep_leases_at(&hub, &host, exp_cap - 15_001).unwrap().is_empty());
+    assert_eq!(
+        hub.read(|s| s.dispatch_get(&dsp_cap)).unwrap().lease_expires_at_ms,
+        Some(exp_cap)
+    );
+    assert!(sweep_leases_at(&hub, &host, exp_cap - 15_000).unwrap().is_empty());
+    assert_eq!(
+        hub.read(|s| s.dispatch_get(&dsp_cap)).unwrap().lease_expires_at_ms,
+        Some((exp_cap - 15_000) + 60_000)
+    );
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": cap_res["task"]["id"], "dispatchId": dsp_cap, "outcome": "succeeded", "summary": "ok" }),
+        Some(pane_cap),
+    )
+    .unwrap();
+
+    // Group 3: handlers.rs post-sweep emit (when expired is empty), same-run 2-worker expiry dedup,
+    // !emitted.contains(&run_id) in dispatch_core_with_host_at, AND METHOD_ORCH_WORKER_LIST sync sweep!
+    let mut emitted_send = Vec::new();
+    dispatch_core_with_host(
+        &hub,
+        &host,
+        METHOD_ORCH_MESSAGE_SEND,
+        json!({ "to": "coordinator", "type": "note", "body": "ping" }),
+        Some(10),
+        |rid| emitted_send.push(rid.to_owned()),
+    )
+    .unwrap();
+    // Wait: let's drain our own note so upcoming message.check sees clean escalation!
+    assert_eq!(emitted_send, vec![r["run"]["id"].as_str().unwrap().to_owned()]);
+    let drain_note = dispatch_core(
+        &hub,
+        METHOD_ORCH_MESSAGE_CHECK,
+        json!({ "runId": r["run"]["id"] }),
+        Some(10),
+    )
+    .unwrap();
+    let del_note = drain_note.0["deliveryId"].as_str().unwrap().to_owned();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_MESSAGE_CHECK,
+        json!({ "runId": r["run"]["id"], "ack": del_note }),
+        Some(10),
+    )
+    .unwrap();
+
+    let (wm1, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Multi 1", "command": "echo M1", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let (wm2, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Multi 2", "command": "echo M2", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let pane_m1 = wm1["paneId"].as_u64().unwrap() as u32;
+    let pane_m2 = wm2["paneId"].as_u64().unwrap() as u32;
+    let exp_m = wm1["dispatch"]["leaseExpiresAtMs"]
+        .as_i64()
+        .unwrap()
+        .max(wm2["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap());
+    for p in [pane_m1, pane_m2] {
+        host.set_pane_probe(
+            p,
+            PaneProbe {
+                pty_alive: false,
+                pty_id: Some(310),
+                agent_state: Some(AgentState::Exited),
+                agent_name: None,
+                last_output_ms_ago: Some(20_000),
+            },
+        );
+    }
+    let mut emitted_multi = Vec::new();
+    let multi_check = dispatch_core_with_host_at(
+        &hub,
+        &host,
+        METHOD_ORCH_MESSAGE_CHECK,
+        json!({ "runId": r["run"]["id"] }),
+        Some(10),
+        exp_m,
+        |rid| emitted_multi.push(rid.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(multi_check["messages"].as_array().unwrap().len(), 2);
+    // Coordinator message.check delivers (changed = Some(run_id)) AND expires 2 workers in same run -> emitted ONCE!
+    assert_eq!(emitted_multi, vec![r["run"]["id"].as_str().unwrap().to_owned()]);
+
+    // METHOD_ORCH_WORKER_LIST sync sweep expires overdue worker and returns updated settled status + emits on_changed.
+    let (wl, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "List sweep worker", "command": "echo WL", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp_wl = wl["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane_wl = wl["paneId"].as_u64().unwrap() as u32;
+    let exp_wl = wl["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    host.set_pane_probe(
+        pane_wl,
+        PaneProbe {
+            pty_alive: false,
+            pty_id: Some(315),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: None,
+        },
+    );
+    let mut emitted_list = Vec::new();
+    let list_res = dispatch_worker_with_events_at(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_LIST,
+        json!({ "runId": r["run"]["id"] }),
+        Some(10),
+        exp_wl,
+        |rid| emitted_list.push(rid.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(emitted_list, vec![r["run"]["id"].as_str().unwrap().to_owned()]);
+    let wl_entry = list_res["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["worker"]["dispatchId"] == dsp_wl)
+        .unwrap();
+    assert_eq!(wl_entry["dispatch"]["status"], "stopped");
+    assert_eq!(wl_entry["dispatch"]["failureReason"], "lease_expired");
+
+    // Group 5d(b): overdue && maybe_worker.is_none() late worker registration race re-read saves late-registered live worker!
+    let (w_early, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Early candidate", "command": "echo EARLY", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp_early = w_early["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane_early = w_early["paneId"].as_u64().unwrap() as u32;
+    let exp_early = w_early["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    host.set_pane_probe(
+        pane_early,
+        PaneProbe {
+            pty_alive: false,
+            pty_id: Some(320),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: None,
+        },
+    );
+    let (late_dsp, late_exp) = hub
+        .write(|s| {
+            let t = s.task_create(terax_orchestration::CreateTaskInput {
+                run_id: r["run"]["id"].as_str().unwrap().to_owned(),
+                title: "Late registered worker".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let d = s.dispatch_create(CreateDispatchInput {
+                task_id: t.id,
+                lease_ttl_ms: Some(10_000),
+                ..Default::default()
+            })?;
+            Ok((d.id, d.lease_expires_at_ms.unwrap()))
+        })
+        .unwrap();
+    let late_pane: u32 = 399;
+    host.set_pane_probe(
+        late_pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(399),
+            agent_state: Some(AgentState::Working),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(500),
+        },
+    );
+    struct LateRegisterHost<'a> {
+        inner: &'a FakeWorkerHost,
+        hub: &'a OrchHub,
+        trigger_pane: u32,
+        run_id: String,
+        late_dsp: String,
+        late_pane: u32,
+    }
+    impl WorkerHost for LateRegisterHost<'_> {
+        fn prompts_dir(&self) -> Result<PathBuf, OrchError> { self.inner.prompts_dir() }
+        fn binary_exists(&self, bin: &str) -> bool { self.inner.binary_exists(bin) }
+        fn resolve_current_space(&self, s: Option<&str>, p: Option<u32>) -> Result<SpacePlacement, String> { self.inner.resolve_current_space(s, p) }
+        fn create_worktree_space(&self, p: Option<&str>, sl: &str, b: Option<&str>, c: Option<u32>) -> Result<SpacePlacement, String> { self.inner.create_worktree_space(p, sl, b, c) }
+        fn create_and_wait_terminal(&self, s: &str, c: &str, t: &str, f: bool, w: u64) -> Result<(Option<u32>, TerminalSpawned), (Option<u32>, String)> { self.inner.create_and_wait_terminal(s, c, t, f, w) }
+        fn send_command_to_pane(&self, p: u32, pt: u32, c: &str) -> Result<(), String> { self.inner.send_command_to_pane(p, pt, c) }
+        fn probe_pane(&self, pane_id: u32) -> PaneProbe {
+            if pane_id == self.trigger_pane {
+                let _ = self.hub.write(|s| {
+                    let _ = s.worker_register(RegisterWorkerInput {
+                        run_id: self.run_id.clone(),
+                        dispatch_id: self.late_dsp.clone(),
+                        parent_pane_id: Some(10),
+                        pane_id: self.late_pane,
+                        tab_id: 99,
+                        space_id: "sp-late".into(),
+                        worktree_path: "/tmp/late".into(),
+                        worktree_name: None,
+                        project_id: None,
+                        agent: "claude".into(),
+                    });
+                    Ok(())
+                });
+            }
+            self.inner.probe_pane(pane_id)
+        }
+        fn inspect_existing_pane(&self, p: u32) -> Result<(TerminalSpawned, SpacePlacement, PaneProbe), OrchError> { self.inner.inspect_existing_pane(p) }
+        fn read_pane_tail(&self, p: u32, l: u32) -> Result<(u32, String), OrchError> { self.inner.read_pane_tail(p, l) }
+        fn stop_pane(&self, p: u32) -> Result<(), OrchError> { self.inner.stop_pane(p) }
+        fn close_pane_force(&self, p: u32) -> Result<(), OrchError> { self.inner.close_pane_force(p) }
+    }
+    let late_host = LateRegisterHost {
+        inner: &host,
+        hub: &hub,
+        trigger_pane: pane_early,
+        run_id: r["run"]["id"].as_str().unwrap().to_owned(),
+        late_dsp: late_dsp.clone(),
+        late_pane,
+    };
+    let late_now = exp_early.max(late_exp);
+    let late_expired = sweep_leases_at(&hub, &late_host, late_now).unwrap();
+    // Early dead pane expires, while late-registered Working worker on pane 399 is found via overdue re-read & Tier-1 renewed!
+    assert_eq!(late_expired, vec![r["run"]["id"].as_str().unwrap().to_owned()]);
+    assert_eq!(
+        hub.read(|s| s.dispatch_get(&dsp_early)).unwrap().status,
+        DispatchStatus::Stopped
+    );
+    let late_after = hub.read(|s| s.dispatch_get(&late_dsp)).unwrap();
+    assert_eq!(late_after.status, DispatchStatus::Active);
+    assert_eq!(late_after.last_heartbeat_at_ms, Some(late_now));
+    assert_eq!(late_after.lease_expires_at_ms, Some(late_now + 10_000));
+}
+
+#[test]
+fn lease_sweeper_async_loop_renews_expires_wakes_waiter_and_exits_zero_idle() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Arc::new(OrchHub::open(dir.path().join("async_sweep.sqlite3")).unwrap());
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    let (r, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Async Sweep" }),
+        Some(10),
+    )
+    .unwrap();
+    let run_id = r["run"]["id"].as_str().unwrap().to_owned();
+
+    let (w1, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Async Worker", "command": "echo AW", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp1_id = w1["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane1 = w1["paneId"].as_u64().unwrap() as u32;
+    let init_exp = w1["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+
+    // Coordinator blocks waiting for incoming escalation/worker completion on another thread.
+    let wait_hub = Arc::clone(&hub);
+    let wait_run_id = run_id.clone();
+    let waiter = thread::spawn(move || {
+        wait_hub.check_blocking(
+            terax_orchestration::CheckMailboxInput {
+                run_id: wait_run_id,
+                recipient_role: terax_orchestration::RecipientRole::Coordinator,
+                recipient_dispatch_id: None,
+                ack_delivery_id: None,
+                types: vec![],
+            },
+            true,
+            10_000,
+        )
+    });
+
+    let sweeper_active = Arc::new(AtomicBool::new(true));
+    let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let fake_clock = Arc::new(AtomicI64::new(init_exp - 5_000));
+    let renewed_exp = Arc::new(AtomicI64::new(0));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let host_ref = &host;
+        run_lease_sweeper_loop(
+            Arc::clone(&hub),
+            Arc::clone(&sweeper_active),
+            Duration::from_millis(10),
+            |h| {
+                let tick_num = ticks.fetch_add(1, Ordering::SeqCst);
+                let clock = Arc::clone(&fake_clock);
+                let renewed_cell = Arc::clone(&renewed_exp);
+                let dsp_clone = dsp1_id.clone();
+                async move {
+                    if tick_num == 0 {
+                        // Tick 1: near-due + Working -> Tier 1 renews without expiring.
+                        host_ref.set_pane_probe(
+                            pane1,
+                            PaneProbe {
+                                pty_alive: true,
+                                pty_id: Some(77),
+                                agent_state: Some(AgentState::Working),
+                                agent_name: Some("claude".into()),
+                                last_output_ms_ago: Some(1_000),
+                            },
+                        );
+                        let t = clock.load(Ordering::SeqCst);
+                        let exp = sweep_leases_at(&h, host_ref, t)?;
+                        let next_exp = h.read(|s| s.dispatch_get(&dsp_clone))?.lease_expires_at_ms.unwrap();
+                        renewed_cell.store(next_exp, Ordering::SeqCst);
+                        let rem = h.read(|s| Ok(!s.list_active_leased_dispatches()?.is_empty()))?;
+                        Ok((exp, rem))
+                    } else {
+                        // Tick 2: overdue at renewed_exp + dead PTY -> Tier 2 expires, remaining becomes false.
+                        host_ref.set_pane_probe(
+                            pane1,
+                            PaneProbe {
+                                pty_alive: false,
+                                pty_id: Some(77),
+                                agent_state: Some(AgentState::Exited),
+                                agent_name: Some("claude".into()),
+                                last_output_ms_ago: Some(20_000),
+                            },
+                        );
+                        let t = renewed_cell.load(Ordering::SeqCst);
+                        let exp = sweep_leases_at(&h, host_ref, t)?;
+                        let rem = h.read(|s| Ok(!s.list_active_leased_dispatches()?.is_empty()))?;
+                        Ok((exp, rem))
+                    }
+                }
+            },
+            |rid| {
+                emitted.lock().unwrap().push(rid.to_owned());
+            },
+        )
+        .await;
+    });
+
+    assert_eq!(ticks.load(Ordering::SeqCst), 2);
+    assert!(!sweeper_active.load(Ordering::SeqCst));
+    assert_eq!(*emitted.lock().unwrap(), vec![run_id.clone()]);
+    assert!(renewed_exp.load(Ordering::SeqCst) > init_exp);
+
+    let check_res = waiter.join().unwrap().unwrap();
+    assert!(!check_res.timed_out);
+    assert_eq!(check_res.messages.len(), 1);
+    assert_eq!(check_res.messages[0].metadata.as_ref().unwrap()["event"], "lease_expired");
+
+    // Verify re-arm race protection in run_lease_sweeper_loop_with_recheck when a new lease arrives during drain.
+    let (w2, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Rearm Worker", "command": "echo RW", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp2_id = w2["dispatch"]["id"].as_str().unwrap().to_owned();
+    let pane2 = w2["paneId"].as_u64().unwrap() as u32;
+    let exp2 = w2["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    let active2 = Arc::new(AtomicBool::new(true));
+    let ticks2 = Arc::new(AtomicUsize::new(0));
+    let rechecks2 = Arc::new(AtomicUsize::new(0));
+    rt.block_on(async {
+        let host_ref = &host;
+        run_lease_sweeper_loop_with_recheck(
+            Arc::clone(&hub),
+            Arc::clone(&active2),
+            Duration::from_millis(5),
+            |h| {
+                let n = ticks2.fetch_add(1, Ordering::SeqCst);
+                let dsp_c = dsp2_id.clone();
+                async move {
+                    if n == 0 {
+                        // Simulate race: return remaining=false while worker is actually still leased/overdue.
+                        Ok((Vec::new(), false))
+                    } else {
+                        let _ = h;
+                        host_ref.set_pane_probe(
+                            pane2,
+                            PaneProbe {
+                                pty_alive: false,
+                                pty_id: Some(78),
+                                agent_state: None,
+                                agent_name: None,
+                                last_output_ms_ago: None,
+                            },
+                        );
+                        let exp = sweep_leases_at(&h, host_ref, exp2)?;
+                        let rem = h.read(|s| Ok(s.dispatch_get(&dsp_c)?.status == DispatchStatus::Active))?;
+                        Ok((exp, rem))
+                    }
+                }
+            },
+            |h| {
+                let rc = rechecks2.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if rc == 0 {
+                        h.read(|s| Ok(!s.list_active_leased_dispatches()?.is_empty()))
+                    } else {
+                        Ok(false)
+                    }
+                }
+            },
+            |_| {},
+        )
+        .await;
+    });
+    assert_eq!(ticks2.load(Ordering::SeqCst), 2);
+    assert_eq!(rechecks2.load(Ordering::SeqCst), 2);
+    assert!(!active2.load(Ordering::SeqCst));
+    assert_eq!(
+        hub.read(|s| s.dispatch_get(&dsp2_id)).unwrap().status,
+        DispatchStatus::Stopped
+    );
+
+    // GAP-01.4 (a): tick_fn returning Err(Db) resets sweeper_active to false cleanly.
+    let err_active = Arc::new(AtomicBool::new(true));
+    rt.block_on(async {
+        run_lease_sweeper_loop_with_recheck(
+            Arc::clone(&hub),
+            Arc::clone(&err_active),
+            Duration::from_millis(2),
+            |_h| async { Err(OrchError::Db("simulated sweep failure".into())) },
+            |_h| async { Ok(false) },
+            |_| {},
+        )
+        .await;
+    });
+    assert!(!err_active.load(Ordering::SeqCst));
+
+    // GAP-01.4 (b) & DEFECT-02: cancelling run_lease_sweeper_loop_with_recheck while suspended in recheck_fn
+    // after external compare_exchange(false, true) MUST preserve sweeper_active == true!
+    let cancel_active = Arc::new(AtomicBool::new(true));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_cell = Arc::new(Mutex::new(Some(entered_tx)));
+    let hold_cell = Arc::new(Mutex::new(Some(hold_rx)));
+    rt.block_on(async {
+        let loop_handle = tokio::spawn({
+            let h = Arc::clone(&hub);
+            let flag = Arc::clone(&cancel_active);
+            let ent = Arc::clone(&entered_cell);
+            let hld = Arc::clone(&hold_cell);
+            async move {
+                run_lease_sweeper_loop_with_recheck(
+                    h,
+                    flag,
+                    Duration::from_millis(2),
+                    |_| async { Ok((Vec::new(), false)) },
+                    move |_| {
+                        let tx_opt = ent.lock().unwrap().take();
+                        let rx_opt = hld.lock().unwrap().take();
+                        async move {
+                            if let Some(tx) = tx_opt {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = rx_opt {
+                                let _ = rx.await;
+                            }
+                            Ok(true)
+                        }
+                    },
+                    |_| {},
+                )
+                .await;
+            }
+        });
+        entered_rx.await.unwrap();
+        // Task 1 released cancel_active before recheck_fn.await; simulate S2 acquiring it now.
+        assert_eq!(
+            cancel_active.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst),
+            Ok(false)
+        );
+        loop_handle.abort();
+        let _ = loop_handle.await;
+        assert!(cancel_active.load(Ordering::SeqCst));
+    });
+
+    // Group 4(a): Aborting while guard is armed inside tick_fn on tick 0 resets sweeper_active to false.
+    let armed_t0 = Arc::new(AtomicBool::new(true));
+    let (tick0_tx, tick0_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_t0_hold_tx, t0_hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let tick0_tx_cell = Arc::new(Mutex::new(Some(tick0_tx)));
+    let tick0_rx_cell = Arc::new(Mutex::new(Some(t0_hold_rx)));
+    rt.block_on(async {
+        let h = tokio::spawn({
+            let hub_c = Arc::clone(&hub);
+            let flag = Arc::clone(&armed_t0);
+            let tx_c = Arc::clone(&tick0_tx_cell);
+            let rx_c = Arc::clone(&tick0_rx_cell);
+            async move {
+                run_lease_sweeper_loop_with_recheck(
+                    hub_c,
+                    flag,
+                    Duration::from_millis(2),
+                    move |_| {
+                        let tx_o = tx_c.lock().unwrap().take();
+                        let rx_o = rx_c.lock().unwrap().take();
+                        async move {
+                            if let Some(tx) = tx_o {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = rx_o {
+                                let _ = rx.await;
+                            }
+                            Ok((Vec::new(), true))
+                        }
+                    },
+                    |_| async { Ok(false) },
+                    |_| {},
+                )
+                .await;
+            }
+        });
+        tick0_rx.await.unwrap();
+        h.abort();
+        let _ = h.await;
+    });
+    assert!(!armed_t0.load(Ordering::SeqCst));
+
+    // Group 4(b): Re-arm once on tick 0 (guard.arm()), then abort while armed inside tick_fn on tick 1 -> sweeper_active == false.
+    let armed_t1 = Arc::new(AtomicBool::new(true));
+    let (tick1_tx, tick1_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_t1_hold_tx, t1_hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let tick1_tx_cell = Arc::new(Mutex::new(Some(tick1_tx)));
+    let tick1_rx_cell = Arc::new(Mutex::new(Some(t1_hold_rx)));
+    let t1_counter = Arc::new(AtomicUsize::new(0));
+    rt.block_on(async {
+        let h = tokio::spawn({
+            let hub_c = Arc::clone(&hub);
+            let flag = Arc::clone(&armed_t1);
+            let tx_c = Arc::clone(&tick1_tx_cell);
+            let rx_c = Arc::clone(&tick1_rx_cell);
+            let cnt = Arc::clone(&t1_counter);
+            async move {
+                run_lease_sweeper_loop_with_recheck(
+                    hub_c,
+                    flag,
+                    Duration::from_millis(2),
+                    move |_| {
+                        let n = cnt.fetch_add(1, Ordering::SeqCst);
+                        let (tx_o, rx_o) = if n == 0 {
+                            (None, None)
+                        } else {
+                            (
+                                tx_c.lock().unwrap().take(),
+                                rx_c.lock().unwrap().take(),
+                            )
+                        };
+                        async move {
+                            if n == 0 {
+                                return Ok((Vec::new(), false));
+                            }
+                            if let Some(tx) = tx_o {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = rx_o {
+                                let _ = rx.await;
+                            }
+                            Ok((Vec::new(), true))
+                        }
+                    },
+                    |_| async { Ok(true) },
+                    |_| {},
+                )
+                .await;
+            }
+        });
+        tick1_rx.await.unwrap();
+        assert!(armed_t1.load(Ordering::SeqCst));
+        h.abort();
+        let _ = h.await;
+    });
+    assert!(!armed_t1.load(Ordering::SeqCst));
+
+    // Group 4(c): Contended recheck (another caller already won CAS while inside recheck_fn; recheck_fn returns Ok(true)):
+    // loop MUST exit (ticks == 1) and leave sweeper_active == true untouched!
+    let contended_flag = Arc::new(AtomicBool::new(true));
+    let contended_ticks = Arc::new(AtomicUsize::new(0));
+    rt.block_on(async {
+        run_lease_sweeper_loop_with_recheck(
+            Arc::clone(&hub),
+            Arc::clone(&contended_flag),
+            Duration::from_millis(2),
+            |_| {
+                contended_ticks.fetch_add(1, Ordering::SeqCst);
+                async { Ok((Vec::new(), false)) }
+            },
+            |_| {
+                let flag_c = Arc::clone(&contended_flag);
+                async move {
+                    flag_c.store(true, Ordering::SeqCst);
+                    Ok(true)
+                }
+            },
+            |_| {},
+        )
+        .await;
+    });
+    assert_eq!(contended_ticks.load(Ordering::SeqCst), 1);
+    assert!(contended_flag.load(Ordering::SeqCst));
 }
 

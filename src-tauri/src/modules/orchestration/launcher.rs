@@ -119,11 +119,13 @@ Rules:\n\
    terux orch worker-done --task {} --dispatch {} --outcome succeeded|failed --summary \"<3-sentence summary>\" --json\n\
    (Include --files-modified a,b when files changed.)\n\
 5. Workers launch with full permissions enabled by default. Still, if any terux command fails with runtime_access_denied (Operation not permitted) inside a manually sandboxed shell or --command override, re-run requesting escalated permissions (for example sandbox_permissions=[\"require_escalated\"] in Codex) and do not treat Terux as down.\n\
+6. During long silent phases without terminal output, send a heartbeat via:\n\
+   terux orch heartbeat --dispatch {} --phase \"<phase>\" --json\n\
 \n\
 {gates_block}Task Title: {}\n\
 Task Spec:\n\
 {spec_section}",
-        ctx.run_id, ctx.task_id, ctx.dispatch_id, ctx.task_id, ctx.dispatch_id, ctx.task_title
+        ctx.run_id, ctx.task_id, ctx.dispatch_id, ctx.task_id, ctx.dispatch_id, ctx.dispatch_id, ctx.task_title
     )
 }
 

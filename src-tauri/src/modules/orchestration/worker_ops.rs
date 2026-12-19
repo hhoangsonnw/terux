@@ -6,14 +6,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 use terax_control_protocol::{
-    METHOD_ORCH_WORKER_LIST, METHOD_ORCH_WORKER_READ, METHOD_ORCH_WORKER_RELEASE,
+    METHOD_ORCH_WORKER_ABANDON, METHOD_ORCH_WORKER_HEARTBEAT, METHOD_ORCH_WORKER_LIST,
+    METHOD_ORCH_WORKER_READ, METHOD_ORCH_WORKER_RELEASE, METHOD_ORCH_WORKER_RETAIN,
     METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START, METHOD_ORCH_WORKER_STOP,
 };
 use terax_orchestration::{
-    CreateDispatchInput, CreateTaskInput, DEFAULT_LEASE_TTL_MS, Dispatch, DispatchStatus,
-    GateStage, GateStatus, ListGatesInput, MAX_LEASE_TTL_MS, MAX_SUMMARY_BYTES, MAX_TITLE_BYTES,
-    MAX_WORKER_DEPTH, MIN_LEASE_TTL_MS, OrchError, OrchHub, RegisterWorkerInput, Task,
-    TerminalState, Worker,
+    AbandonWorkerInput, CreateDispatchInput, CreateTaskInput, DEFAULT_LEASE_TTL_MS, Dispatch,
+    DispatchStatus, GateStage, GateStatus, ListGatesInput, MAX_LEASE_TTL_MS, MAX_SUMMARY_BYTES,
+    MAX_TITLE_BYTES, MAX_WORKER_DEPTH, MIN_LEASE_TTL_MS, OrchError, OrchHub, RegisterWorkerInput,
+    Task, TerminalState, Worker, WorkerHeartbeatInput,
 };
 use terax_state::agents::reducer::AgentState;
 
@@ -40,6 +41,7 @@ const MAX_READ_TAIL_BYTES: usize = 64 * 1024;
 const DEFAULT_WAIT_READY_MS: u64 = 8_000;
 const MAX_WAIT_READY_MS: u64 = 30_000;
 const MAX_WORKTREE_SLUG_LEN: usize = 120;
+pub(crate) const LEASE_SWEEP_INTERVAL_MS: u64 = 15_000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SpacePlacement {
@@ -451,6 +453,41 @@ struct WorkerStopParams {
     reason: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct WorkerHeartbeatParams {
+    dispatch_id: Option<String>,
+    phase: Option<String>,
+}
+
+pub(crate) fn is_active_agent_state(state: Option<AgentState>) -> bool {
+    matches!(
+        state,
+        Some(
+            AgentState::Working
+                | AgentState::Starting
+                | AgentState::NeedsInput
+                | AgentState::NeedsApproval
+        )
+    )
+}
+
+pub(crate) fn should_auto_renew_lease(
+    probe: &PaneProbe,
+    lease_ttl_ms: u64,
+    remaining_ms: u64,
+) -> bool {
+    if !probe.pty_alive || lease_ttl_ms == 0 {
+        return false;
+    }
+    if is_active_agent_state(probe.agent_state) {
+        return true;
+    }
+    probe
+        .last_output_ms_ago
+        .is_some_and(|ago| ago.saturating_add(remaining_ms) < lease_ttl_ms)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LivenessView {
@@ -594,6 +631,157 @@ fn fail_worker_start(
     OrchError::WorkerStartFailed(payload.to_string())
 }
 
+pub(crate) fn sweep_leases(hub: &OrchHub, host: &dyn WorkerHost) -> Result<Vec<String>, OrchError> {
+    sweep_leases_at(hub, host, terax_orchestration::ids::now_ms())
+}
+
+pub(crate) fn sweep_leases_at(
+    hub: &OrchHub,
+    host: &dyn WorkerHost,
+    now_ms: i64,
+) -> Result<Vec<String>, OrchError> {
+    if now_ms < 0 {
+        return Err(OrchError::InvalidParams("nowMs must be non-negative".into()));
+    }
+    let candidates = hub.read(|store| {
+        let active = store.list_active_leased_dispatches()?;
+        let mut selected = Vec::new();
+        for dispatch in active {
+            let Some(expires_at) = dispatch.lease_expires_at_ms else {
+                continue;
+            };
+            let ttl = dispatch.lease_ttl_ms.unwrap_or(0);
+            let near_due_window = i64::try_from((ttl / 2).min(LEASE_SWEEP_INTERVAL_MS))
+                .unwrap_or(i64::try_from(LEASE_SWEEP_INTERVAL_MS).unwrap_or(15_000));
+            if expires_at.saturating_sub(near_due_window) <= now_ms {
+                let worker = match store.worker_get_by_dispatch(&dispatch.id) {
+                    Ok(w) => Some(w),
+                    Err(OrchError::WorkerNotFound(_)) => None,
+                    Err(err) => return Err(err),
+                };
+                selected.push((dispatch, worker));
+            }
+        }
+        Ok(selected)
+    })?;
+
+    let mut expired_runs: Vec<String> = Vec::new();
+    for (dispatch, mut maybe_worker) in candidates {
+        let Some(expires_at) = dispatch.lease_expires_at_ms else {
+            continue;
+        };
+        let ttl = dispatch.lease_ttl_ms.unwrap_or(0);
+        let overdue = now_ms >= expires_at;
+        let remaining_ms = if overdue {
+            0
+        } else {
+            u64::try_from(expires_at - now_ms).unwrap_or(0)
+        };
+        if overdue && maybe_worker.is_none() {
+            maybe_worker = hub.read(|store| match store.worker_get_by_dispatch(&dispatch.id) {
+                Ok(w) => Ok(Some(w)),
+                Err(OrchError::WorkerNotFound(_)) => Ok(None),
+                Err(err) => Err(err),
+            })?;
+        }
+        let probe = match maybe_worker {
+            Some(ref w) if w.terminal_state != TerminalState::Released => {
+                host.probe_pane(w.pane_id)
+            }
+            _ => PaneProbe::default(),
+        };
+
+        if should_auto_renew_lease(&probe, ttl, remaining_ms) {
+            match hub.renew_dispatch_lease(&dispatch.id, now_ms) {
+                Ok(_) => {}
+                Err(
+                    OrchError::AlreadySettled(_)
+                    | OrchError::RunClosed(_)
+                    | OrchError::ConsumerFenced(_)
+                    | OrchError::DispatchNotFound(_)
+                    | OrchError::InvalidParams(_),
+                ) => {}
+                Err(err) => return Err(err),
+            }
+        } else if overdue {
+            match hub.expire_dispatch_lease(&dispatch.id, now_ms) {
+                Ok(res) => {
+                    if !expired_runs.contains(&res.dispatch.run_id) {
+                        expired_runs.push(res.dispatch.run_id);
+                    }
+                }
+                Err(
+                    OrchError::AlreadySettled(_)
+                    | OrchError::RunClosed(_)
+                    | OrchError::InvalidTransition(_)
+                    | OrchError::DispatchNotFound(_)
+                    | OrchError::InvalidParams(_),
+                ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(expired_runs)
+}
+
+pub(crate) fn dispatch_worker_with_events(
+    hub: &OrchHub,
+    host: &dyn WorkerHost,
+    method: &str,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+    on_changed: impl FnMut(&str),
+) -> Result<Value, OrchError> {
+    dispatch_worker_with_events_at(
+        hub,
+        host,
+        method,
+        raw_params,
+        caller_pane_id,
+        terax_orchestration::ids::now_ms(),
+        on_changed,
+    )
+}
+
+pub(crate) fn dispatch_worker_with_events_at(
+    hub: &OrchHub,
+    host: &dyn WorkerHost,
+    method: &str,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str),
+) -> Result<Value, OrchError> {
+    let mut expired = Vec::new();
+    if matches!(method, METHOD_ORCH_WORKER_LIST | METHOD_ORCH_WORKER_SHOW) {
+        expired = sweep_leases_at(hub, host, now_ms)?;
+        for run_id in &expired {
+            on_changed(run_id);
+        }
+    }
+    let (val, changed) = match method {
+        METHOD_ORCH_WORKER_START => handle_worker_start(hub, host, raw_params, caller_pane_id),
+        METHOD_ORCH_WORKER_LIST => handle_worker_list(hub, host, raw_params, caller_pane_id),
+        METHOD_ORCH_WORKER_SHOW => handle_worker_show(hub, host, raw_params),
+        METHOD_ORCH_WORKER_READ => handle_worker_read(hub, host, raw_params),
+        METHOD_ORCH_WORKER_STOP => handle_worker_stop(hub, host, raw_params, caller_pane_id),
+        METHOD_ORCH_WORKER_RELEASE => handle_worker_release(hub, host, raw_params, caller_pane_id),
+        METHOD_ORCH_WORKER_HEARTBEAT => handle_worker_heartbeat(hub, raw_params, caller_pane_id),
+        METHOD_ORCH_WORKER_RETAIN => handle_worker_retain(hub, raw_params, caller_pane_id),
+        METHOD_ORCH_WORKER_ABANDON => handle_worker_abandon(hub, raw_params, caller_pane_id),
+        other => Err(OrchError::InvalidParams(format!(
+            "unsupported worker method '{other}'"
+        ))),
+    }?;
+    if let Some(run_id) = changed {
+        if !expired.contains(&run_id) {
+            on_changed(&run_id);
+        }
+    }
+    Ok(val)
+}
+
+#[cfg(test)]
 pub(crate) fn dispatch_worker(
     hub: &OrchHub,
     host: &dyn WorkerHost,
@@ -601,17 +789,12 @@ pub(crate) fn dispatch_worker(
     raw_params: Value,
     caller_pane_id: Option<u32>,
 ) -> Result<(Value, Option<String>), OrchError> {
-    match method {
-        METHOD_ORCH_WORKER_START => handle_worker_start(hub, host, raw_params, caller_pane_id),
-        METHOD_ORCH_WORKER_LIST => handle_worker_list(hub, host, raw_params, caller_pane_id),
-        METHOD_ORCH_WORKER_SHOW => handle_worker_show(hub, host, raw_params),
-        METHOD_ORCH_WORKER_READ => handle_worker_read(hub, host, raw_params),
-        METHOD_ORCH_WORKER_STOP => handle_worker_stop(hub, host, raw_params, caller_pane_id),
-        METHOD_ORCH_WORKER_RELEASE => handle_worker_release(hub, host, raw_params, caller_pane_id),
-        other => Err(OrchError::InvalidParams(format!(
-            "unsupported worker method '{other}'"
-        ))),
-    }
+    let mut last_changed: Option<String> = None;
+    let val =
+        dispatch_worker_with_events(hub, host, method, raw_params, caller_pane_id, |run_id| {
+            last_changed = Some(run_id.to_owned());
+        })?;
+    Ok((val, last_changed))
 }
 
 fn handle_worker_start(
@@ -743,7 +926,7 @@ fn handle_worker_start(
         .unwrap_or(DEFAULT_WAIT_READY_MS)
         .min(MAX_WAIT_READY_MS);
 
-    let (task, dispatch, approved_pre_gates): (Task, Dispatch, Vec<(String, String)>) = hub.write(|store| {
+    let (task, mut dispatch, approved_pre_gates): (Task, Dispatch, Vec<(String, String)>) = hub.write(|store| {
         if let Some(target_pane_id) = params.pane_id {
             store.verify_pane_reusable_for_worker(target_pane_id)?;
         }
@@ -909,8 +1092,9 @@ fn handle_worker_start(
 
             residual.prompt_file = prompt_file.as_ref().map(|p| p.display().to_string());
 
-            let worker: Worker = match hub.write(|store| {
-                store.worker_register_existing_pane(RegisterWorkerInput {
+            let mut has_worker_row = false;
+            let (worker, refreshed_dispatch) = match hub.write(|store| {
+                let worker = store.worker_register_existing_pane(RegisterWorkerInput {
                     run_id: dispatch.run_id.clone(),
                     dispatch_id: dispatch.id.clone(),
                     parent_pane_id: caller_pane_id,
@@ -921,19 +1105,33 @@ fn handle_worker_start(
                     worktree_name: existing_placement.worktree_name.clone(),
                     project_id: existing_placement.project_id.clone(),
                     agent: agent_label.clone(),
-                })
+                })?;
+                has_worker_row = true;
+                let refreshed = dispatch
+                    .lease_ttl_ms
+                    .map(|_| {
+                        store.renew_dispatch_lease(
+                            &dispatch.id,
+                            terax_orchestration::ids::now_ms(),
+                        )
+                    })
+                    .transpose()?;
+                Ok((worker, refreshed))
             }) {
-                Ok(w) => w,
+                Ok(pair) => pair,
                 Err(err) => {
                     return Err(fail_worker_start(
                         hub,
                         "agent_launch",
                         err.to_string(),
                         residual,
-                        false,
+                        has_worker_row,
                     ));
                 }
             };
+            if let Some(updated) = refreshed_dispatch {
+                dispatch = updated;
+            }
 
             if let Err(reason) = host.send_command_to_pane(
                 existing_term.pane_id,
@@ -1052,8 +1250,9 @@ fn handle_worker_start(
                 .as_ref()
                 .map(|p| p.display().to_string());
 
-            let worker: Worker = match hub.write(|store| {
-                store.worker_register(RegisterWorkerInput {
+            let mut has_worker_row = false;
+            let (worker, refreshed_dispatch) = match hub.write(|store| {
+                let worker = store.worker_register(RegisterWorkerInput {
                     run_id: dispatch.run_id.clone(),
                     dispatch_id: dispatch.id.clone(),
                     parent_pane_id: caller_pane_id,
@@ -1064,19 +1263,33 @@ fn handle_worker_start(
                     worktree_name: placement.worktree_name.clone(),
                     project_id: placement.project_id.clone(),
                     agent: launch_plan.agent_label.clone(),
-                })
+                })?;
+                has_worker_row = true;
+                let refreshed = dispatch
+                    .lease_ttl_ms
+                    .map(|_| {
+                        store.renew_dispatch_lease(
+                            &dispatch.id,
+                            terax_orchestration::ids::now_ms(),
+                        )
+                    })
+                    .transpose()?;
+                Ok((worker, refreshed))
             }) {
-                Ok(w) => w,
+                Ok(pair) => pair,
                 Err(err) => {
                     return Err(fail_worker_start(
                         hub,
                         "agent_launch",
                         err.to_string(),
                         residual,
-                        false,
+                        has_worker_row,
                     ));
                 }
             };
+            if let Some(updated) = refreshed_dispatch {
+                dispatch = updated;
+            }
 
             if let Err(reason) = host.send_command_to_pane(
                 spawned.pane_id,
@@ -1235,10 +1448,23 @@ fn verify_worker_supervisor_caller(
     worker: &Worker,
     caller_pane_id: Option<u32>,
 ) -> Result<(), OrchError> {
-    if caller_pane_id.is_some() && caller_pane_id == worker.parent_pane_id {
-        return Ok(());
-    }
     let run = store.run_get(&worker.run_id)?;
+    let child_dispatch = store.dispatch_get(&worker.dispatch_id)?;
+    if let (Some(parent_dsp_id), Some(pane)) =
+        (child_dispatch.parent_dispatch_id.as_deref(), caller_pane_id)
+    {
+        if Some(pane) == worker.parent_pane_id && run.coordinator_pane_id != Some(pane) {
+            if let Some(active_on_pane) = store.worker_active_for_pane(pane)? {
+                if active_on_pane.dispatch_id == parent_dsp_id {
+                    store.verify_dispatch_not_fenced(parent_dsp_id)?;
+                    return Ok(());
+                }
+            } else {
+                store.verify_dispatch_not_fenced(parent_dsp_id)?;
+                return Ok(());
+            }
+        }
+    }
     verify_strict_coordinator_caller(store, &run, caller_pane_id)
 }
 
@@ -1325,5 +1551,104 @@ fn handle_worker_release(
             "worktreeRetained": true,
         }),
         changed_run,
+    ))
+}
+
+fn handle_worker_heartbeat(
+    hub: &OrchHub,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+) -> Result<(Value, Option<String>), OrchError> {
+    let params: WorkerHeartbeatParams = parse_params(raw_params, true)?;
+    let explicit_dispatch = match params.dispatch_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(OrchError::InvalidParams(
+                    "dispatchId must not be empty".into(),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+
+    let dispatch = hub.write(|store| {
+        let dispatch_id = match explicit_dispatch {
+            Some(id) => id,
+            None => match caller_pane_id {
+                Some(pane) => {
+                    if let Some(worker) = store.worker_active_for_pane(pane)? {
+                        worker.dispatch_id
+                    } else {
+                        store.check_caller_pane_not_fenced(pane, None)?;
+                        return Err(OrchError::WrongTerminal(
+                            "heartbeat requires an active worker terminal or explicit dispatchId"
+                                .into(),
+                        ));
+                    }
+                }
+                None => {
+                    return Err(OrchError::WrongTerminal(
+                        "heartbeat requires an active worker terminal or explicit dispatchId"
+                            .into(),
+                    ));
+                }
+            },
+        };
+        store.worker_heartbeat(WorkerHeartbeatInput {
+            dispatch_id,
+            caller_pane_id,
+            phase: params.phase,
+        })
+    })?;
+    Ok((json!({ "dispatch": dispatch }), None))
+}
+
+fn handle_worker_retain(
+    hub: &OrchHub,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+) -> Result<(Value, Option<String>), OrchError> {
+    let params: WorkerDispatchParams = parse_params(raw_params, false)?;
+    let (worker, did_mutate) = hub.write(|store| {
+        let existing = store.worker_get_by_dispatch(&params.dispatch_id)?;
+        verify_worker_supervisor_caller(store, &existing, caller_pane_id)?;
+        let was_retained = existing.retained;
+        let retained = store.worker_retain(&existing.dispatch_id)?;
+        Ok((retained, !was_retained))
+    })?;
+    Ok((
+        json!({
+            "retained": true,
+            "worker": worker,
+        }),
+        did_mutate.then(|| worker.run_id.clone()),
+    ))
+}
+
+fn handle_worker_abandon(
+    hub: &OrchHub,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+) -> Result<(Value, Option<String>), OrchError> {
+    let params: WorkerStopParams = parse_params(raw_params, false)?;
+    let res = hub.write(|store| {
+        let existing = store.worker_get_by_dispatch(&params.dispatch_id)?;
+        verify_worker_supervisor_caller(store, &existing, caller_pane_id)?;
+        store.worker_abandon(AbandonWorkerInput {
+            dispatch_id: existing.dispatch_id,
+            reason: params.reason,
+        })
+    })?;
+    let run_id = res.dispatch.run_id.clone();
+    Ok((
+        json!({
+            "abandoned": true,
+            "worker": res.worker,
+            "dispatch": res.dispatch,
+            "task": res.task,
+        }),
+        Some(run_id),
     ))
 }

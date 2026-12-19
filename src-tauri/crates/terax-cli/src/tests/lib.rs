@@ -2156,6 +2156,9 @@ fn orch_help_and_human_output_formatters_work() {
         &["orch", "--help"][..],
         &["orchestration", "-h"][..],
         &["orch", "worker-start", "--help"][..],
+        &["orch", "heartbeat", "--help"][..],
+        &["orch", "worker-retain", "--help"][..],
+        &["orch", "worker-abandon", "--help"][..],
         &["orch", "gate-create", "--help"][..],
     ] {
         let cfg = parse_args(args(argv)).expect("parse help");
@@ -2164,6 +2167,12 @@ fn orch_help_and_human_output_formatters_work() {
 
     let rendered_help = format_help("terux");
     for usage in [
+        "--pane <pane_id>",
+        "--retry-of <dispatch_id>",
+        "--lease-ms <0|10000..3600000>",
+        "terux orch heartbeat",
+        "terux orch worker-retain",
+        "terux orch worker-abandon",
         "terux orch gate-create",
         "terux orch gate-list",
         "terux orch gate-resolve",
@@ -2189,6 +2198,9 @@ fn orch_help_and_human_output_formatters_work() {
         METHOD_ORCH_WORKER_READ,
         METHOD_ORCH_WORKER_STOP,
         METHOD_ORCH_WORKER_RELEASE,
+        METHOD_ORCH_WORKER_HEARTBEAT,
+        METHOD_ORCH_WORKER_RETAIN,
+        METHOD_ORCH_WORKER_ABANDON,
         METHOD_ORCH_MESSAGE_SEND,
         METHOD_ORCH_MESSAGE_CHECK,
         METHOD_ORCH_MESSAGE_ASK,
@@ -2297,9 +2309,73 @@ fn orch_help_and_human_output_formatters_work() {
     .expect("gate wait done rendered");
     assert!(!gate_wait_done.contains("(timed out)"));
     assert!(gate_wait_done.contains("Gate gate_1 [approved]"));
+    assert_eq!(
+        orch::format_orch_result(
+            METHOD_ORCH_WORKER_RELEASE,
+            &json!({ "worker": { "id": "w_1" }, "closedPaneId": Value::Null })
+        )
+        .as_deref(),
+        Some("Released worker w_1 (pane preserved, worktree retained)\n")
+    );
+    assert_eq!(
+        orch::format_orch_result(
+            METHOD_ORCH_WORKER_RELEASE,
+            &json!({ "worker": { "id": "w_2" }, "closedPaneId": 42 })
+        )
+        .as_deref(),
+        Some("Released worker w_2 (closed pane 42, worktree retained)\n")
+    );
+    assert_eq!(
+        orch::format_orch_result(
+            METHOD_ORCH_WORKER_HEARTBEAT,
+            &json!({ "dispatch": { "id": "dsp_1", "status": "active", "heartbeatPhase": "testing" } })
+        )
+        .as_deref(),
+        Some("Heartbeat dsp_1 [active]  phase=testing\n")
+    );
+    assert_eq!(
+        orch::format_orch_result(
+            METHOD_ORCH_WORKER_HEARTBEAT,
+            &json!({ "dispatch": { "id": "dsp_2", "status": "active" } })
+        )
+        .as_deref(),
+        Some("Heartbeat dsp_2 [active]  phase=-\n")
+    );
+    assert_eq!(
+        orch::format_orch_result(
+            METHOD_ORCH_WORKER_RETAIN,
+            &json!({ "worker": { "id": "w_3", "dispatchId": "dsp_3" } })
+        )
+        .as_deref(),
+        Some("Retained worker w_3 (dispatch=dsp_3)\n")
+    );
+    assert_eq!(
+        orch::format_orch_result(
+            METHOD_ORCH_WORKER_ABANDON,
+            &json!({
+                "worker": { "id": "w_4" },
+                "dispatch": { "id": "dsp_4", "status": "stopped" },
+                "task": { "id": "task_4", "status": "failed" }
+            })
+        )
+        .as_deref(),
+        Some("Abandoned worker w_4 (dispatch=dsp_4 [stopped], task=task_4 [failed], terminal retained)\n")
+    );
+
     assert_eq!(orch::format_orch_result(METHOD_PING, &json!({})), None);
 
-    for cmd in ["gate-create", "gate-list", "gate-resolve", "gate-wait"] {
+    for cmd in [
+        "gate-create",
+        "gate-list",
+        "gate-resolve",
+        "gate-wait",
+        "heartbeat",
+        "worker-retain",
+        "worker-abandon",
+        "--pane",
+        "--retry-of",
+        "--lease-ms",
+    ] {
         assert!(
             crate::skill::SKILL_CONTENT.contains(cmd),
             "SKILL.md must document {cmd}"
@@ -2307,6 +2383,254 @@ fn orch_help_and_human_output_formatters_work() {
     }
     assert!(!crate::skill::SKILL_CONTENT.contains('\u{2014}'));
     assert!(!crate::skill::SKILL_CONTENT.to_ascii_lowercase().contains("orca"));
+}
+
+#[test]
+fn orch_parses_leases_reuse_heartbeat_retain_abandon_and_round_trips() {
+    use terax_control_protocol::{
+        METHOD_ORCH_WORKER_ABANDON, METHOD_ORCH_WORKER_HEARTBEAT, METHOD_ORCH_WORKER_RETAIN,
+        METHOD_ORCH_WORKER_START,
+    };
+
+    let reuse = parse_args(args(&[
+        "orch",
+        "worker-start",
+        "--task",
+        "task_9",
+        "--pane",
+        "12",
+        "--retry-of",
+        "dsp_prev",
+        "--lease-ms",
+        "0",
+        "--agent",
+        "codex",
+    ]))
+    .expect("parse worker-start reuse");
+    assert_eq!(
+        reuse.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_START,
+            params: json!({
+                "runId": Value::Null,
+                "spec": Value::Null,
+                "taskId": "task_9",
+                "title": Value::Null,
+                "worktree": Value::Null,
+                "project": Value::Null,
+                "base": Value::Null,
+                "spaceId": Value::Null,
+                "agent": "codex",
+                "command": Value::Null,
+                "focus": true,
+                "waitReadyMs": Value::Null,
+                "paneId": 12,
+                "retryOf": "dsp_prev",
+                "leaseMs": 0,
+            }),
+            timeout_ms: Some(23_000),
+        }
+    );
+
+    for (lease_str, lease_num) in [("10000", 10_000_u64), ("3600000", 3_600_000_u64)] {
+        let cfg = parse_args(args(&[
+            "orch",
+            "worker-start",
+            "--task",
+            "task_9",
+            "--pane",
+            "12",
+            "--lease-ms",
+            lease_str,
+            "--agent",
+            "claude",
+        ]))
+        .expect("parse valid lease bound");
+        let Action::Request { params, .. } = cfg.action else {
+            panic!("expected request");
+        };
+        assert_eq!(params["leaseMs"], lease_num);
+        assert_eq!(params["paneId"], 12);
+    }
+
+    let hb_default = parse_args(args(&["orch", "heartbeat"])).expect("heartbeat default");
+    assert_eq!(
+        hb_default.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_HEARTBEAT,
+            params: json!({ "dispatchId": Value::Null, "phase": Value::Null }),
+            timeout_ms: None,
+        }
+    );
+    let exact_phase = "p".repeat(64);
+    let exact_retry = "r".repeat(128);
+    let retry_128 = parse_args(args(&[
+        "orch",
+        "worker-start",
+        "--task",
+        "t1",
+        "--agent",
+        "claude",
+        "--retry-of",
+        &exact_retry,
+    ]))
+    .expect("exact 128-byte retry-of succeeds");
+    let Action::Request { params: r128_params, .. } = retry_128.action else {
+        panic!("expected request");
+    };
+    assert_eq!(r128_params["retryOf"], exact_retry);
+    let hb_alias = parse_args(args(&[
+        "orch",
+        "worker-heartbeat",
+        "--dispatch",
+        " dsp_5 ",
+        "--phase",
+        &exact_phase,
+    ]))
+    .expect("heartbeat alias");
+    assert_eq!(
+        hb_alias.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_HEARTBEAT,
+            params: json!({ "dispatchId": "dsp_5", "phase": exact_phase }),
+            timeout_ms: None,
+        }
+    );
+
+    let retain = parse_args(args(&["orch", "worker-retain", "--dispatch", " dsp_6 "]))
+        .expect("worker-retain");
+    assert_eq!(
+        retain.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_RETAIN,
+            params: json!({ "dispatchId": "dsp_6" }),
+            timeout_ms: None,
+        }
+    );
+
+    let abandon_plain = parse_args(args(&["orch", "worker-abandon", "--dispatch", "dsp_7"]))
+        .expect("worker-abandon");
+    assert_eq!(
+        abandon_plain.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_ABANDON,
+            params: json!({ "dispatchId": "dsp_7", "reason": Value::Null }),
+            timeout_ms: None,
+        }
+    );
+    let abandon_reason = parse_args(args(&[
+        "orch",
+        "worker-abandon",
+        "--dispatch",
+        "dsp_7",
+        "--reason",
+        "stalled cleanly",
+    ]))
+    .expect("worker-abandon with reason");
+    assert_eq!(
+        abandon_reason.action,
+        Action::Request {
+            method: METHOD_ORCH_WORKER_ABANDON,
+            params: json!({ "dispatchId": "dsp_7", "reason": "stalled cleanly" }),
+            timeout_ms: None,
+        }
+    );
+
+    let long_retry = "r".repeat(129);
+    let long_phase = "p".repeat(65);
+    let long_retry_argv = ["orch", "worker-start", "--task", "t1", "--agent", "claude", "--retry-of", &long_retry];
+    let long_phase_argv = ["orch", "heartbeat", "--phase", &long_phase];
+    let invalid_cases: Vec<(&[&str], &str)> = vec![
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--lease-ms", "1"], "--lease-ms"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--lease-ms", "9999"], "--lease-ms"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--lease-ms", "3600001"], "--lease-ms"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--lease-ms", "abc"], "--lease-ms"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "0"], "--pane"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "bad"], "--pane"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "12", "--worktree", "new:feat"], "--pane cannot be combined with --worktree new:"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "12", "--project", "terux"], "--pane cannot be combined with --project or --base"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "12", "--base", "main"], "--pane cannot be combined with --project or --base"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--retry-of", "dsp_1"], "--retry-of requires --task"),
+        (&["orch", "worker-start", "--task", "t1", "--agent", "claude", "--retry-of", "   "], "--retry-of requires a valid dispatch id"),
+        (&long_retry_argv, "--retry-of requires a valid dispatch id"),
+        (&["orch", "heartbeat", "--dispatch", "   "], "--dispatch must not be empty"),
+        (&["orch", "heartbeat", "--phase", "   "], "--phase must be 1-64"),
+        (&long_phase_argv, "--phase must be 1-64"),
+        (&["orch", "heartbeat", "extra"], "unexpected positional argument"),
+        (&["orch", "worker-retain"], "requires --dispatch"),
+        (&["orch", "worker-retain", "--dispatch", "   "], "--dispatch must not be empty"),
+        (&["orch", "worker-abandon"], "requires --dispatch"),
+        (&["orch", "worker-abandon", "--dispatch", "   "], "--dispatch must not be empty"),
+        (&["orch", "worker-abandon", "--dispatch", "dsp_1", "--reason", "   "], "--reason must not be empty"),
+    ];
+    for (argv, needle) in invalid_cases {
+        let err = parse_args(args(argv)).expect_err(&format!("expected usage failure for {argv:?}"));
+        assert_eq!(err.code, "usage", "argv={argv:?}");
+        assert_eq!(err.exit, EXIT_USAGE, "argv={argv:?}");
+        assert!(
+            err.message.contains(needle),
+            "expected '{needle}' in error '{}' for {argv:?}",
+            err.message
+        );
+    }
+
+    // Mock socket round-trip for worker-start reuse, heartbeat, worker-retain, and worker-abandon.
+    let (addr, server) = spawn_mock_orch_server(vec![
+        Box::new(|req| {
+            assert_eq!(req.method, METHOD_ORCH_WORKER_START);
+            assert_eq!(req.caller.pane_id, Some(10));
+            assert_eq!(req.params["paneId"], 12);
+            assert_eq!(req.params["retryOf"], "dsp_prev");
+            assert_eq!(req.params["leaseMs"], 0);
+            ControlResponse::success(req.id, json!({ "worker": { "id": "w_9" }, "dispatch": { "id": "dsp_9" }, "task": { "id": "task_9" } }))
+        }),
+        Box::new(|req| {
+            assert_eq!(req.method, METHOD_ORCH_WORKER_HEARTBEAT);
+            assert_eq!(req.caller.pane_id, Some(12));
+            assert_eq!(req.params["dispatchId"], "dsp_9");
+            assert_eq!(req.params["phase"], "building");
+            ControlResponse::success(req.id, json!({ "dispatch": { "id": "dsp_9", "status": "active", "heartbeatPhase": "building" } }))
+        }),
+        Box::new(|req| {
+            assert_eq!(req.method, METHOD_ORCH_WORKER_RETAIN);
+            assert_eq!(req.caller.pane_id, Some(10));
+            assert_eq!(req.params["dispatchId"], "dsp_9");
+            ControlResponse::success(req.id, json!({ "retained": true, "worker": { "id": "w_9", "dispatchId": "dsp_9" } }))
+        }),
+        Box::new(|req| {
+            assert_eq!(req.method, METHOD_ORCH_WORKER_ABANDON);
+            assert_eq!(req.caller.pane_id, Some(10));
+            assert_eq!(req.params["dispatchId"], "dsp_9");
+            assert_eq!(req.params["reason"], "timed out");
+            ControlResponse::success(req.id, json!({ "abandoned": true, "worker": { "id": "w_9" }, "dispatch": { "id": "dsp_9", "status": "stopped" }, "task": { "id": "task_9", "status": "failed" } }))
+        }),
+    ]);
+
+    let cmds: Vec<(&[&str], Option<u32>)> = vec![
+        (&["orch", "worker-start", "--task", "task_9", "--pane", "12", "--retry-of", "dsp_prev", "--lease-ms", "0", "--agent", "codex"], Some(10)),
+        (&["orch", "heartbeat", "--dispatch", "dsp_9", "--phase", "building"], Some(12)),
+        (&["orch", "worker-retain", "--dispatch", "dsp_9"], Some(10)),
+        (&["orch", "worker-abandon", "--dispatch", "dsp_9", "--reason", "timed out"], Some(10)),
+    ];
+    for (idx, (argv, caller_pane)) in cmds.into_iter().enumerate() {
+        let cfg = parse_args(args(argv)).expect("parse command");
+        let Action::Request { method, params, timeout_ms } = cfg.action else {
+            panic!("expected request");
+        };
+        let req = ControlRequest {
+            protocol: PROTOCOL_VERSION,
+            id: format!("req-{idx}"),
+            token: "t".repeat(64),
+            method: method.into(),
+            params,
+            caller: CallerContext { pane_id: caller_pane },
+            timeout_ms,
+        };
+        let resp = send_request(&addr, &req, DEFAULT_TIMEOUTS).expect("round-trip response");
+        assert!(resp.ok, "response must succeed for {method}");
+    }
+    let recorded = server.join().expect("mock server thread");
+    assert_eq!(recorded.len(), 4);
 }
 
 #[test]

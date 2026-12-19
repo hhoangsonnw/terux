@@ -59,6 +59,9 @@ pub const METHOD_ORCH_WORKER_SHOW: &str = "orch.worker.show";
 pub const METHOD_ORCH_WORKER_READ: &str = "orch.worker.read";
 pub const METHOD_ORCH_WORKER_STOP: &str = "orch.worker.stop";
 pub const METHOD_ORCH_WORKER_RELEASE: &str = "orch.worker.release";
+pub const METHOD_ORCH_WORKER_HEARTBEAT: &str = "orch.worker.heartbeat";
+pub const METHOD_ORCH_WORKER_RETAIN: &str = "orch.worker.retain";
+pub const METHOD_ORCH_WORKER_ABANDON: &str = "orch.worker.abandon";
 pub const METHOD_ORCH_GATE_CREATE: &str = "orch.gate.create";
 pub const METHOD_ORCH_GATE_LIST: &str = "orch.gate.list";
 pub const METHOD_ORCH_GATE_RESOLVE: &str = "orch.gate.resolve";
@@ -116,6 +119,9 @@ pub const METHODS: &[&str] = &[
     METHOD_ORCH_WORKER_READ,
     METHOD_ORCH_WORKER_STOP,
     METHOD_ORCH_WORKER_RELEASE,
+    METHOD_ORCH_WORKER_HEARTBEAT,
+    METHOD_ORCH_WORKER_RETAIN,
+    METHOD_ORCH_WORKER_ABANDON,
     METHOD_ORCH_GATE_CREATE,
     METHOD_ORCH_GATE_LIST,
     METHOD_ORCH_GATE_RESOLVE,
@@ -341,6 +347,9 @@ mod tests {
                 "orch.worker.read",
                 "orch.worker.stop",
                 "orch.worker.release",
+                "orch.worker.heartbeat",
+                "orch.worker.retain",
+                "orch.worker.abandon",
                 "orch.gate.create",
                 "orch.gate.list",
                 "orch.gate.resolve",

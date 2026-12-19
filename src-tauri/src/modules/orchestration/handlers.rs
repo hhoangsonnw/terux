@@ -721,3 +721,50 @@ fn handle_gate_wait(hub: &OrchHub, raw_params: Value) -> Result<(Value, Option<S
         .map_err(|err| OrchError::Db(format!("serialize gate wait result: {err}")))?;
     Ok((val, None))
 }
+
+pub(crate) fn dispatch_core_with_host(
+    hub: &OrchHub,
+    host: &dyn super::worker_ops::WorkerHost,
+    method: &str,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+    on_changed: impl FnMut(&str),
+) -> Result<Value, OrchError> {
+    dispatch_core_with_host_at(
+        hub,
+        host,
+        method,
+        raw_params,
+        caller_pane_id,
+        terax_orchestration::ids::now_ms(),
+        on_changed,
+    )
+}
+
+pub(crate) fn dispatch_core_with_host_at(
+    hub: &OrchHub,
+    host: &dyn super::worker_ops::WorkerHost,
+    method: &str,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+    now_ms: i64,
+    mut on_changed: impl FnMut(&str),
+) -> Result<Value, OrchError> {
+    let mut emitted = Vec::new();
+    if matches!(method, METHOD_ORCH_RUN_SHOW | METHOD_ORCH_MESSAGE_CHECK) {
+        let expired = super::worker_ops::sweep_leases_at(hub, host, now_ms)?;
+        for run_id in expired {
+            on_changed(&run_id);
+            if !emitted.contains(&run_id) {
+                emitted.push(run_id);
+            }
+        }
+    }
+    let (val, changed) = dispatch_core(hub, method, raw_params, caller_pane_id)?;
+    if let Some(run_id) = changed {
+        if !emitted.contains(&run_id) {
+            on_changed(&run_id);
+        }
+    }
+    Ok(val)
+}

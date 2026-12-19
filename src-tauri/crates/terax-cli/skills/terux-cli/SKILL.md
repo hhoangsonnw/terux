@@ -193,9 +193,34 @@ supports `--json`. Long waits (`check --wait`, `ask`, `gate-wait`) accept `--tim
   runs). Use `gate-wait` (with `--timeout-ms` or `--no-wait`) to poll or block until resolution
   (`run_closed` if a pending gate belongs to a closed run).
 
+### Worker Leases, Recovery, and Terminal Reuse
+
+- **Leases and two-tier renewal (`--lease-ms`):** Supervised workers default to a `300000` ms
+  (`5` min) lease (`10000..=3600000` ms; pass `--lease-ms 0` to disable lease expiration).
+  Active PTYs (`working`, `starting`, `needs_input`, `needs_approval`, or recent terminal
+  output within the TTL) renew automatically; dead PTYs or silent idle shells expire cleanly,
+  settling the dispatch (`lease_expired`), marking the task `failed`, fencing the worker
+  (`consumer_fenced`), retaining its terminal, and posting an `escalation` to coordinator
+  `check`.
+- **Heartbeats, retain, and abandon:** Workers in long non-output computations can renew and
+  annotate status via `terux orch heartbeat [--dispatch <id>] [--phase <text>] --json`. Coordinators
+  or active parent workers can mark a pane retained (`worker-retain`) or logically settle an
+  unresponsive dispatch without killing its pane via `worker-abandon --dispatch <id> [--reason <text>]`
+  (zombie follow-ups fail with `consumer_fenced`).
+- **Retries and circuit-breaker (`--retry-of`):** Retrying a `failed` or `stopped` task with
+  `worker-start --task <task_id>` links `--retry-of <dispatch_id>` (auto-linked when omitted)
+  and enforces a 3-attempt limit (`retry_limit_exceeded`).
+- **Same-terminal reuse and safe release (`--pane`):** Pass `--pane <pane_id>` (never with
+  `--worktree new:<name>`, `--project`, or `--base`) to dispatch into an idle/done live agent
+  TUI (single-line preamble pointer) or exited shell (full shell launch). Ownership transfers
+  only when reusing an orchestration-owned terminal; pre-existing user panes are preserved so
+  `worker-release` never closes them or a newer dispatch occupying that pane (`paneClosed: false`).
+
 ### Worker Obligations
 
 - Stay strictly within the assigned task specification; never fake completion.
+- During long silent phases without terminal output, send periodic liveness updates with
+  `terux orch heartbeat --dispatch <dispatch_id> --phase "<phase>" --json`.
 - If blocked on an ambiguous requirement or decision, run `terux orch ask --body "<question>" --json`.
   If `status` is `"pending"`, resume waiting without re-sending via
   `terux orch ask --resume <message_id> --json`.
@@ -208,7 +233,7 @@ supports `--json`. Long waits (`check --wait`, `ask`, `gate-wait`) accept `--tim
   status turns `Asking` in the Projects sidebar and can be inspected via
   `terux orch worker-read --dispatch <id>`.
 - Settle your dispatch exactly once from inside your assigned Terux pane (`wrong_terminal`
-  otherwise):
+  or `consumer_fenced` otherwise):
   `terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome succeeded|failed --summary "<concise summary>" [--files-modified a,b] [--report-path <path>] --json`
 
 ### Task Specs and Launchers
@@ -246,12 +271,15 @@ terux orch task-create --title <title> --spec <text> [--deps <id,id>] [--run <ru
 terux orch task-list [--run <run_id>] [--status <status>] [--json]
 terux orch task-update --task <task_id> --status <status> [--note <text>] [--json]
 
-terux orch worker-start (--spec <text> | --task <task_id>) [--title <title>] [--worktree <new:<name>|current>] [--project <id|name|path>] [--base <ref>] [--space <space_id>] (--agent <name> | --command <cmd>) [--run <run_id>] [--no-focus] [--wait-ready-ms <ms>] [--json]
+terux orch worker-start (--spec <text> | --task <task_id>) [--title <title>] [--worktree <new:<name>|current>] [--project <id|name|path>] [--base <ref>] [--space <space_id>] [--pane <pane_id>] [--retry-of <dispatch_id>] [--lease-ms <0|10000..3600000>] (--agent <name> | --command <cmd>) [--run <run_id>] [--no-focus] [--wait-ready-ms <ms>] [--json]
 terux orch worker-list [--run <run_id>] [--json]
 terux orch worker-show --dispatch <dispatch_id> [--json]
 terux orch worker-read --dispatch <dispatch_id> [--lines <n>] [--json]
 terux orch worker-stop --dispatch <dispatch_id> [--reason <text>] [--json]
 terux orch worker-release --dispatch <dispatch_id> [--json]
+terux orch heartbeat [--dispatch <dispatch_id>] [--phase <text>] [--json]
+terux orch worker-retain --dispatch <dispatch_id> [--json]
+terux orch worker-abandon --dispatch <dispatch_id> [--reason <text>] [--json]
 
 terux orch send --to <coordinator|dispatch_id> --type <note|question|reply|escalation|worker_done> --body <text> [--reply-to <message_id>] [--run <run_id>] [--json]
 terux orch check [--wait] [--types <a,b>] [--timeout-ms <n>] [--ack <delivery_id>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]
