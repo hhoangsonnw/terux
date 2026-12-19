@@ -224,6 +224,7 @@ fn task_update_enforces_transition_matrix_and_active_dispatch_lock() {
         .dispatch_create(CreateDispatchInput {
             task_id: task.id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(
@@ -306,6 +307,7 @@ fn dispatch_enforces_dependencies_single_active_and_retry_after_failure() {
         .dispatch_create(CreateDispatchInput {
             task_id: downstream.id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap_err();
     assert_eq!(blocked.code(), "dependencies_pending");
@@ -314,6 +316,7 @@ fn dispatch_enforces_dependencies_single_active_and_retry_after_failure() {
         .dispatch_create(CreateDispatchInput {
             task_id: upstream.id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(d_up.attempt, 1);
@@ -324,6 +327,7 @@ fn dispatch_enforces_dependencies_single_active_and_retry_after_failure() {
             .dispatch_create(CreateDispatchInput {
                 task_id: upstream.id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })
             .unwrap_err()
             .code(),
@@ -347,6 +351,7 @@ fn dispatch_enforces_dependencies_single_active_and_retry_after_failure() {
         .dispatch_create(CreateDispatchInput {
             task_id: upstream.id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(d_up_retry.attempt, 2);
@@ -367,6 +372,7 @@ fn dispatch_enforces_dependencies_single_active_and_retry_after_failure() {
         .dispatch_create(CreateDispatchInput {
             task_id: downstream.id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(d_down.attempt, 1);
@@ -434,6 +440,7 @@ fn dispatch_enforces_nesting_depth_and_parent_run_match() {
         .dispatch_create(CreateDispatchInput {
             task_id: t1.id,
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(d1.depth, 1);
@@ -442,6 +449,7 @@ fn dispatch_enforces_nesting_depth_and_parent_run_match() {
         .dispatch_create(CreateDispatchInput {
             task_id: t2.id,
             parent_dispatch_id: Some(d1.id.clone()),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(d2.depth, 2);
@@ -450,6 +458,7 @@ fn dispatch_enforces_nesting_depth_and_parent_run_match() {
         .dispatch_create(CreateDispatchInput {
             task_id: t3.id,
             parent_dispatch_id: Some(d2.id.clone()),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(d3.depth, MAX_WORKER_DEPTH);
@@ -458,6 +467,7 @@ fn dispatch_enforces_nesting_depth_and_parent_run_match() {
         .dispatch_create(CreateDispatchInput {
             task_id: t4.id,
             parent_dispatch_id: Some(d3.id.clone()),
+            ..Default::default()
         })
         .unwrap_err();
     assert_eq!(err, OrchError::DepthExceeded { max: MAX_WORKER_DEPTH });
@@ -467,6 +477,7 @@ fn dispatch_enforces_nesting_depth_and_parent_run_match() {
         .dispatch_create(CreateDispatchInput {
             task_id: t_other.id,
             parent_dispatch_id: Some(d1.id),
+            ..Default::default()
         })
         .unwrap_err();
     assert_eq!(cross_run.code(), "invalid_params");
@@ -493,6 +504,7 @@ fn dispatch_settle_round_trips_files_blocks_double_settle_and_populates_run_show
         .dispatch_create(CreateDispatchInput {
             task_id: task.id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -534,6 +546,7 @@ fn dispatch_settle_round_trips_files_blocks_double_settle_and_populates_run_show
             .dispatch_create(CreateDispatchInput {
                 task_id: task.id,
                 parent_dispatch_id: None,
+                ..Default::default()
             })
             .unwrap_err()
             .code(),

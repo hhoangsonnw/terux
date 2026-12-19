@@ -20,20 +20,25 @@ mod tests_domain;
 #[cfg(test)]
 mod tests_gates;
 #[cfg(test)]
+mod tests_leases;
+#[cfg(test)]
 mod tests_mailbox;
 
 pub use error::{OrchError, Result};
 pub use hub::{Notifier, OrchHub};
 pub use model::{
-    AskQuestionInput, AskResult, AskStatus, CheckMailboxInput, CheckResult, CreateDispatchInput,
-    CreateGateInput, CreateRunInput, CreateTaskInput, Dispatch, DispatchStatus, Gate, GateStage,
-    GateStatus, ListGatesInput, MAX_CONCURRENT_WAITERS, MAX_DELIVERY_BATCH, MAX_GATE_OPTION_BYTES,
-    MAX_GATE_OPTIONS, MAX_GATE_QUESTION_BYTES, MAX_GATE_RESOLUTION_BYTES, MAX_MESSAGE_BODY_BYTES,
-    MAX_NOTE_BYTES, MAX_OBJECTIVE_BYTES, MAX_REPORT_PATH_BYTES, MAX_SERVER_WAIT_MS, MAX_SPEC_BYTES,
-    MAX_SUMMARY_BYTES, MAX_TITLE_BYTES, MAX_WORKER_DEPTH, Message, MessageType, RecipientRole,
-    RegisterWorkerInput, ReplyMessageInput, ResolveGateInput, ResolveGateResult, Run, RunStatus,
-    RunSummary, SendMessageInput, SenderRole, Task, TaskStatus, TerminalState, UpdateTaskInput,
-    WaitGateResult, Worker, WorkerDoneInput, WorkerDoneResult,
+    AbandonWorkerInput, AbandonWorkerResult, AskQuestionInput, AskResult, AskStatus,
+    CheckMailboxInput, CheckResult, CreateDispatchInput, CreateGateInput, CreateRunInput,
+    CreateTaskInput, DEFAULT_LEASE_TTL_MS, Dispatch, DispatchStatus, ExpireLeaseResult, Gate,
+    GateStage, GateStatus, ListGatesInput, MAX_CONCURRENT_WAITERS, MAX_DELIVERY_BATCH,
+    MAX_FAILURE_REASON_BYTES, MAX_GATE_OPTION_BYTES, MAX_GATE_OPTIONS, MAX_GATE_QUESTION_BYTES,
+    MAX_GATE_RESOLUTION_BYTES, MAX_HEARTBEAT_PHASE_BYTES, MAX_LEASE_TTL_MS,
+    MAX_MESSAGE_BODY_BYTES, MAX_NOTE_BYTES, MAX_OBJECTIVE_BYTES, MAX_REPORT_PATH_BYTES,
+    MAX_SERVER_WAIT_MS, MAX_SPEC_BYTES, MAX_SUMMARY_BYTES, MAX_TASK_ATTEMPTS, MAX_TITLE_BYTES,
+    MAX_WORKER_DEPTH, MIN_LEASE_TTL_MS, Message, MessageType, RecipientRole, RegisterWorkerInput,
+    ReplyMessageInput, ResolveGateInput, ResolveGateResult, Run, RunStatus, RunSummary,
+    SendMessageInput, SenderRole, Task, TaskStatus, TerminalState, UpdateTaskInput, WaitGateResult,
+    Worker, WorkerDoneInput, WorkerDoneResult, WorkerHeartbeatInput,
 };
 pub use schema::SCHEMA_VERSION;
 

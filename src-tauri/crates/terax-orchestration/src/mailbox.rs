@@ -4,7 +4,10 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde_json::json;
 
 use crate::Store;
-use crate::dispatches::{get_dispatch_in_conn, settle_dispatch_in_tx};
+use crate::dispatches::{
+    check_dispatch_not_fenced_in_conn, get_dispatch_in_conn, refresh_dispatch_lease_in_tx,
+    settle_dispatch_in_tx,
+};
 use crate::error::{OrchError, Result};
 use crate::ids::{new_delivery_id, new_message_id, now_ms};
 use crate::model::{
@@ -135,20 +138,23 @@ fn validate_recipient_endpoint(
     }
 }
 
-struct InsertMessageParams<'a> {
-    run_id: &'a str,
-    sender_role: SenderRole,
-    sender_dispatch_id: Option<&'a str>,
-    recipient_role: RecipientRole,
-    recipient_dispatch_id: Option<&'a str>,
-    msg_type: MessageType,
-    body: String,
-    reply_to_message_id: Option<String>,
-    metadata: Option<serde_json::Value>,
-    now: i64,
+pub(crate) struct InsertMessageParams<'a> {
+    pub(crate) run_id: &'a str,
+    pub(crate) sender_role: SenderRole,
+    pub(crate) sender_dispatch_id: Option<&'a str>,
+    pub(crate) recipient_role: RecipientRole,
+    pub(crate) recipient_dispatch_id: Option<&'a str>,
+    pub(crate) msg_type: MessageType,
+    pub(crate) body: String,
+    pub(crate) reply_to_message_id: Option<String>,
+    pub(crate) metadata: Option<serde_json::Value>,
+    pub(crate) now: i64,
 }
 
-fn insert_message_in_tx(tx: &Transaction<'_>, params_in: InsertMessageParams<'_>) -> Result<Message> {
+pub(crate) fn insert_message_in_tx(
+    tx: &Transaction<'_>,
+    params_in: InsertMessageParams<'_>,
+) -> Result<Message> {
     let id = new_message_id()?;
     let metadata_json = params_in
         .metadata
@@ -213,8 +219,11 @@ fn load_delivery_messages_in_tx(tx: &Transaction<'_>, delivery_id: &str) -> Resu
 
 impl Store {
     pub fn message_send(&mut self, input: SendMessageInput) -> Result<Message> {
+        self.message_send_at(input, now_ms())
+    }
+
+    pub(crate) fn message_send_at(&mut self, input: SendMessageInput, now: i64) -> Result<Message> {
         let body = validate_raw_non_empty_text("body", &input.body, MAX_MESSAGE_BODY_BYTES)?;
-        let now = now_ms();
 
         let tx = self
             .conn
@@ -226,6 +235,11 @@ impl Store {
             input.sender_role,
             input.sender_dispatch_id.as_deref(),
         )?;
+        if let Some(ref dsp_id) = sender_dispatch_id {
+            let sender_dispatch = get_dispatch_in_conn(&tx, dsp_id)?;
+            check_dispatch_not_fenced_in_conn(&tx, &sender_dispatch)?;
+            refresh_dispatch_lease_in_tx(&tx, &sender_dispatch, now)?;
+        }
         let recipient_dispatch_id = validate_recipient_endpoint(
             &tx,
             &run.id,
@@ -267,12 +281,20 @@ impl Store {
     }
 
     pub fn message_check(&mut self, input: CheckMailboxInput) -> Result<CheckResult> {
+        self.message_check_with_options(input, true, now_ms())
+    }
+
+    pub(crate) fn message_check_with_options(
+        &mut self,
+        input: CheckMailboxInput,
+        refresh_lease: bool,
+        now: i64,
+    ) -> Result<CheckResult> {
         let mut unique_types = BTreeSet::new();
         for ty in &input.types {
             unique_types.insert(ty.as_str());
         }
         let type_filters: Vec<&'static str> = unique_types.into_iter().collect();
-        let now = now_ms();
 
         let tx = self
             .conn
@@ -284,6 +306,13 @@ impl Store {
             input.recipient_role,
             input.recipient_dispatch_id.as_deref(),
         )?;
+        if let Some(ref dsp_id) = recipient_dispatch_id {
+            let recipient_dispatch = get_dispatch_in_conn(&tx, dsp_id)?;
+            check_dispatch_not_fenced_in_conn(&tx, &recipient_dispatch)?;
+            if refresh_lease && run.status == crate::model::RunStatus::Open {
+                refresh_dispatch_lease_in_tx(&tx, &recipient_dispatch, now)?;
+            }
+        }
 
         if let Some(ref raw_ack) = input.ack_delivery_id {
             let ack_id = raw_ack.trim();
@@ -423,7 +452,14 @@ impl Store {
     }
 
     pub fn ask_prepare(&mut self, input: AskQuestionInput) -> Result<(String, bool)> {
-        let now = now_ms();
+        self.ask_prepare_at(input, now_ms())
+    }
+
+    pub(crate) fn ask_prepare_at(
+        &mut self,
+        input: AskQuestionInput,
+        now: i64,
+    ) -> Result<(String, bool)> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -436,6 +472,7 @@ impl Store {
             )));
         }
         verify_worker_pane_in_conn(&tx, &dispatch.id, input.caller_pane_id)?;
+        check_dispatch_not_fenced_in_conn(&tx, &dispatch)?;
 
         match (input.body.as_deref(), input.resume_message_id.as_deref()) {
             (Some(_), Some(_)) | (None, None) => Err(OrchError::InvalidParams(
@@ -451,6 +488,9 @@ impl Store {
                         "question message '{}' was not found for dispatch '{}'",
                         msg.id, dispatch.id
                     )));
+                }
+                if run.status == crate::model::RunStatus::Open && dispatch.status == DispatchStatus::Active {
+                    refresh_dispatch_lease_in_tx(&tx, &dispatch, now)?;
                 }
                 tx.commit()?;
                 Ok((msg.id, false))
@@ -480,6 +520,7 @@ impl Store {
                         now,
                     },
                 )?;
+                refresh_dispatch_lease_in_tx(&tx, &dispatch, now)?;
                 tx.commit()?;
                 Ok((msg.id, true))
             }
@@ -580,6 +621,7 @@ impl Store {
             )));
         }
         verify_worker_pane_in_conn(&tx, &existing.id, input.caller_pane_id)?;
+        check_dispatch_not_fenced_in_conn(&tx, &existing)?;
 
         let (dispatch, task, pending_post_gate_ids) = settle_dispatch_in_tx(
             &tx,
@@ -589,6 +631,7 @@ impl Store {
                 summary: Some(summary.clone()),
                 files_modified: input.files_modified,
                 report_path: input.report_path,
+                failure_reason: None,
             },
             now,
         )?;

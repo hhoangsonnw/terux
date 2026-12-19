@@ -9,6 +9,12 @@ pub const MAX_NOTE_BYTES: usize = 4_096;
 pub const MAX_SUMMARY_BYTES: usize = 8_192;
 pub const MAX_REPORT_PATH_BYTES: usize = 4_096;
 pub const MAX_WORKER_DEPTH: u32 = 3;
+pub const MAX_TASK_ATTEMPTS: u32 = 3;
+pub const MIN_LEASE_TTL_MS: u64 = 10_000;
+pub const MAX_LEASE_TTL_MS: u64 = 3_600_000;
+pub const DEFAULT_LEASE_TTL_MS: u64 = 300_000;
+pub const MAX_HEARTBEAT_PHASE_BYTES: usize = 64;
+pub const MAX_FAILURE_REASON_BYTES: usize = 256;
 pub const MAX_MESSAGE_BODY_BYTES: usize = 32_768;
 pub const MAX_DELIVERY_BATCH: usize = 50;
 pub const MAX_SERVER_WAIT_MS: u64 = 240_000;
@@ -151,6 +157,18 @@ pub struct Dispatch {
     pub report_path: Option<String>,
     pub created_at_ms: i64,
     pub settled_at_ms: Option<i64>,
+    #[serde(default)]
+    pub retry_of_dispatch_id: Option<String>,
+    #[serde(default)]
+    pub lease_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub last_heartbeat_at_ms: Option<i64>,
+    #[serde(default)]
+    pub lease_expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub heartbeat_phase: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +297,10 @@ pub enum AskStatus {
     Pending,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Worker {
@@ -296,6 +318,12 @@ pub struct Worker {
     pub terminal_state: TerminalState,
     pub created_at_ms: i64,
     pub released_at_ms: Option<i64>,
+    #[serde(default = "default_true")]
+    pub owns_terminal: bool,
+    #[serde(default)]
+    pub retained: bool,
+    #[serde(default)]
+    pub abandoned_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,10 +488,12 @@ pub struct UpdateTaskInput {
     pub note: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CreateDispatchInput {
     pub task_id: String,
     pub parent_dispatch_id: Option<String>,
+    pub retry_of_dispatch_id: Option<String>,
+    pub lease_ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,6 +502,7 @@ pub(crate) struct SettleDispatchInput {
     pub summary: Option<String>,
     pub files_modified: Vec<String>,
     pub report_path: Option<String>,
+    pub failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,6 +585,36 @@ pub struct ListGatesInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerHeartbeatInput {
+    pub dispatch_id: String,
+    pub caller_pane_id: Option<u32>,
+    pub phase: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbandonWorkerInput {
+    pub dispatch_id: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AbandonWorkerResult {
+    pub worker: Worker,
+    pub dispatch: Dispatch,
+    pub task: Task,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpireLeaseResult {
+    pub dispatch: Dispatch,
+    pub task: Task,
+    pub worker: Option<Worker>,
+    pub message: Message,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveGateInput {
     pub gate_id: String,
     pub status: GateStatus,
@@ -621,4 +682,46 @@ pub(crate) fn u32_from_i64(field: &str, value: i64) -> rusqlite::Result<u32> {
             format!("invalid {field} integer: {value}").into(),
         )
     })
+}
+
+pub(crate) fn u64_from_i64(field: &str, value: i64) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Integer,
+            format!("invalid {field} integer: {value}").into(),
+        )
+    })
+}
+
+pub(crate) fn positive_u64_from_i64(field: &str, value: i64) -> rusqlite::Result<u64> {
+    let parsed = u64_from_i64(field, value)?;
+    if parsed == 0 {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Integer,
+            format!("invalid {field} integer: must be > 0, got {value}").into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn bool_from_i64(field: &str, value: i64) -> rusqlite::Result<bool> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Integer,
+            format!("invalid {field} boolean integer: {other}").into(),
+        )),
+    }
+}
+
+pub(crate) fn compute_lease_expiry(now_ms: i64, ttl_ms: u64) -> Result<i64> {
+    let ttl_i64 = i64::try_from(ttl_ms)
+        .map_err(|_| OrchError::InvalidParams(format!("leaseTtlMs {ttl_ms} exceeds integer bounds")))?;
+    now_ms
+        .checked_add(ttl_i64)
+        .ok_or_else(|| OrchError::InvalidParams("lease expiry timestamp overflow".into()))
 }

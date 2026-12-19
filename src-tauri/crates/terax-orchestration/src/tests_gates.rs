@@ -340,6 +340,7 @@ fn gate_create_validates_bounds_duplicates_and_state() {
         .dispatch_create(CreateDispatchInput {
             task_id: task_id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(
@@ -407,6 +408,7 @@ fn pre_dispatch_gate_blocks_and_unblocks_dispatch_and_manual_start() {
             .dispatch_create(CreateDispatchInput {
                 task_id: task_id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })
             .unwrap_err()
             .code(),
@@ -517,6 +519,7 @@ fn pre_dispatch_gate_blocks_and_unblocks_dispatch_and_manual_start() {
         .dispatch_create(CreateDispatchInput {
             task_id: task_id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(dsp.attempt, 1);
@@ -553,6 +556,7 @@ fn pre_dispatch_gate_blocks_and_unblocks_dispatch_and_manual_start() {
             .dispatch_create(CreateDispatchInput {
                 task_id: task_b.id,
                 parent_dispatch_id: None,
+                ..Default::default()
             })
             .unwrap_err()
             .code(),
@@ -604,6 +608,7 @@ fn post_completion_gate_holds_task_and_downstream_deps_until_resolved() {
         .dispatch_create(CreateDispatchInput {
             task_id: task_id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     store
@@ -636,6 +641,7 @@ fn post_completion_gate_holds_task_and_downstream_deps_until_resolved() {
             .dispatch_create(CreateDispatchInput {
                 task_id: downstream.id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })
             .unwrap_err()
             .code(),
@@ -679,6 +685,7 @@ fn post_completion_gate_holds_task_and_downstream_deps_until_resolved() {
         .dispatch_create(CreateDispatchInput {
             task_id: downstream.id,
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(downstream_dsp.attempt, 1);
@@ -705,6 +712,7 @@ fn rejected_post_completion_gate_fails_task_and_supersedes_on_retry() {
         .dispatch_create(CreateDispatchInput {
             task_id: task_id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     store
@@ -726,6 +734,7 @@ fn rejected_post_completion_gate_fails_task_and_supersedes_on_retry() {
         .dispatch_create(CreateDispatchInput {
             task_id: task_id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(dsp2.attempt, 2);
@@ -779,6 +788,7 @@ fn rejected_post_completion_gate_fails_task_and_supersedes_on_retry() {
         .dispatch_create(CreateDispatchInput {
             task_id: task_id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(dsp3.attempt, 3);
@@ -1121,6 +1131,7 @@ fn gate_validation_utf8_trimming_cross_run_and_pane_bounds() {
             .dispatch_create(CreateDispatchInput {
                 task_id: task_id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })
             .unwrap_err()
             .code(),
@@ -1298,6 +1309,7 @@ fn rejected_pre_dispatch_gate_blocks_until_explicitly_waived_then_retries() {
         .dispatch_create(CreateDispatchInput {
             task_id,
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(dsp.attempt, 1);
@@ -1403,6 +1415,7 @@ fn post_completion_gate_refuses_premature_resolve_and_redispatch_during_hold() {
         .dispatch_create(CreateDispatchInput {
             task_id: task_id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     store.register_worker_for_test(&run_id, &dsp1.id, 44);
@@ -1466,6 +1479,7 @@ fn post_completion_gate_refuses_premature_resolve_and_redispatch_during_hold() {
             .dispatch_create(CreateDispatchInput {
                 task_id: task_id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })
             .unwrap_err()
             .code(),
@@ -1495,6 +1509,7 @@ fn post_completion_gate_refuses_premature_resolve_and_redispatch_during_hold() {
             .dispatch_create(CreateDispatchInput {
                 task_id: downstream.id,
                 parent_dispatch_id: None,
+                ..Default::default()
             })
             .is_ok()
     );
@@ -1522,6 +1537,7 @@ fn post_completion_gate_refuses_premature_resolve_and_redispatch_during_hold() {
         .dispatch_create(CreateDispatchInput {
             task_id: task_fail.id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     store.register_worker_for_test(&run_id, &dsp_f.id, 45);
@@ -1583,6 +1599,7 @@ fn retry_supersedes_both_approved_and_rejected_post_gates_and_manual_in_progress
         .dispatch_create(CreateDispatchInput {
             task_id: task_id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     store
@@ -1624,6 +1641,7 @@ fn retry_supersedes_both_approved_and_rejected_post_gates_and_manual_in_progress
         .dispatch_create(CreateDispatchInput {
             task_id: task_id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(

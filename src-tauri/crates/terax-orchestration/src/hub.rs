@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use crate::Store;
 use crate::error::{OrchError, Result};
+use crate::ids::now_ms;
 use crate::model::{
-    AskQuestionInput, AskResult, AskStatus, CheckMailboxInput, CheckResult, GateStatus,
-    MAX_CONCURRENT_WAITERS, MAX_SERVER_WAIT_MS, RunStatus, WaitGateResult,
+    AskQuestionInput, AskResult, AskStatus, CheckMailboxInput, CheckResult, Dispatch,
+    ExpireLeaseResult, GateStatus, MAX_CONCURRENT_WAITERS, MAX_SERVER_WAIT_MS, RunStatus,
+    WaitGateResult,
 };
 
 pub struct Notifier {
@@ -149,6 +151,18 @@ impl OrchHub {
         Ok(value)
     }
 
+    pub fn renew_dispatch_lease(&self, dispatch_id: &str, now_ms: i64) -> Result<Dispatch> {
+        self.write(|store| store.renew_dispatch_lease(dispatch_id, now_ms))
+    }
+
+    pub fn expire_dispatch_lease(
+        &self,
+        dispatch_id: &str,
+        now_ms: i64,
+    ) -> Result<ExpireLeaseResult> {
+        self.write(|store| store.expire_dispatch_lease(dispatch_id, now_ms))
+    }
+
     pub fn check_blocking(
         &self,
         input: CheckMailboxInput,
@@ -158,7 +172,7 @@ impl OrchHub {
         let had_ack = input.ack_delivery_id.is_some();
         let (initial, initial_run_status) = {
             let mut store = self.lock_store();
-            let res = store.message_check(input.clone())?;
+            let res = store.message_check_with_options(input.clone(), true, now_ms())?;
             let status = store.run_get(&input.run_id)?.status;
             (res, status)
         };
@@ -196,7 +210,7 @@ impl OrchHub {
             let seen_gen = self.notifier.generation();
             let (result, run_status) = {
                 let mut store = self.lock_store();
-                let res = store.message_check(poll_input.clone())?;
+                let res = store.message_check_with_options(poll_input.clone(), false, now_ms())?;
                 let status = store.run_get(&poll_input.run_id)?.status;
                 (res, status)
             };
@@ -222,6 +236,7 @@ impl OrchHub {
 
     pub fn ask_blocking(&self, input: AskQuestionInput, timeout_ms: u64) -> Result<AskResult> {
         let run_id = input.run_id.trim().to_owned();
+        let sender_dispatch_id = input.sender_dispatch_id.clone();
         let (message_id, inserted_new) = {
             let mut store = self.lock_store();
             store.ask_prepare(input)?
@@ -231,6 +246,7 @@ impl OrchHub {
         }
 
         let (initial_reply, initial_run_status) = self.read(|store| {
+            store.verify_dispatch_not_fenced(&sender_dispatch_id)?;
             let reply = store.find_reply(&message_id)?;
             let status = store.run_get(&run_id)?.status;
             Ok((reply, status))
@@ -263,6 +279,7 @@ impl OrchHub {
         loop {
             let seen_gen = self.notifier.generation();
             let (reply, run_status) = self.read(|store| {
+                store.verify_dispatch_not_fenced(&sender_dispatch_id)?;
                 let r = store.find_reply(&message_id)?;
                 let s = store.run_get(&run_id)?.status;
                 Ok((r, s))

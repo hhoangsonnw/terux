@@ -614,6 +614,7 @@ fn handle_worker_start(
         let dispatch = store.dispatch_create(CreateDispatchInput {
             task_id: task.id.clone(),
             parent_dispatch_id,
+            ..Default::default()
         })?;
         let approved_pre_gates = store
             .gate_list(ListGatesInput {

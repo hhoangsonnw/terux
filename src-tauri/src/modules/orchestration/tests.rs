@@ -132,6 +132,7 @@ fn handler_enforces_wrong_terminal_and_missing_run() {
             let dsp = store.dispatch_create(CreateDispatchInput {
                 task_id: task_id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             store.worker_register(RegisterWorkerInput {
                 run_id: run_id.clone(),
@@ -253,6 +254,7 @@ fn handler_mailbox_ask_reply_and_worker_done_end_to_end() {
             let dsp = store.dispatch_create(CreateDispatchInput {
                 task_id: task_id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             store.worker_register(RegisterWorkerInput {
                 run_id: run_id.clone(),
@@ -874,6 +876,52 @@ fn worker_lifecycle_start_list_show_read_stop_release_and_refusals() {
         .code(),
         "worker_not_found"
     );
+
+    // 3-attempt retry circuit-breaker via worker_start refuses attempt 4 before worktree/pane allocation.
+    let (retry_task, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_TASK_CREATE,
+        json!({ "title": "Breaker", "spec": "Retry breaker" }),
+        Some(10),
+    )
+    .unwrap();
+    let retry_tid = retry_task["task"]["id"].as_str().unwrap().to_owned();
+    for attempt in 1..=3 {
+        let (w_res, _) = dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_START,
+            json!({ "taskId": retry_tid, "agent": "claude" }),
+            Some(10),
+        )
+        .unwrap();
+        assert_eq!(w_res["dispatch"]["attempt"], attempt);
+        let p = w_res["paneId"].as_u64().unwrap() as u32;
+        let d = w_res["dispatch"]["id"].as_str().unwrap().to_owned();
+        dispatch_core(
+            &hub,
+            METHOD_ORCH_WORKER_DONE,
+            json!({
+                "taskId": retry_tid,
+                "dispatchId": d,
+                "outcome": "failed",
+                "summary": format!("fail {attempt}")
+            }),
+            Some(p),
+        )
+        .unwrap();
+    }
+    let launches_before_4th = host.sent_commands.lock().unwrap().len();
+    let breaker = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "taskId": retry_tid, "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap_err();
+    assert_eq!(breaker.code(), "retry_limit_exceeded");
+    assert_eq!(host.sent_commands.lock().unwrap().len(), launches_before_4th);
 }
 
 #[test]
@@ -1359,6 +1407,7 @@ fn handler_gate_enforces_strict_coordinator_auth_and_closed_read_vs_wait() {
             let dsp = store.dispatch_create(CreateDispatchInput {
                 task_id: worker_task_id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             store.worker_register(RegisterWorkerInput {
                 run_id: bound_run_id.clone(),
@@ -1508,6 +1557,7 @@ fn handler_gate_enforces_strict_coordinator_auth_and_closed_read_vs_wait() {
             let dsp = store.dispatch_create(CreateDispatchInput {
                 task_id: unbound_task_id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             store.worker_register(RegisterWorkerInput {
                 run_id: unbound_run_id.clone(),
@@ -1598,6 +1648,7 @@ fn handler_gate_enforces_strict_coordinator_auth_and_closed_read_vs_wait() {
             let dsp = store.dispatch_create(CreateDispatchInput {
                 task_id: child_task_id,
                 parent_dispatch_id: Some(parent.id),
+                ..Default::default()
             })?;
             store.worker_register(RegisterWorkerInput {
                 run_id: unbound_run_id.clone(),

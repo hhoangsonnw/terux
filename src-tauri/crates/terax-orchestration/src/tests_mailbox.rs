@@ -46,12 +46,14 @@ fn send_validates_types_bounds_and_recipients() {
         .dispatch_create(CreateDispatchInput {
             task_id: task1.id,
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     let dsp2 = store
         .dispatch_create(CreateDispatchInput {
             task_id: task2.id,
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -173,6 +175,7 @@ fn check_replays_fifo_batch_until_acked_and_separates_later_messages() {
         .dispatch_create(CreateDispatchInput {
             task_id: task.id,
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -315,6 +318,7 @@ fn ask_and_reply_round_trip_with_timeout_and_resume() {
             let dsp = store.dispatch_create(CreateDispatchInput {
                 task_id: task.id,
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             store.worker_register(RegisterWorkerInput {
                 run_id: run.id.clone(),
@@ -443,6 +447,7 @@ fn worker_done_settles_atomically_enforces_pane_and_blocks_duplicate() {
         .dispatch_create(CreateDispatchInput {
             task_id: task.id.clone(),
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     store
@@ -549,10 +554,12 @@ fn notifier_wakes_multiple_waiters_and_enforces_waiter_cap() {
             let d1 = store.dispatch_create(CreateDispatchInput {
                 task_id: t1.id,
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             let d2 = store.dispatch_create(CreateDispatchInput {
                 task_id: t2.id,
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             Ok((run.id, d1.id, d2.id))
         })
@@ -668,10 +675,12 @@ fn coordinator_and_two_workers_end_to_end_round_trip() {
             let d1 = store.dispatch_create(CreateDispatchInput {
                 task_id: t1.id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             let d2 = store.dispatch_create(CreateDispatchInput {
                 task_id: t2.id.clone(),
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             store.worker_register(RegisterWorkerInput {
                 run_id: run.id.clone(),
@@ -908,6 +917,7 @@ fn check_blocking_and_ask_blocking_respect_closed_run_and_existing_replies() {
             let dsp = store.dispatch_create(CreateDispatchInput {
                 task_id: task.id,
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             let task2 = store.task_create(CreateTaskInput {
                 run_id: run.id.clone(),
@@ -918,6 +928,7 @@ fn check_blocking_and_ask_blocking_respect_closed_run_and_existing_replies() {
             let dsp2 = store.dispatch_create(CreateDispatchInput {
                 task_id: task2.id,
                 parent_dispatch_id: None,
+                ..Default::default()
             })?;
             Ok((run.id, dsp.id, dsp2.id))
         })
@@ -1145,6 +1156,7 @@ fn find_reply_ignores_worker_authored_reply_rows() {
         .dispatch_create(CreateDispatchInput {
             task_id: task.id,
             parent_dispatch_id: None,
+            ..Default::default()
         })
         .unwrap();
     let question = store
