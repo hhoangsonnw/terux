@@ -39,6 +39,10 @@ pub fn new_delivery_id() -> Result<String> {
     generate_prefixed("dlv_")
 }
 
+pub fn new_gate_id() -> Result<String> {
+    generate_prefixed("gate_")
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

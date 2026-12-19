@@ -5,6 +5,7 @@ use rusqlite::{Connection, OpenFlags};
 
 pub mod dispatches;
 pub mod error;
+pub mod gates;
 pub mod hub;
 pub mod ids;
 pub mod mailbox;
@@ -17,18 +18,22 @@ pub mod workers;
 #[cfg(test)]
 mod tests_domain;
 #[cfg(test)]
+mod tests_gates;
+#[cfg(test)]
 mod tests_mailbox;
 
 pub use error::{OrchError, Result};
 pub use hub::{Notifier, OrchHub};
 pub use model::{
     AskQuestionInput, AskResult, AskStatus, CheckMailboxInput, CheckResult, CreateDispatchInput,
-    CreateRunInput, CreateTaskInput, Dispatch, DispatchStatus, MAX_CONCURRENT_WAITERS,
-    MAX_DELIVERY_BATCH, MAX_MESSAGE_BODY_BYTES, MAX_NOTE_BYTES, MAX_OBJECTIVE_BYTES,
-    MAX_REPORT_PATH_BYTES, MAX_SERVER_WAIT_MS, MAX_SPEC_BYTES, MAX_SUMMARY_BYTES, MAX_TITLE_BYTES,
-    MAX_WORKER_DEPTH, Message, MessageType, RecipientRole, RegisterWorkerInput, ReplyMessageInput,
-    Run, RunStatus, RunSummary, SendMessageInput, SenderRole, Task, TaskStatus, TerminalState,
-    UpdateTaskInput, Worker, WorkerDoneInput, WorkerDoneResult,
+    CreateGateInput, CreateRunInput, CreateTaskInput, Dispatch, DispatchStatus, Gate, GateStage,
+    GateStatus, ListGatesInput, MAX_CONCURRENT_WAITERS, MAX_DELIVERY_BATCH, MAX_GATE_OPTION_BYTES,
+    MAX_GATE_OPTIONS, MAX_GATE_QUESTION_BYTES, MAX_GATE_RESOLUTION_BYTES, MAX_MESSAGE_BODY_BYTES,
+    MAX_NOTE_BYTES, MAX_OBJECTIVE_BYTES, MAX_REPORT_PATH_BYTES, MAX_SERVER_WAIT_MS, MAX_SPEC_BYTES,
+    MAX_SUMMARY_BYTES, MAX_TITLE_BYTES, MAX_WORKER_DEPTH, Message, MessageType, RecipientRole,
+    RegisterWorkerInput, ReplyMessageInput, ResolveGateInput, ResolveGateResult, Run, RunStatus,
+    RunSummary, SendMessageInput, SenderRole, Task, TaskStatus, TerminalState, UpdateTaskInput,
+    WaitGateResult, Worker, WorkerDoneInput, WorkerDoneResult,
 };
 pub use schema::SCHEMA_VERSION;
 
@@ -112,9 +117,9 @@ mod tests {
     }
 
     #[test]
-    fn open_in_memory_initializes_schema_v1_and_all_tables() {
+    fn open_in_memory_initializes_schema_v2_and_all_tables() {
         let store = Store::open_in_memory().expect("open in-memory store");
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
         assert!(store.foreign_keys_enabled().unwrap());
 
         let tables = sqlite_objects(store.conn(), "table");
@@ -124,6 +129,7 @@ mod tests {
             "task_deps",
             "dispatches",
             "workers",
+            "gates",
             "messages",
             "deliveries",
             "delivery_messages",
@@ -141,6 +147,8 @@ mod tests {
             "idx_dispatches_run_status",
             "idx_workers_run_pane",
             "idx_workers_pane_terminal",
+            "idx_gates_run_status",
+            "idx_gates_task_stage",
             "idx_messages_inbox",
             "idx_messages_reply_to",
             "idx_deliveries_unacked",
@@ -158,7 +166,7 @@ mod tests {
 
         {
             let store = Store::open(&db_path).expect("initial file open");
-            assert_eq!(store.schema_version().unwrap(), 1);
+            assert_eq!(store.schema_version().unwrap(), 2);
             assert!(store.journal_mode().unwrap().eq_ignore_ascii_case("wal"));
             assert!(store.foreign_keys_enabled().unwrap());
 
@@ -173,7 +181,7 @@ mod tests {
         }
 
         let reopened = Store::open(&db_path).expect("reopen file store");
-        assert_eq!(reopened.schema_version().unwrap(), 1);
+        assert_eq!(reopened.schema_version().unwrap(), 2);
         assert!(reopened.journal_mode().unwrap().eq_ignore_ascii_case("wal"));
         let objective: String = reopened
             .conn()
@@ -258,19 +266,105 @@ mod tests {
             let store = Store::open(&db_path).expect("initial open");
             store.conn().execute_batch("PRAGMA user_version = 99;").unwrap();
         }
-        let err = match Store::open(&db_path) {
-            Ok(_) => panic!("expected schema_too_new error"),
-            Err(err) => err,
-        };
+        let err_v3 = Store::open(&db_path).err().unwrap();
         assert_eq!(
-            err,
+            err_v3,
             OrchError::SchemaTooNew {
                 found: 99,
-                supported: 1
+                supported: 2
             }
         );
-        assert_eq!(err.code(), "schema_too_new");
-        assert!(err.to_string().contains("99"));
+        assert_eq!(err_v3.code(), "schema_too_new");
+        assert!(err_v3.to_string().contains("99"));
+
+        // Boundary SCHEMA_VERSION + 1 via OrchHub::open and negative user_version.
+        {
+            let store = Store::open(dir.path().join("boundary.sqlite3")).unwrap();
+            store.conn().execute_batch("PRAGMA user_version = 3;").unwrap();
+        }
+        assert_eq!(
+            OrchHub::open(dir.path().join("boundary.sqlite3"))
+                .err()
+                .unwrap()
+                .code(),
+            "schema_too_new"
+        );
+        {
+            let store = Store::open(dir.path().join("neg.sqlite3")).unwrap();
+            store.conn().execute_batch("PRAGMA user_version = -1;").unwrap();
+        }
+        let neg_err = Store::open(dir.path().join("neg.sqlite3")).err().unwrap();
+        assert_eq!(neg_err.code(), "db_error");
+        assert!(neg_err.to_string().contains("-1"));
+    }
+
+    #[test]
+    fn v1_corrupt_fk_rolls_back_and_v2_ddl_constraints_reject_invalid_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_v1 = dir.path().join("corrupt_v1.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&bad_v1).unwrap();
+            conn.execute_batch(schema::V1_SCHEMA_SQL).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            conn.execute(
+                "INSERT INTO tasks (id, run_id, title, spec, status, created_at_ms, updated_at_ms)
+                 VALUES ('t_orphan', 'run_ghost', 'Bad', 'Spec', 'pending', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let err = Store::open(&bad_v1).err().unwrap();
+        assert_eq!(err.code(), "db_error");
+        assert!(err.to_string().contains("foreign key violation"));
+
+        let verify = rusqlite::Connection::open(&bad_v1).unwrap();
+        let ver: i32 = verify
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+        assert!(!sqlite_objects(&verify, "table").contains("gates"));
+
+        // Exercise v2 DDL CHECK and FK constraints.
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.conn();
+        conn.execute(
+            "INSERT INTO runs (id, objective, status, created_at_ms) VALUES ('r1', 'Obj', 'open', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, run_id, title, spec, status, created_at_ms, updated_at_ms)
+             VALUES ('t1', 'r1', 'T1', 'Spec', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dispatches (id, run_id, task_id, attempt, depth, status, lease_ttl_ms, created_at_ms)
+             VALUES ('d1', 'r1', 't1', 1, 1, 'failed', 1000, 2)",
+            [],
+        )
+        .unwrap();
+
+        for bad_sql in [
+            "INSERT INTO gates (id, run_id, task_id, stage, question, status, created_at_ms)
+             VALUES ('g1', 'r1', 't1', 'mid_flight', 'Q', 'pending', 1)",
+            "INSERT INTO gates (id, run_id, task_id, stage, question, status, resolution, created_at_ms)
+             VALUES ('g2', 'r1', 't1', 'pre_dispatch', 'Q', 'pending', 'res', 1)",
+            "INSERT INTO gates (id, run_id, task_id, stage, question, status, resolution, created_at_ms)
+             VALUES ('g3', 'r1', 't1', 'pre_dispatch', 'Q', 'approved', NULL, 1)",
+            "INSERT INTO gates (id, run_id, task_id, stage, question, status, superseded_by_dispatch_id, created_at_ms)
+             VALUES ('g4', 'r1', 't1', 'post_completion', 'Q', 'pending', 'd1', 1)",
+            "INSERT INTO gates (id, run_id, task_id, stage, question, status, resolution, superseded_by_dispatch_id, created_at_ms, resolved_at_ms)
+             VALUES ('g5', 'r1', 't1', 'pre_dispatch', 'Q', 'rejected', 'no', 'd1', 1, 2)",
+            "INSERT INTO dispatches (id, run_id, task_id, attempt, depth, status, lease_ttl_ms, created_at_ms)
+             VALUES ('d_bad_ttl', 'r1', 't1', 2, 1, 'failed', 0, 2)",
+            "INSERT INTO workers (id, run_id, dispatch_id, pane_id, tab_id, space_id, worktree_path, agent, terminal_state, owns_terminal, created_at_ms)
+             VALUES ('w_bad', 'r1', 'd1', 1, 1, 'sp', '/tmp', 'codex', 'live', 2, 2)",
+        ] {
+            assert!(conn.execute(bad_sql, []).is_err(), "expected failure for: {bad_sql}");
+        }
+        assert!(ids::now_ms() > 0);
     }
 
     #[test]
@@ -298,6 +392,7 @@ mod tests {
                 ids::new_delivery_id().unwrap(),
                 "dlv_",
             ),
+            (ids::new_gate_id().unwrap(), ids::new_gate_id().unwrap(), "gate_"),
         ];
         for (a, b, prefix) in samples {
             assert_ne!(a, b);
@@ -313,13 +408,13 @@ mod tests {
     }
 
     #[test]
-    fn error_codes_match_all_21_canonical_strings() {
+    fn error_codes_match_all_26_canonical_strings() {
         let cases = [
             (OrchError::InvalidParams("x".into()), "invalid_params"),
             (
                 OrchError::SchemaTooNew {
-                    found: 2,
-                    supported: 1,
+                    found: 3,
+                    supported: 2,
                 },
                 "schema_too_new",
             ),
@@ -354,8 +449,13 @@ mod tests {
                 OrchError::DeliveryNotFound("x".into()),
                 "delivery_not_found",
             ),
+            (OrchError::GateNotFound("x".into()), "gate_not_found"),
+            (OrchError::GatePending("x".into()), "gate_pending"),
+            (OrchError::GateRejected("x".into()), "gate_rejected"),
+            (OrchError::ConsumerFenced("x".into()), "consumer_fenced"),
             (OrchError::WrongTerminal("x".into()), "wrong_terminal"),
             (OrchError::DepthExceeded { max: 3 }, "depth_exceeded"),
+            (OrchError::RetryLimitExceeded { max: 3 }, "retry_limit_exceeded"),
             (OrchError::TooManyWaiters { max: 8 }, "too_many_waiters"),
             (
                 OrchError::UnsupportedAgent("x".into()),
@@ -367,7 +467,7 @@ mod tests {
             ),
             (OrchError::Db("x".into()), "db_error"),
         ];
-        assert_eq!(cases.len(), 21);
+        assert_eq!(cases.len(), 26);
         for (err, expected) in cases {
             assert_eq!(err.code(), expected);
             assert!(!err.to_string().is_empty());

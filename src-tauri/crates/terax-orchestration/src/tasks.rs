@@ -4,6 +4,10 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::Store;
 use crate::error::{OrchError, Result};
+use crate::gates::{
+    cancel_pending_gates_for_task_in_tx, check_manual_completion_gates_in_conn,
+    check_no_rejected_post_gates_in_conn, check_pre_dispatch_gates_in_conn,
+};
 use crate::ids::{new_task_id, now_ms};
 use crate::model::{
     CreateTaskInput, MAX_NOTE_BYTES, MAX_SPEC_BYTES, MAX_TITLE_BYTES, Task, TaskStatus,
@@ -107,6 +111,43 @@ pub(crate) fn list_tasks_in_conn(
         }
     }
     Ok(tasks)
+}
+
+pub(crate) fn check_task_dependencies_completed_in_conn(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<()> {
+    let mut dep_stmt = conn.prepare(
+        "SELECT t.id
+         FROM task_deps d
+         JOIN tasks t ON t.id = d.depends_on_task_id
+         WHERE d.task_id = ?1 AND t.status != 'completed'
+         ORDER BY t.id ASC",
+    )?;
+    let blocking_deps: Vec<String> = dep_stmt
+        .query_map([task_id], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !blocking_deps.is_empty() {
+        return Err(OrchError::DependenciesPending(format!(
+            "task '{task_id}' is blocked by incomplete dependencies: {}",
+            blocking_deps.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_task_in_post_gate_hold_in_conn(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<bool> {
+    let hold: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT status, post_gate_hold FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(matches!(hold, Some((ref status, 1)) if status == "in_progress"))
 }
 
 fn is_valid_manual_transition(from: TaskStatus, to: TaskStatus) -> bool {
@@ -228,9 +269,26 @@ impl Store {
             )));
         }
 
+        if matches!(input.status, TaskStatus::InProgress | TaskStatus::Completed) {
+            check_task_dependencies_completed_in_conn(&tx, &task.id)?;
+        }
+
+        if input.status == TaskStatus::InProgress {
+            check_pre_dispatch_gates_in_conn(&tx, &task.id)?;
+            if task.status == TaskStatus::Failed {
+                check_no_rejected_post_gates_in_conn(&tx, &task.id)?;
+            }
+        } else if input.status == TaskStatus::Completed {
+            check_manual_completion_gates_in_conn(&tx, &task.id)?;
+        } else if input.status == TaskStatus::Cancelled {
+            cancel_pending_gates_for_task_in_tx(&tx, &task.id, now)?;
+        }
+
         let next_note = note.or(task.note);
         tx.execute(
-            "UPDATE tasks SET status = ?1, note = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            "UPDATE tasks
+             SET status = ?1, note = ?2, post_gate_hold = 0, updated_at_ms = ?3
+             WHERE id = ?4",
             params![input.status.as_str(), next_note, now, task.id],
         )?;
         tx.commit()?;

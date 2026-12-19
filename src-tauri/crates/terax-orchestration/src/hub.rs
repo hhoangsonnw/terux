@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use crate::Store;
 use crate::error::{OrchError, Result};
 use crate::model::{
-    AskQuestionInput, AskResult, AskStatus, CheckMailboxInput, CheckResult, MAX_CONCURRENT_WAITERS,
-    MAX_SERVER_WAIT_MS,
+    AskQuestionInput, AskResult, AskStatus, CheckMailboxInput, CheckResult, GateStatus,
+    MAX_CONCURRENT_WAITERS, MAX_SERVER_WAIT_MS, RunStatus, WaitGateResult,
 };
 
 pub struct Notifier {
@@ -156,15 +156,23 @@ impl OrchHub {
         timeout_ms: u64,
     ) -> Result<CheckResult> {
         let had_ack = input.ack_delivery_id.is_some();
-        let initial = {
+        let (initial, initial_run_status) = {
             let mut store = self.lock_store();
-            store.message_check(input.clone())?
+            let res = store.message_check(input.clone())?;
+            let status = store.run_get(&input.run_id)?.status;
+            (res, status)
         };
         if had_ack {
             self.notifier.notify();
         }
         if !initial.messages.is_empty() || !wait {
             return Ok(initial);
+        }
+        if initial_run_status == RunStatus::Closed {
+            return Err(OrchError::RunClosed(format!(
+                "orchestration run '{}' closed while waiting for messages",
+                input.run_id
+            )));
         }
 
         let clamped_ms = timeout_ms.min(MAX_SERVER_WAIT_MS);
@@ -186,12 +194,20 @@ impl OrchHub {
         loop {
             // Capture generation BEFORE locking store so no commit can slip between query and wait.
             let seen_gen = self.notifier.generation();
-            let result = {
+            let (result, run_status) = {
                 let mut store = self.lock_store();
-                store.message_check(poll_input.clone())?
+                let res = store.message_check(poll_input.clone())?;
+                let status = store.run_get(&poll_input.run_id)?.status;
+                (res, status)
             };
             if !result.messages.is_empty() {
                 return Ok(result);
+            }
+            if run_status == RunStatus::Closed {
+                return Err(OrchError::RunClosed(format!(
+                    "orchestration run '{}' closed while waiting for messages",
+                    poll_input.run_id
+                )));
             }
             if Instant::now() >= deadline {
                 return Ok(CheckResult {
@@ -205,6 +221,7 @@ impl OrchHub {
     }
 
     pub fn ask_blocking(&self, input: AskQuestionInput, timeout_ms: u64) -> Result<AskResult> {
+        let run_id = input.run_id.trim().to_owned();
         let (message_id, inserted_new) = {
             let mut store = self.lock_store();
             store.ask_prepare(input)?
@@ -213,12 +230,22 @@ impl OrchHub {
             self.notifier.notify();
         }
 
-        if let Some(reply) = self.read(|store| store.find_reply(&message_id))? {
+        let (initial_reply, initial_run_status) = self.read(|store| {
+            let reply = store.find_reply(&message_id)?;
+            let status = store.run_get(&run_id)?.status;
+            Ok((reply, status))
+        })?;
+        if let Some(reply) = initial_reply {
             return Ok(AskResult {
                 status: AskStatus::Answered,
                 message_id,
                 reply: Some(reply),
             });
+        }
+        if initial_run_status == RunStatus::Closed {
+            return Err(OrchError::RunClosed(format!(
+                "orchestration run '{run_id}' closed while awaiting reply to '{message_id}'"
+            )));
         }
 
         let clamped_ms = timeout_ms.min(MAX_SERVER_WAIT_MS);
@@ -235,18 +262,99 @@ impl OrchHub {
 
         loop {
             let seen_gen = self.notifier.generation();
-            if let Some(reply) = self.read(|store| store.find_reply(&message_id))? {
+            let (reply, run_status) = self.read(|store| {
+                let r = store.find_reply(&message_id)?;
+                let s = store.run_get(&run_id)?.status;
+                Ok((r, s))
+            })?;
+            if let Some(reply) = reply {
                 return Ok(AskResult {
                     status: AskStatus::Answered,
                     message_id,
                     reply: Some(reply),
                 });
             }
+            if run_status == RunStatus::Closed {
+                return Err(OrchError::RunClosed(format!(
+                    "orchestration run '{run_id}' closed while awaiting reply to '{message_id}'"
+                )));
+            }
             if Instant::now() >= deadline {
                 return Ok(AskResult {
                     status: AskStatus::Pending,
                     message_id,
                     reply: None,
+                });
+            }
+            self.notifier.wait_for_change(seen_gen, deadline);
+        }
+    }
+
+    pub fn gate_wait_blocking(
+        &self,
+        gate_id: &str,
+        wait: bool,
+        timeout_ms: u64,
+    ) -> Result<WaitGateResult> {
+        let initial = self.read(|store| {
+            let gate = store.gate_get(gate_id)?;
+            let run = store.run_get(&gate.run_id)?;
+            Ok((gate, run.status))
+        })?;
+        let (gate, run_status) = initial;
+        if gate.status != GateStatus::Pending {
+            return Ok(WaitGateResult {
+                gate,
+                timed_out: false,
+            });
+        }
+        if run_status == RunStatus::Closed {
+            return Err(OrchError::RunClosed(format!(
+                "orchestration run '{}' closed while gate '{}' was pending",
+                gate.run_id, gate.id
+            )));
+        }
+        if !wait {
+            return Ok(WaitGateResult {
+                gate,
+                timed_out: false,
+            });
+        }
+
+        let clamped_ms = timeout_ms.min(MAX_SERVER_WAIT_MS);
+        if clamped_ms == 0 {
+            return Ok(WaitGateResult {
+                gate,
+                timed_out: true,
+            });
+        }
+
+        let _waiter = self.notifier.try_acquire_waiter()?;
+        let deadline = Instant::now() + Duration::from_millis(clamped_ms);
+
+        loop {
+            let seen_gen = self.notifier.generation();
+            let (gate, run_status) = self.read(|store| {
+                let gate = store.gate_get(gate_id)?;
+                let run = store.run_get(&gate.run_id)?;
+                Ok((gate, run.status))
+            })?;
+            if gate.status != GateStatus::Pending {
+                return Ok(WaitGateResult {
+                    gate,
+                    timed_out: false,
+                });
+            }
+            if run_status == RunStatus::Closed {
+                return Err(OrchError::RunClosed(format!(
+                    "orchestration run '{}' closed while gate '{}' was pending",
+                    gate.run_id, gate.id
+                )));
+            }
+            if Instant::now() >= deadline {
+                return Ok(WaitGateResult {
+                    gate,
+                    timed_out: true,
                 });
             }
             self.notifier.wait_for_change(seen_gen, deadline);

@@ -889,3 +889,237 @@ fn coordinator_and_two_workers_end_to_end_round_trip() {
             .all(|w| w.terminal_state == TerminalState::Released)
     );
 }
+
+#[test]
+fn check_blocking_and_ask_blocking_respect_closed_run_and_existing_replies() {
+    let hub = Arc::new(OrchHub::open_in_memory().unwrap());
+    let (run_id, d1_id, d2_id) = hub
+        .write(|store| {
+            let run = store.run_create(CreateRunInput {
+                objective: "Closed waiter semantics".into(),
+                coordinator_pane_id: Some(1),
+            })?;
+            let task = store.task_create(CreateTaskInput {
+                run_id: run.id.clone(),
+                title: "T".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let dsp = store.dispatch_create(CreateDispatchInput {
+                task_id: task.id,
+                parent_dispatch_id: None,
+            })?;
+            let task2 = store.task_create(CreateTaskInput {
+                run_id: run.id.clone(),
+                title: "T2".into(),
+                spec: "S2".into(),
+                deps: vec![],
+            })?;
+            let dsp2 = store.dispatch_create(CreateDispatchInput {
+                task_id: task2.id,
+                parent_dispatch_id: None,
+            })?;
+            Ok((run.id, dsp.id, dsp2.id))
+        })
+        .unwrap();
+
+    // Post an answered question, an unanswered question, and a note, then close the run.
+    let (q_answered, _) = hub
+        .write(|store| {
+            store.ask_prepare(AskQuestionInput {
+                run_id: format!(" {run_id} "),
+                sender_dispatch_id: d1_id.clone(),
+                caller_pane_id: None,
+                body: Some("Q1?".into()),
+                resume_message_id: None,
+            })
+        })
+        .unwrap();
+    hub.write(|store| {
+        store.message_reply(ReplyMessageInput {
+            message_id: q_answered.clone(),
+            body: "Ans 1".into(),
+            coordinator_pane_id: Some(1),
+        })
+    })
+    .unwrap();
+
+    let (q_unanswered, _) = hub
+        .write(|store| {
+            store.ask_prepare(AskQuestionInput {
+                run_id: run_id.clone(),
+                sender_dispatch_id: d1_id.clone(),
+                caller_pane_id: None,
+                body: Some("Q2?".into()),
+                resume_message_id: None,
+            })
+        })
+        .unwrap();
+
+    // Drain Q1/Q2 from coordinator inbox before queueing a trailing note for post-close drain.
+    let batch1 = hub
+        .check_blocking(
+            CheckMailboxInput {
+                run_id: run_id.clone(),
+                recipient_role: RecipientRole::Coordinator,
+                recipient_dispatch_id: None,
+                ack_delivery_id: None,
+                types: vec![],
+            },
+            false,
+            0,
+        )
+        .unwrap();
+    assert_eq!(batch1.messages.len(), 2);
+
+    // Send a trailing note after closing or before closing, and keep one unanswered ask in-flight.
+    hub.write(|store| {
+        store.message_send(SendMessageInput {
+            run_id: run_id.clone(),
+            sender_role: SenderRole::Worker,
+            sender_dispatch_id: Some(d1_id.clone()),
+            recipient_role: RecipientRole::Coordinator,
+            recipient_dispatch_id: None,
+            msg_type: MessageType::Note,
+            body: "Final note".into(),
+            reply_to_message_id: None,
+            metadata: None,
+        })
+    })
+    .unwrap();
+
+    let hub_ask = Arc::clone(&hub);
+    let r_ask = run_id.clone();
+    let d_ask = d1_id.clone();
+    let q_wait = q_unanswered.clone();
+    let ask_waiter = thread::spawn(move || {
+        hub_ask.ask_blocking(
+            AskQuestionInput {
+                run_id: r_ask,
+                sender_dispatch_id: d_ask,
+                caller_pane_id: None,
+                body: None,
+                resume_message_id: Some(q_wait),
+            },
+            5_000,
+        )
+    });
+
+    // Also block an in-flight worker check_blocking waiter on empty d2_id inbox before run_close.
+    let hub_chk = Arc::clone(&hub);
+    let r_chk = run_id.clone();
+    let d_chk = d2_id;
+    let check_waiter = thread::spawn(move || {
+        hub_chk.check_blocking(
+            CheckMailboxInput {
+                run_id: r_chk,
+                recipient_role: RecipientRole::Worker,
+                recipient_dispatch_id: Some(d_chk),
+                ack_delivery_id: None,
+                types: vec![],
+            },
+            true,
+            5_000,
+        )
+    });
+
+    let wait_start = std::time::Instant::now();
+    while hub.notifier().active_waiters() < 2
+        && wait_start.elapsed() < Duration::from_secs(2)
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(hub.notifier().active_waiters(), 2);
+    hub.write(|store| store.run_close(&run_id)).unwrap();
+
+    // Both in-flight ask_blocking and check_blocking abort promptly with RunClosed on run_close.
+    assert_eq!(ask_waiter.join().unwrap().unwrap_err().code(), "run_closed");
+    assert_eq!(
+        check_waiter.join().unwrap().unwrap_err().code(),
+        "run_closed"
+    );
+    assert_eq!(hub.notifier().active_waiters(), 0);
+
+    // Already-answered question remains readable even on closed run.
+    let answered_res = hub
+        .ask_blocking(
+            AskQuestionInput {
+                run_id: run_id.clone(),
+                sender_dispatch_id: d1_id.clone(),
+                caller_pane_id: None,
+                body: None,
+                resume_message_id: Some(q_answered),
+            },
+            5_000,
+        )
+        .unwrap();
+    assert_eq!(answered_res.status, AskStatus::Answered);
+    assert_eq!(answered_res.reply.unwrap().body, "Ans 1");
+
+    // Resuming unanswered question on closed run fails immediately.
+    assert_eq!(
+        hub.ask_blocking(
+            AskQuestionInput {
+                run_id: run_id.clone(),
+                sender_dispatch_id: d1_id,
+                caller_pane_id: None,
+                body: None,
+                resume_message_id: Some(q_unanswered),
+            },
+            5_000,
+        )
+        .unwrap_err()
+        .code(),
+        "run_closed"
+    );
+
+    // Non-blocking check_blocking still drains unread messages after run_close and acks cleanly.
+    let drain = hub
+        .check_blocking(
+            CheckMailboxInput {
+                run_id: run_id.clone(),
+                recipient_role: RecipientRole::Coordinator,
+                recipient_dispatch_id: None,
+                ack_delivery_id: batch1.delivery_id,
+                types: vec![],
+            },
+            false,
+            0,
+        )
+        .unwrap();
+    assert_eq!(drain.messages.len(), 1);
+    assert_eq!(drain.messages[0].body, "Final note");
+
+    // Non-blocking check when empty returns Ok(empty) even on closed run; wait=true fails with run_closed.
+    let empty_nowait = hub
+        .check_blocking(
+            CheckMailboxInput {
+                run_id: run_id.clone(),
+                recipient_role: RecipientRole::Coordinator,
+                recipient_dispatch_id: None,
+                ack_delivery_id: drain.delivery_id,
+                types: vec![],
+            },
+            false,
+            0,
+        )
+        .unwrap();
+    assert!(empty_nowait.messages.is_empty());
+
+    assert_eq!(
+        hub.check_blocking(
+            CheckMailboxInput {
+                run_id,
+                recipient_role: RecipientRole::Coordinator,
+                recipient_dispatch_id: None,
+                ack_delivery_id: None,
+                types: vec![],
+            },
+            true,
+            5_000,
+        )
+        .unwrap_err()
+        .code(),
+        "run_closed"
+    );
+}

@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use crate::Store;
 use crate::dispatches::list_dispatches_for_run_in_conn;
 use crate::error::{OrchError, Result};
+use crate::gates::list_gates_for_run_in_conn;
 use crate::ids::{new_run_id, now_ms};
 use crate::model::{
     CreateRunInput, MAX_OBJECTIVE_BYTES, Run, RunStatus, RunSummary, u32_from_i64,
@@ -127,11 +128,13 @@ impl Store {
         let tasks = list_tasks_in_conn(&tx, &run.id, None)?;
         let dispatches = list_dispatches_for_run_in_conn(&tx, &run.id)?;
         let workers = list_workers_for_run_in_conn(&tx, &run.id)?;
+        let gates = list_gates_for_run_in_conn(&tx, &run.id)?;
         Ok(RunSummary {
             run,
             tasks,
             dispatches,
             workers,
+            gates,
         })
     }
 

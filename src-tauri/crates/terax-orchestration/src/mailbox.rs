@@ -4,16 +4,15 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde_json::json;
 
 use crate::Store;
-use crate::dispatches::get_dispatch_in_conn;
+use crate::dispatches::{get_dispatch_in_conn, settle_dispatch_in_tx};
 use crate::error::{OrchError, Result};
 use crate::ids::{new_delivery_id, new_message_id, now_ms};
 use crate::model::{
     AskQuestionInput, CheckMailboxInput, CheckResult, DispatchStatus, MAX_DELIVERY_BATCH,
     MAX_MESSAGE_BODY_BYTES, MAX_SUMMARY_BYTES, Message, MessageType, RecipientRole,
-    ReplyMessageInput, SendMessageInput, SenderRole, SettleDispatchInput, WorkerDoneInput,
-    WorkerDoneResult, validate_bounded_text, validate_raw_non_empty_text,
+    ReplyMessageInput, SendMessageInput, SenderRole, SettleDispatchInput, TaskStatus,
+    WorkerDoneInput, WorkerDoneResult, validate_bounded_text, validate_raw_non_empty_text,
 };
-use crate::dispatches::settle_dispatch_in_tx;
 use crate::runs::{get_run_in_conn, require_open_run_in_conn};
 use crate::workers::verify_worker_pane_in_conn;
 
@@ -428,11 +427,12 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run = get_run_in_conn(&tx, &input.run_id)?;
         let dispatch = get_dispatch_in_conn(&tx, &input.sender_dispatch_id)?;
-        if dispatch.run_id != input.run_id {
+        if dispatch.run_id != run.id {
             return Err(OrchError::InvalidParams(format!(
                 "dispatch '{}' belongs to run '{}', expected '{}'",
-                dispatch.id, dispatch.run_id, input.run_id
+                dispatch.id, dispatch.run_id, run.id
             )));
         }
         verify_worker_pane_in_conn(&tx, &dispatch.id, input.caller_pane_id)?;
@@ -443,7 +443,7 @@ impl Store {
             )),
             (None, Some(resume_id)) => {
                 let msg = get_message_by_id_in_conn(&tx, resume_id)?;
-                if msg.run_id != input.run_id
+                if msg.run_id != run.id
                     || msg.msg_type != MessageType::Question
                     || msg.sender_dispatch_id.as_deref() != Some(dispatch.id.as_str())
                 {
@@ -456,7 +456,7 @@ impl Store {
                 Ok((msg.id, false))
             }
             (Some(raw_body), None) => {
-                require_open_run_in_conn(&tx, &input.run_id)?;
+                require_open_run_in_conn(&tx, &run.id)?;
                 if dispatch.status != DispatchStatus::Active {
                     return Err(OrchError::AlreadySettled(format!(
                         "cannot ask question after dispatch '{}' settled ({})",
@@ -575,7 +575,7 @@ impl Store {
         }
         verify_worker_pane_in_conn(&tx, &existing.id, input.caller_pane_id)?;
 
-        let (dispatch, task) = settle_dispatch_in_tx(
+        let (dispatch, task, pending_post_gate_ids) = settle_dispatch_in_tx(
             &tx,
             &existing.id,
             SettleDispatchInput {
@@ -587,13 +587,17 @@ impl Store {
             now,
         )?;
 
-        let metadata = json!({
-            "taskId": task.id,
-            "dispatchId": dispatch.id,
-            "outcome": dispatch.status.as_str(),
-            "filesModified": dispatch.files_modified,
-            "reportPath": dispatch.report_path,
-        });
+        let mut metadata_map = serde_json::Map::from_iter([
+            ("taskId".to_owned(), json!(task.id)),
+            ("dispatchId".to_owned(), json!(dispatch.id)),
+            ("outcome".to_owned(), json!(dispatch.status.as_str())),
+            ("filesModified".to_owned(), json!(dispatch.files_modified)),
+            ("reportPath".to_owned(), json!(dispatch.report_path)),
+        ]);
+        if task.status == TaskStatus::InProgress && !pending_post_gate_ids.is_empty() {
+            metadata_map.insert("pendingPostGateIds".to_owned(), json!(pending_post_gate_ids));
+        }
+        let metadata = serde_json::Value::Object(metadata_map);
         let message = insert_message_in_tx(
             &tx,
             InsertMessageParams {

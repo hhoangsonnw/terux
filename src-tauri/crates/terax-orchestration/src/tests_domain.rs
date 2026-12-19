@@ -545,3 +545,119 @@ fn dispatch_settle_round_trips_files_blocks_double_settle_and_populates_run_show
     assert_eq!(summary.tasks.len(), 1);
     assert_eq!(summary.dispatches, vec![settled]);
 }
+
+#[test]
+fn task_update_enforces_dependencies_on_start_and_allows_cancel() {
+    let mut store = Store::open_in_memory().unwrap();
+    let run = store
+        .run_create(CreateRunInput {
+            objective: "Manual DAG guard".into(),
+            coordinator_pane_id: None,
+        })
+        .unwrap();
+    let upstream = store
+        .task_create(CreateTaskInput {
+            run_id: run.id.clone(),
+            title: "Upstream".into(),
+            spec: "First".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let downstream = store
+        .task_create(CreateTaskInput {
+            run_id: run.id.clone(),
+            title: "Downstream".into(),
+            spec: "Second".into(),
+            deps: vec![upstream.id.clone()],
+        })
+        .unwrap();
+    let cancellable = store
+        .task_create(CreateTaskInput {
+            run_id: run.id,
+            title: "Cancellable".into(),
+            spec: "Cancel me".into(),
+            deps: vec![upstream.id.clone()],
+        })
+        .unwrap();
+
+    // Pending upstream blocks Pending -> InProgress.
+    assert_eq!(
+        store
+            .task_update(UpdateTaskInput {
+                task_id: downstream.id.clone(),
+                status: TaskStatus::InProgress,
+                note: None,
+            })
+            .unwrap_err()
+            .code(),
+        "dependencies_pending"
+    );
+
+    // Failed upstream also blocks Pending -> InProgress.
+    store
+        .task_update(UpdateTaskInput {
+            task_id: upstream.id.clone(),
+            status: TaskStatus::InProgress,
+            note: None,
+        })
+        .unwrap();
+    store
+        .task_update(UpdateTaskInput {
+            task_id: upstream.id.clone(),
+            status: TaskStatus::Failed,
+            note: None,
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .task_update(UpdateTaskInput {
+                task_id: downstream.id.clone(),
+                status: TaskStatus::InProgress,
+                note: None,
+            })
+            .unwrap_err()
+            .code(),
+        "dependencies_pending"
+    );
+
+    // Incomplete upstream never blocks Pending -> Cancelled.
+    let cancelled = store
+        .task_update(UpdateTaskInput {
+            task_id: cancellable.id,
+            status: TaskStatus::Cancelled,
+            note: Some("Dropped early".into()),
+        })
+        .unwrap();
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+
+    // Complete upstream -> downstream manual Pending -> InProgress -> Completed succeeds.
+    store
+        .task_update(UpdateTaskInput {
+            task_id: upstream.id.clone(),
+            status: TaskStatus::InProgress,
+            note: None,
+        })
+        .unwrap();
+    store
+        .task_update(UpdateTaskInput {
+            task_id: upstream.id,
+            status: TaskStatus::Completed,
+            note: None,
+        })
+        .unwrap();
+    store
+        .task_update(UpdateTaskInput {
+            task_id: downstream.id.clone(),
+            status: TaskStatus::InProgress,
+            note: None,
+        })
+        .unwrap();
+    let done = store
+        .task_update(UpdateTaskInput {
+            task_id: downstream.id,
+            status: TaskStatus::Completed,
+            note: None,
+        })
+        .unwrap();
+    assert_eq!(done.status, TaskStatus::Completed);
+}

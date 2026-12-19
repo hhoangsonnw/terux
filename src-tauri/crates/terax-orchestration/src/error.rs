@@ -19,8 +19,13 @@ pub enum OrchError {
     WorkerNotFound(String),
     MessageNotFound(String),
     DeliveryNotFound(String),
+    GateNotFound(String),
+    GatePending(String),
+    GateRejected(String),
+    ConsumerFenced(String),
     WrongTerminal(String),
     DepthExceeded { max: u32 },
+    RetryLimitExceeded { max: u32 },
     TooManyWaiters { max: usize },
     UnsupportedAgent(String),
     WorkerStartFailed(String),
@@ -45,8 +50,13 @@ impl OrchError {
             Self::WorkerNotFound(_) => "worker_not_found",
             Self::MessageNotFound(_) => "message_not_found",
             Self::DeliveryNotFound(_) => "delivery_not_found",
+            Self::GateNotFound(_) => "gate_not_found",
+            Self::GatePending(_) => "gate_pending",
+            Self::GateRejected(_) => "gate_rejected",
+            Self::ConsumerFenced(_) => "consumer_fenced",
             Self::WrongTerminal(_) => "wrong_terminal",
             Self::DepthExceeded { .. } => "depth_exceeded",
+            Self::RetryLimitExceeded { .. } => "retry_limit_exceeded",
             Self::TooManyWaiters { .. } => "too_many_waiters",
             Self::UnsupportedAgent(_) => "unsupported_agent",
             Self::WorkerStartFailed(_) => "worker_start_failed",
@@ -72,6 +82,10 @@ impl fmt::Display for OrchError {
             | Self::WorkerNotFound(msg)
             | Self::MessageNotFound(msg)
             | Self::DeliveryNotFound(msg)
+            | Self::GateNotFound(msg)
+            | Self::GatePending(msg)
+            | Self::GateRejected(msg)
+            | Self::ConsumerFenced(msg)
             | Self::WrongTerminal(msg)
             | Self::UnsupportedAgent(msg)
             | Self::WorkerStartFailed(msg)
@@ -82,6 +96,9 @@ impl fmt::Display for OrchError {
             ),
             Self::DepthExceeded { max } => {
                 write!(f, "worker nesting depth exceeds maximum of {max}")
+            }
+            Self::RetryLimitExceeded { max } => {
+                write!(f, "task retry limit ({max} attempts) exceeded")
             }
             Self::TooManyWaiters { max } => {
                 write!(f, "maximum concurrent orchestration waiters ({max}) reached")

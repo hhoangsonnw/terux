@@ -13,6 +13,10 @@ pub const MAX_MESSAGE_BODY_BYTES: usize = 32_768;
 pub const MAX_DELIVERY_BATCH: usize = 50;
 pub const MAX_SERVER_WAIT_MS: u64 = 240_000;
 pub const MAX_CONCURRENT_WAITERS: usize = 8;
+pub const MAX_GATE_QUESTION_BYTES: usize = 4_096;
+pub const MAX_GATE_RESOLUTION_BYTES: usize = 4_096;
+pub const MAX_GATE_OPTION_BYTES: usize = 256;
+pub const MAX_GATE_OPTIONS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -335,6 +339,95 @@ pub struct WorkerDoneResult {
     pub message: Message,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateStage {
+    PreDispatch,
+    PostCompletion,
+}
+
+impl GateStage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreDispatch => "pre_dispatch",
+            Self::PostCompletion => "post_completion",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "pre_dispatch" => Ok(Self::PreDispatch),
+            "post_completion" => Ok(Self::PostCompletion),
+            other => Err(OrchError::InvalidParams(format!(
+                "invalid gate stage '{other}'; expected pre_dispatch or post_completion"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Cancelled,
+}
+
+impl GateStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "pending" => Ok(Self::Pending),
+            "approved" => Ok(Self::Approved),
+            "rejected" => Ok(Self::Rejected),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(OrchError::InvalidParams(format!(
+                "invalid gate status '{other}'; expected pending, approved, rejected, or cancelled"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gate {
+    pub id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub stage: GateStage,
+    pub question: String,
+    pub options: Vec<String>,
+    pub status: GateStatus,
+    pub resolution: Option<String>,
+    pub resolved_by_pane_id: Option<u32>,
+    pub superseded_by_dispatch_id: Option<String>,
+    pub created_at_ms: i64,
+    pub resolved_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveGateResult {
+    pub gate: Gate,
+    pub task: Task,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitGateResult {
+    pub gate: Gate,
+    pub timed_out: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSummary {
@@ -342,6 +435,8 @@ pub struct RunSummary {
     pub tasks: Vec<Task>,
     pub dispatches: Vec<Dispatch>,
     pub workers: Vec<Worker>,
+    #[serde(default)]
+    pub gates: Vec<Gate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,6 +535,30 @@ pub struct WorkerDoneInput {
     pub summary: String,
     pub files_modified: Vec<String>,
     pub report_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateGateInput {
+    pub run_id: Option<String>,
+    pub task_id: String,
+    pub stage: GateStage,
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListGatesInput {
+    pub run_id: String,
+    pub task_id: Option<String>,
+    pub status: Option<GateStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveGateInput {
+    pub gate_id: String,
+    pub status: GateStatus,
+    pub resolution: String,
+    pub resolved_by_pane_id: Option<u32>,
 }
 
 pub(crate) fn validate_raw_non_empty_text(field: &str, raw: &str, max_bytes: usize) -> Result<String> {

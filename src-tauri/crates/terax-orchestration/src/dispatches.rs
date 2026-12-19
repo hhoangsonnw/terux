@@ -4,6 +4,10 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 
 use crate::Store;
 use crate::error::{OrchError, Result};
+use crate::gates::{
+    check_pre_dispatch_gates_in_conn, evaluate_post_completion_gates_in_conn,
+    supersede_resolved_post_gates_in_tx,
+};
 use crate::ids::{new_dispatch_id, now_ms};
 use crate::model::{
     CreateDispatchInput, Dispatch, DispatchStatus, MAX_REPORT_PATH_BYTES, MAX_SUMMARY_BYTES,
@@ -11,7 +15,10 @@ use crate::model::{
     validate_bounded_text, validate_optional_bounded_text,
 };
 use crate::runs::{get_run_in_conn, require_open_run_in_conn};
-use crate::tasks::get_task_in_conn;
+use crate::tasks::{
+    check_task_dependencies_completed_in_conn, get_task_in_conn,
+    is_task_in_post_gate_hold_in_conn,
+};
 
 fn row_to_dispatch(row: &Row<'_>) -> rusqlite::Result<Dispatch> {
     let status_raw: String = row.get(6)?;
@@ -83,7 +90,7 @@ pub(crate) fn settle_dispatch_in_tx(
     dispatch_id: &str,
     input: SettleDispatchInput,
     now: i64,
-) -> Result<(Dispatch, Task)> {
+) -> Result<(Dispatch, Task, Vec<String>)> {
     if input.status == DispatchStatus::Active {
         return Err(OrchError::InvalidParams(
             "settlement status cannot be 'active'".into(),
@@ -138,14 +145,21 @@ pub(crate) fn settle_dispatch_in_tx(
         ],
     )?;
 
-    let next_task_status = match input.status {
-        DispatchStatus::Succeeded => TaskStatus::Completed,
-        DispatchStatus::Failed | DispatchStatus::Stopped => TaskStatus::Failed,
+    let (next_task_status, pending_post_gate_ids) = match input.status {
+        DispatchStatus::Succeeded => {
+            evaluate_post_completion_gates_in_conn(tx, &dispatch.task_id)?
+        }
+        DispatchStatus::Failed | DispatchStatus::Stopped => (TaskStatus::Failed, Vec::new()),
         DispatchStatus::Active => unreachable!(),
     };
+    let post_gate_hold = i64::from(
+        input.status == DispatchStatus::Succeeded && next_task_status == TaskStatus::InProgress,
+    );
     tx.execute(
-        "UPDATE tasks SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-        params![next_task_status.as_str(), now, dispatch.task_id],
+        "UPDATE tasks
+         SET status = ?1, post_gate_hold = ?2, updated_at_ms = ?3
+         WHERE id = ?4",
+        params![next_task_status.as_str(), post_gate_hold, now, dispatch.task_id],
     )?;
 
     dispatch.status = input.status;
@@ -155,7 +169,7 @@ pub(crate) fn settle_dispatch_in_tx(
     dispatch.settled_at_ms = Some(now);
 
     let task = get_task_in_conn(tx, &dispatch.task_id)?;
-    Ok((dispatch, task))
+    Ok((dispatch, task, pending_post_gate_ids))
 }
 
 impl Store {
@@ -188,24 +202,16 @@ impl Store {
             )));
         }
 
-        let mut dep_stmt = tx.prepare(
-            "SELECT t.id
-             FROM task_deps d
-             JOIN tasks t ON t.id = d.depends_on_task_id
-             WHERE d.task_id = ?1 AND t.status != 'completed'
-             ORDER BY t.id ASC",
-        )?;
-        let blocking_deps: Vec<String> = dep_stmt
-            .query_map([&task.id], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(dep_stmt);
-        if !blocking_deps.is_empty() {
-            return Err(OrchError::DependenciesPending(format!(
-                "task '{}' is blocked by incomplete dependencies: {}",
-                task.id,
-                blocking_deps.join(", ")
+        if is_task_in_post_gate_hold_in_conn(&tx, &task.id)? {
+            return Err(OrchError::GatePending(format!(
+                "task '{}' is awaiting post_completion gate resolution",
+                task.id
             )));
         }
+
+        check_task_dependencies_completed_in_conn(&tx, &task.id)?;
+
+        check_pre_dispatch_gates_in_conn(&tx, &task.id)?;
 
         let (parent_dispatch_id, depth) = match input.parent_dispatch_id {
             Some(ref raw_parent) => {
@@ -250,9 +256,12 @@ impl Store {
             ],
         )?;
         tx.execute(
-            "UPDATE tasks SET status = 'in_progress', updated_at_ms = ?1 WHERE id = ?2",
+            "UPDATE tasks
+             SET status = 'in_progress', post_gate_hold = 0, updated_at_ms = ?1
+             WHERE id = ?2",
             params![now, task.id],
         )?;
+        supersede_resolved_post_gates_in_tx(&tx, &task.id, &id)?;
         tx.commit()?;
 
         Ok(Dispatch {
@@ -305,7 +314,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let settled = settle_dispatch_in_tx(
+        let (settled, task, _) = settle_dispatch_in_tx(
             &tx,
             dispatch_id,
             SettleDispatchInput {
@@ -317,6 +326,6 @@ impl Store {
             now,
         )?;
         tx.commit()?;
-        Ok(settled)
+        Ok((settled, task))
     }
 }
