@@ -13,6 +13,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::agent_detect::{
     AgentDetector, AgentLink, NotificationKind, Signal, TerminalNotificationEvent, Transition,
 };
+use super::agent_monitor::InputMetrics;
+use super::agent_screen::{
+    InputAct, PlainScreenTail, classify_encoded_user_bytes, classify_native_pre_encode,
+};
 use super::da_filter::DaFilter;
 use super::hub::{Command, Hub};
 #[cfg(feature = "native-vt")]
@@ -41,7 +45,7 @@ const READER_STACK: usize = 256 * 1024;
 const WRITER_STACK: usize = 128 * 1024;
 const WAITER_STACK: usize = 256 * 1024;
 
-fn monotonic_ms() -> u64 {
+pub(super) fn monotonic_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
@@ -66,6 +70,7 @@ mod agent_inputs_tests;
 
 struct InputMessage {
     payload: InputPayload,
+    is_user: bool,
     cancel: Option<watch::Receiver<bool>>,
     /// Receives the write result; absent for fire-and-forget terminal replies.
     done: Option<oneshot::Sender<Result<(), String>>>,
@@ -82,10 +87,19 @@ impl InputMessage {
         self,
         writer: &mut impl Write,
         #[cfg(feature = "native-vt")] native: Option<&NativePane>,
-    ) {
+    ) -> InputAct {
         let cancelled = self.cancel.as_ref().is_some_and(|cancel| *cancel.borrow());
-        let result = if cancelled {
-            Err("turn cancelled".into())
+        let pre_act = if self.is_user {
+            match &self.payload {
+                InputPayload::Bytes(_) => None,
+                #[cfg(feature = "native-vt")]
+                InputPayload::Native(input) => classify_native_pre_encode(input),
+            }
+        } else {
+            Some(InputAct::None)
+        };
+        let (result, delivered_act) = if cancelled {
+            (Err("turn cancelled".into()), InputAct::None)
         } else {
             let bytes = match self.payload {
                 InputPayload::Bytes(bytes) => Ok(bytes),
@@ -98,19 +112,35 @@ impl InputMessage {
                         })
                     }),
             };
-            bytes.and_then(|bytes| {
-                for chunk in bytes.chunks(MAX_WRITE_BYTES) {
-                    writer.write_all(chunk).map_err(|e| {
-                        log::debug!("pty write failed: {e}");
-                        e.to_string()
-                    })?;
+            match bytes {
+                Ok(bytes) => {
+                    let act = if self.is_user {
+                        pre_act.unwrap_or_else(|| classify_encoded_user_bytes(&bytes))
+                    } else {
+                        InputAct::None
+                    };
+                    let mut write_res = Ok(());
+                    for chunk in bytes.chunks(MAX_WRITE_BYTES) {
+                        if let Err(e) = writer.write_all(chunk) {
+                            log::debug!("pty write failed: {e}");
+                            write_res = Err(e.to_string());
+                            break;
+                        }
+                    }
+                    let final_act = if write_res.is_ok() {
+                        act
+                    } else {
+                        InputAct::None
+                    };
+                    (write_res, final_act)
                 }
-                Ok(())
-            })
+                Err(e) => (Err(e), InputAct::None),
+            }
         };
         if let Some(done) = self.done {
             let _ = done.send(result);
         }
+        delivered_act
     }
 }
 
@@ -149,6 +179,8 @@ pub struct Session {
     colors: Arc<ColorState>,
     #[cfg(feature = "native-vt")]
     native: Option<Arc<NativePane>>,
+    plain_tail: Option<Arc<Mutex<PlainScreenTail>>>,
+    pub(super) input_metrics: Arc<InputMetrics>,
     // Set only after output drains, so registration cannot reap a live queue.
     pub(super) finished: Arc<AtomicBool>,
     last_output_ms: Arc<AtomicU64>,
@@ -245,6 +277,21 @@ impl Session {
         self.output_seq.load(Ordering::Acquire)
     }
 
+    pub(super) fn read_monitor_tail(&self, lines: u32) -> Option<String> {
+        #[cfg(feature = "native-vt")]
+        if let Some(native) = &self.native {
+            return native
+                .run("tail capture", |model| {
+                    model.intent(super::native::NativeIntent::Tail { lines })
+                })
+                .ok()
+                .flatten();
+        }
+        self.plain_tail
+            .as_ref()
+            .map(|tail| tail.lock().unwrap().tail(lines as usize))
+    }
+
     pub(super) fn exit_code(&self) -> Option<i32> {
         self.output.summary().final_exit_code()
     }
@@ -290,6 +337,7 @@ impl Session {
         if let Some(scheme) = self.colors.update(colors) {
             let queued = self.input.try_send(InputMessage {
                 payload: InputPayload::Bytes(scheme.report().to_vec()),
+                is_user: false,
                 cancel: None,
                 done: None,
             });
@@ -386,6 +434,7 @@ impl Session {
         let (done, result) = oneshot::channel();
         permit.send(InputMessage {
             payload,
+            is_user: true,
             cancel,
             done: Some(done),
         });
@@ -400,6 +449,7 @@ fn queue_reply(input: &mpsc::Sender<InputMessage>, bytes: Vec<u8>) {
         && input
             .try_send(InputMessage {
                 payload: InputPayload::Bytes(bytes),
+                is_user: false,
                 cancel: None,
                 done: None,
             })
@@ -492,6 +542,8 @@ pub(super) struct Host {
     pub notify: Arc<dyn Fn(TerminalNotificationEvent) + Send + Sync>,
     pub pane_id: Option<u32>,
     pub link: Arc<AgentLink>,
+    pub input_metrics: Arc<InputMetrics>,
+    pub on_input: Option<Arc<dyn Fn(InputAct) + Send + Sync>>,
     pub close_agent: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Install the live session and agent projection before reading any output.
     pub commit_open: Option<CommitOpen>,
@@ -553,10 +605,14 @@ pub fn spawn(
     let emitter = app.clone();
     let registrar = app.clone();
     let link = AgentLink::new();
+    let input_metrics = Arc::new(InputMetrics::default());
     let signal_link = link.clone();
     let notifier = app.clone();
     let owner_for_notify = Arc::clone(&owner);
     let closer = app.clone();
+    let metrics_for_input = input_metrics.clone();
+    let link_for_input = link.clone();
+    let app_for_input = app.clone();
     let closed = AtomicBool::new(false);
     let close_agent = Arc::new(move || {
         if !closed.swap(true, Ordering::AcqRel) {
@@ -594,6 +650,13 @@ pub fn spawn(
             }),
             pane_id,
             link,
+            input_metrics,
+            on_input: Some(Arc::new(move |act| {
+                metrics_for_input.record(act, !link_for_input.is_armed(), monotonic_ms());
+                if matches!(act, InputAct::Submit | InputAct::Choice | InputAct::Interrupt) {
+                    super::wake_agent_monitor(&app_for_input);
+                }
+            })),
             close_agent: Some(close_agent),
             commit_open: Some(Box::new(move |session| {
                 registrar
@@ -651,6 +714,8 @@ pub(super) fn spawn_with(
         notify,
         pane_id,
         link,
+        input_metrics,
+        on_input,
         close_agent,
         commit_open,
         reap,
@@ -698,6 +763,11 @@ pub(super) fn spawn_with(
     let output = Arc::new(OutputQueue::new(Some(hub.wake())));
     let killer = Arc::new(Mutex::new(killer));
     #[cfg(feature = "native-vt")]
+    let has_native = native.is_some();
+    #[cfg(not(feature = "native-vt"))]
+    let has_native = false;
+    let plain_tail = (!has_native).then(|| Arc::new(Mutex::new(PlainScreenTail::new())));
+    #[cfg(feature = "native-vt")]
     let native = native.map(|native| {
         output.enable_native();
         Arc::new(NativePane {
@@ -744,6 +814,8 @@ pub(super) fn spawn_with(
         colors: color_state.clone(),
         #[cfg(feature = "native-vt")]
         native: native.clone(),
+        plain_tail: plain_tail.clone(),
+        input_metrics,
         finished: finished.clone(),
         last_output_ms: last_output_ms.clone(),
         output_seq: output_seq.clone(),
@@ -760,11 +832,16 @@ pub(super) fn spawn_with(
         .stack_size(WRITER_STACK)
         .spawn(move || {
             while let Some(message) = input_rx.blocking_recv() {
-                message.deliver(
+                let act = message.deliver(
                     &mut writer,
                     #[cfg(feature = "native-vt")]
                     native_writer.as_deref(),
                 );
+                if act != InputAct::None {
+                    if let Some(cb) = &on_input {
+                        cb(act);
+                    }
+                }
             }
         })
         .map_err(|e| {
@@ -815,6 +892,9 @@ pub(super) fn spawn_with(
                             Signal::Transition(t) => signal(t),
                             Signal::Notification(n) => notify(n.into_event(id)),
                         });
+                        if let Some(ref pt) = plain_tail {
+                            pt.lock().unwrap().push_bytes(read);
+                        }
                         #[cfg(feature = "native-vt")]
                         if let Some(native) = &native {
                             let _ = native.run("parse output", |model| {

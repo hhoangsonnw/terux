@@ -84,7 +84,9 @@ pub async fn task_worktree_create(
     workspace: Option<WorkspaceEnv>,
     app: AppHandle,
 ) -> Result<TaskCreated, String> {
-    mutate(
+    let notify_app = app.clone();
+    let notify_root = repo_root.clone();
+    let created = mutate(
         app,
         repo_root,
         workspace,
@@ -92,7 +94,9 @@ pub async fn task_worktree_create(
             task_worktree::create(r, repo_root, &request, workspace, home)
         },
     )
-    .await
+    .await?;
+    super::watch::emit_worktrees_changed(&notify_app, &notify_root);
+    Ok(created)
 }
 
 #[tauri::command]
@@ -123,7 +127,9 @@ pub async fn task_worktree_archive(
     workspace: Option<WorkspaceEnv>,
     app: AppHandle,
 ) -> Result<TaskArchive, String> {
-    mutate(
+    let notify_app = app.clone();
+    let notify_root = repo_root.clone();
+    let archived = mutate(
         app,
         repo_root,
         workspace,
@@ -138,7 +144,11 @@ pub async fn task_worktree_archive(
             )
         },
     )
-    .await
+    .await?;
+    if archived.removal.removed {
+        super::watch::emit_worktrees_changed(&notify_app, &notify_root);
+    }
+    Ok(archived)
 }
 
 #[tauri::command]
@@ -150,7 +160,9 @@ pub async fn task_worktree_restore(
     workspace: Option<WorkspaceEnv>,
     app: AppHandle,
 ) -> Result<TaskCreated, String> {
-    mutate(
+    let notify_app = app.clone();
+    let notify_root = repo_root.clone();
+    let restored = mutate(
         app,
         repo_root,
         workspace,
@@ -165,7 +177,9 @@ pub async fn task_worktree_restore(
             )
         },
     )
-    .await
+    .await?;
+    super::watch::emit_worktrees_changed(&notify_app, &notify_root);
+    Ok(restored)
 }
 
 #[tauri::command]

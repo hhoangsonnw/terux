@@ -224,6 +224,7 @@ impl WorkerHost for TauriWorkerHost<'_> {
         )
         .map_err(|e| e.to_string())?;
         let _ = registry.authorize(&created.task.path);
+        crate::modules::git::watch::emit_worktrees_changed(self.0, &project.root);
 
         let (space, _) = workspace_state::open_worktree_space(
             self.0,

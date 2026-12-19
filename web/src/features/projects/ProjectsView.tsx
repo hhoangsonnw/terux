@@ -182,10 +182,19 @@ function writeExpanded(ids: ReadonlySet<string>) {
 
 export function ProjectsView(props: Props) {
   let mounted = true;
+  let wasVisible = props.visible;
   let statsInFlight = false;
+  let statsQueued = false;
   let orchInFlight = false;
   let orchQueued = false;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+  const worktreeLoadsInFlight = new Set<string>();
+  const worktreeLoadsQueued = new Map<
+    string,
+    { project: ProjectView; withStats: boolean }
+  >();
+  const watchedByProject = new Map<string, { root: string; repo: string }>();
+  const watchPending = new Set<string>();
 
   const terminalAgents = useTerminalAgents();
   const [orchTree, setOrchTree] =
@@ -296,7 +305,18 @@ export function ProjectsView(props: Props) {
     orchInFlight = true;
     try {
       const next = await projectsCommands.orchestrationAgentTree();
-      if (mounted) setOrchTree(next);
+      if (!mounted) return;
+      setOrchTree(next);
+      if (next.workers.length > 0) {
+        const known = new Set(visibleWorktreePaths().map(normalizePath));
+        if (
+          next.workers.some(
+            (w) => w.worktreePath && !known.has(normalizePath(w.worktreePath)),
+          )
+        ) {
+          refreshExpandedWorktrees();
+        }
+      }
     } catch {
       /* orchestration tree refresh stays quiet when unavailable */
     } finally {
@@ -342,11 +362,16 @@ export function ProjectsView(props: Props) {
   }
 
   async function refreshVisibleStats() {
-    if (!mounted || statsInFlight || !props.visible) return;
+    if (!mounted || !props.visible) return;
+    if (statsInFlight) {
+      statsQueued = true;
+      return;
+    }
     const paths = visibleWorktreePaths();
     if (paths.length === 0) return;
 
     statsInFlight = true;
+    statsQueued = false;
     try {
       const results: WorktreeChangeStats_Serialize[] = [];
       for (let i = 0; i < paths.length; i += statsBatchSize) {
@@ -366,17 +391,45 @@ export function ProjectsView(props: Props) {
       /* stats polling stays quiet on transient errors */
     } finally {
       statsInFlight = false;
+      if (statsQueued && mounted && props.visible) {
+        statsQueued = false;
+        void refreshVisibleStats();
+      } else {
+        statsQueued = false;
+      }
+    }
+  }
+
+  function activeExpandedProjects(): ProjectView[] {
+    const ids = untrack(expanded);
+    return untrack(projects).filter((p) => p.exists && ids.has(p.id));
+  }
+
+  function refreshExpandedWorktrees(withStats = true) {
+    for (const project of activeExpandedProjects()) {
+      void loadProjectWorktrees(project, withStats);
     }
   }
 
   async function loadProjectWorktrees(project: ProjectView, withStats = true) {
     if (!project.exists) return;
+    if (worktreeLoadsInFlight.has(project.id)) {
+      const prev = worktreeLoadsQueued.get(project.id);
+      worktreeLoadsQueued.set(project.id, {
+        project,
+        withStats: (prev?.withStats ?? false) || withStats,
+      });
+      return;
+    }
+    worktreeLoadsInFlight.add(project.id);
     const existing = untrack(() => worktreesByProject().get(project.id));
-    updateProjectWorktrees(project.id, {
-      loading: true,
-      rows: existing?.rows ?? [],
-      archived: existing?.archived ?? [],
-    });
+    if (!existing || existing.rows.length === 0) {
+      updateProjectWorktrees(project.id, {
+        loading: true,
+        rows: existing?.rows ?? [],
+        archived: existing?.archived ?? [],
+      });
+    }
     try {
       const gitList = await commands.gitWorktreeList(project.root, null);
       let taskList: TaskRecord_Serialize[] = [];
@@ -396,6 +449,15 @@ export function ProjectsView(props: Props) {
         archived: existing?.archived ?? [],
         error: String(cause),
       });
+    } finally {
+      worktreeLoadsInFlight.delete(project.id);
+      const queued = worktreeLoadsQueued.get(project.id);
+      if (queued && mounted) {
+        worktreeLoadsQueued.delete(project.id);
+        void loadProjectWorktrees(queued.project, queued.withStats);
+      } else {
+        worktreeLoadsQueued.delete(project.id);
+      }
     }
   }
 
@@ -662,7 +724,64 @@ export function ProjectsView(props: Props) {
   createEffect(
     () => props.visible,
     (visible) => {
-      if (visible) void refreshVisibleStats();
+      if (visible) {
+        void refreshVisibleStats();
+        if (!wasVisible) {
+          refreshExpandedWorktrees();
+        }
+      }
+      wasVisible = visible;
+    },
+  );
+
+  const watchedExpandedProjects = createMemo(() => {
+    if (!isTauri() || !props.visible) return [];
+    const ids = expanded();
+    return projects()
+      .filter((project) => project.exists && ids.has(project.id))
+      .map((project) => ({ id: project.id, root: project.root }));
+  });
+
+  createEffect(
+    watchedExpandedProjects,
+    (entries) => {
+      const wanted = new Map(entries.map((e) => [e.id, e.root]));
+      for (const [id, entry] of [...watchedByProject.entries()]) {
+        const nextRoot = wanted.get(id);
+        if (!nextRoot || normalizePath(nextRoot) !== normalizePath(entry.root)) {
+          watchedByProject.delete(id);
+          void commands.gitUnwatch(entry.repo).catch(() => {});
+        }
+      }
+      for (const { id, root } of entries) {
+        if (watchedByProject.has(id) || watchPending.has(id)) continue;
+        watchPending.add(id);
+        void commands
+          .gitWatch(root, null)
+          .then((info) => {
+            watchPending.delete(id);
+            const stillWanted =
+              mounted &&
+              props.visible &&
+              expanded().has(id) &&
+              projects().some(
+                (p) =>
+                  p.id === id &&
+                  p.exists &&
+                  normalizePath(p.root) === normalizePath(root),
+              );
+            if (!stillWanted || !info.watching) {
+              if (info.watching) {
+                void commands.gitUnwatch(info.repo).catch(() => {});
+              }
+              return;
+            }
+            watchedByProject.set(id, { root, repo: info.repo });
+          })
+          .catch(() => {
+            watchPending.delete(id);
+          });
+      }
     },
   );
 
@@ -673,22 +792,78 @@ export function ProjectsView(props: Props) {
     },
   );
 
-  let unlistenOrch: (() => void) | undefined;
-  if (isTauri()) {
-    void listen("terax:orchestration-changed", () => {
-      if (mounted && props.visible) void refreshOrchTree();
+  const unlisteners: (() => void)[] = [];
+  function listenVisible<T>(event: string, onPayload: (payload: T) => void) {
+    void listen<T>(event, ({ payload }) => {
+      if (mounted && props.visible) onPayload(payload);
     })
       .then((fn) => {
-        if (mounted) unlistenOrch = fn;
+        if (mounted) unlisteners.push(fn);
         else fn();
       })
       .catch(() => {
-        /* ignore orchestration listener setup failure */
+        /* ignore listener setup failure */
       });
   }
 
+  if (isTauri()) {
+    listenVisible("terax:orchestration-changed", () => {
+      void refreshOrchTree();
+    });
+
+    listenVisible<{ repo?: string; kinds?: string[] }>(
+      "terax:git-changed",
+      (payload) => {
+        if (
+          !payload?.kinds?.some(
+            (kind) =>
+              kind === "head" || kind === "refs" || kind === "worktrees",
+          )
+        ) {
+          return;
+        }
+        const changedRepo = payload.repo ? normalizePath(payload.repo) : null;
+        for (const project of activeExpandedProjects()) {
+          const watchedRepo = watchedByProject.get(project.id)?.repo;
+          if (
+            (watchedRepo && payload.repo === watchedRepo) ||
+            (changedRepo && normalizePath(project.root) === changedRepo)
+          ) {
+            void loadProjectWorktrees(project);
+          }
+        }
+      },
+    );
+
+    listenVisible<{ repoRoot?: string }>(
+      "terax:worktrees-changed",
+      (payload) => {
+        const target = payload?.repoRoot
+          ? normalizePath(payload.repoRoot)
+          : null;
+        if (!target) {
+          refreshExpandedWorktrees();
+          return;
+        }
+        const byProject = untrack(worktreesByProject);
+        let matched = false;
+        for (const project of activeExpandedProjects()) {
+          const rows = byProject.get(project.id)?.rows;
+          if (
+            normalizePath(project.root) === target ||
+            rows?.some((r) => normalizePath(r.path) === target)
+          ) {
+            matched = true;
+            void loadProjectWorktrees(project);
+          }
+        }
+        if (!matched) refreshExpandedWorktrees();
+      },
+    );
+  }
+
   const onWindowFocus = () => {
-    if (props.visible) void refreshVisibleStats();
+    if (props.visible) refreshExpandedWorktrees();
   };
   window.addEventListener("focus", onWindowFocus);
 
@@ -708,13 +883,17 @@ export function ProjectsView(props: Props) {
       document.visibilityState === "visible" &&
       document.hasFocus()
     ) {
-      void refreshVisibleStats();
+      refreshExpandedWorktrees();
     }
   }, statsPollMs);
 
   onCleanup(() => {
     mounted = false;
-    unlistenOrch?.();
+    for (const fn of unlisteners) fn();
+    for (const entry of watchedByProject.values()) {
+      void commands.gitUnwatch(entry.repo).catch(() => {});
+    }
+    watchedByProject.clear();
     window.removeEventListener("focus", onWindowFocus);
     stopRepoListener();
     if (pollTimer !== undefined) clearInterval(pollTimer);

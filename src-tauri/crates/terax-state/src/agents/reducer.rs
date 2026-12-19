@@ -48,13 +48,15 @@ impl AgentState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum WaitingReason {
     Permission,
     Input,
     Idle,
     Elicitation,
     Attention,
+    RateLimit,
+    Canceled,
     Error,
 }
 
@@ -71,7 +73,11 @@ pub enum SignalKind {
     Started,
     Working,
     Attention,
+    Approval,
     Finished,
+    Canceled,
+    RateLimited,
+    Failed,
     Exited,
 }
 
@@ -81,6 +87,14 @@ pub enum ModelEvent<'a> {
         id: u32,
         kind: SignalKind,
         agent: Option<&'a str>,
+        at: u64,
+    },
+    TerminalSync {
+        id: u32,
+        kind: SignalKind,
+        agent: Option<&'a str>,
+        cwd: Option<&'a str>,
+        detail: Option<&'a str>,
         at: u64,
     },
     Acknowledge {
@@ -408,6 +422,14 @@ pub fn reduce_agent(current: &mut Option<Agent>, event: ModelEvent<'_>) -> bool 
             agent,
             at,
         } => apply_signal(current, id, kind, agent, at),
+        ModelEvent::TerminalSync {
+            id,
+            kind,
+            agent,
+            cwd,
+            detail,
+            at,
+        } => apply_terminal_sync(current, id, kind, agent, cwd, detail, at),
         ModelEvent::Acknowledge { at } => {
             let Some(agent) = current else { return false };
             if !matches!(agent.state, AgentState::Done | AgentState::Error) {
@@ -473,13 +495,226 @@ fn apply_signal(
         SignalKind::Attention => {
             agent.set_state(State::NeedsInput, Some(WaitingReason::Attention), at)
         }
+        SignalKind::Approval => {
+            agent.set_state(State::NeedsApproval, Some(WaitingReason::Permission), at)
+        }
         SignalKind::Finished => {
             agent.quiet();
             agent.set_state(State::Done, None, at);
         }
+        SignalKind::Canceled => {
+            agent.quiet();
+            agent.set_state(State::Idle, Some(WaitingReason::Canceled), at);
+        }
+        SignalKind::RateLimited => {
+            agent.quiet();
+            agent.set_state(State::Error, Some(WaitingReason::RateLimit), at);
+        }
+        SignalKind::Failed => {
+            agent.quiet();
+            agent.set_state(State::Error, Some(WaitingReason::Error), at);
+        }
         SignalKind::Started | SignalKind::Exited => unreachable!(),
     }
     true
+}
+
+fn update_nonempty_text(slot: &mut Option<String>, incoming: Option<&str>) -> bool {
+    let Some(trimmed) = incoming.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if slot.as_deref() == Some(trimmed) {
+        return false;
+    }
+    *slot = Some(trimmed.to_owned());
+    true
+}
+
+fn set_synced_state(
+    agent: &mut Agent,
+    state: AgentState,
+    reason: Option<WaitingReason>,
+    quiet: bool,
+    detail: Option<&str>,
+    at: u64,
+) -> bool {
+    let detail_changed = detail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| agent.last_message.as_deref() != Some(s));
+    if agent.state == state && agent.waiting_reason == reason && !detail_changed {
+        return false;
+    }
+    if quiet {
+        agent.quiet();
+    }
+    update_nonempty_text(&mut agent.last_message, detail);
+    agent.set_state(state, reason, at);
+    true
+}
+
+fn apply_terminal_sync(
+    current: &mut Option<Agent>,
+    id: u32,
+    kind: SignalKind,
+    name: Option<&str>,
+    cwd: Option<&str>,
+    detail: Option<&str>,
+    at: u64,
+) -> bool {
+    use AgentState as State;
+    if kind == SignalKind::Started {
+        if let Some(agent) = current
+            .as_mut()
+            .filter(|agent| agent.state != State::Exited)
+        {
+            let mut changed = false;
+            if let Some(name) =
+                name.filter(|name| !name.is_empty() && *name != "agent" && agent.agent == "agent")
+            {
+                agent.agent = name.into();
+                changed = true;
+            }
+            changed |= update_nonempty_text(&mut agent.cwd, cwd);
+            if changed {
+                agent.updated_at = at;
+            }
+            return changed;
+        }
+        let pane_id = current.as_ref().and_then(|agent| agent.pane_id);
+        let mut agent = Agent::new(
+            id,
+            pane_id,
+            name.unwrap_or("agent"),
+            Provenance::Process,
+            State::Starting,
+            at,
+        );
+        update_nonempty_text(&mut agent.cwd, cwd);
+        *current = Some(agent);
+        return true;
+    }
+
+    let Some(agent) = current
+        .as_mut()
+        .filter(|agent| agent.state != State::Exited)
+    else {
+        return false;
+    };
+    if kind == SignalKind::Exited {
+        agent.quiet();
+        agent.set_state(State::Exited, None, at);
+        return true;
+    }
+
+    let cwd_changed = update_nonempty_text(&mut agent.cwd, cwd);
+    if agent.provenance == Provenance::Hook {
+        let state_changed = match kind {
+            SignalKind::Working if matches!(agent.state, State::NeedsApproval | State::NeedsInput) => {
+                agent.pending_permissions.clear();
+                agent.set_state(State::Working, None, at);
+                true
+            }
+            SignalKind::Canceled if agent.state.is_active() => {
+                set_synced_state(agent, State::Idle, Some(WaitingReason::Canceled), true, detail, at)
+            }
+            SignalKind::RateLimited if agent.state.is_active() => set_synced_state(
+                agent,
+                State::Error,
+                Some(WaitingReason::RateLimit),
+                true,
+                detail,
+                at,
+            ),
+            _ => false,
+        };
+        if cwd_changed && !state_changed {
+            agent.updated_at = at;
+        }
+        return state_changed || cwd_changed;
+    }
+
+    let state_changed = match kind {
+        SignalKind::Working => set_synced_state(agent, State::Working, None, false, None, at),
+        SignalKind::Attention => set_synced_state(
+            agent,
+            State::NeedsInput,
+            Some(WaitingReason::Input),
+            false,
+            detail,
+            at,
+        ),
+        SignalKind::Approval => set_synced_state(
+            agent,
+            State::NeedsApproval,
+            Some(WaitingReason::Permission),
+            false,
+            detail,
+            at,
+        ),
+        SignalKind::Finished => match agent.state {
+            State::Starting | State::Error => {
+                set_synced_state(agent, State::Idle, None, true, detail, at)
+            }
+            State::Idle => false,
+            State::Working | State::NeedsInput | State::NeedsApproval | State::Done => {
+                set_synced_state(agent, State::Done, None, true, detail, at)
+            }
+            State::Exited => false,
+        },
+        SignalKind::Canceled => set_synced_state(
+            agent,
+            State::Idle,
+            Some(WaitingReason::Canceled),
+            true,
+            detail,
+            at,
+        ),
+        SignalKind::RateLimited => set_synced_state(
+            agent,
+            State::Error,
+            Some(WaitingReason::RateLimit),
+            true,
+            detail,
+            at,
+        ),
+        SignalKind::Failed => set_synced_state(
+            agent,
+            State::Error,
+            Some(WaitingReason::Error),
+            true,
+            detail,
+            at,
+        ),
+        SignalKind::Started | SignalKind::Exited => unreachable!(),
+    };
+    if cwd_changed && !state_changed {
+        agent.updated_at = at;
+    }
+    state_changed || cwd_changed
+}
+
+fn is_rate_limit_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "rate_limit",
+        "rate limit",
+        "rate-limit",
+        "usage limit",
+        "too many requests",
+        "quota_exceeded",
+        "quota exceeded",
+        "insufficient_quota",
+        "insufficient quota",
+        "overloaded_error",
+        "429",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_rate_limit_hook(reason: Option<&str>, message: Option<&str>) -> bool {
+    reason.is_some_and(is_rate_limit_text) || message.is_some_and(is_rate_limit_text)
 }
 
 fn update_text(current: &mut Option<String>, incoming: &Option<String>) {
@@ -579,15 +814,28 @@ fn apply_hook(current: &mut Option<Agent>, event: &AgentEvent) -> bool {
             agent.quiet();
             update_text(&mut agent.last_message, &facts.message);
             let (state, reason) = if facts.kind == HookKind::StopFailure {
-                (State::Error, Some(WaitingReason::Error))
-            } else if facts.reason.as_deref() == Some("aborted") {
-                (State::Idle, None)
+                if is_rate_limit_hook(facts.reason.as_deref(), facts.message.as_deref()) {
+                    (State::Error, Some(WaitingReason::RateLimit))
+                } else {
+                    (State::Error, Some(WaitingReason::Error))
+                }
+            } else if matches!(
+                facts.reason.as_deref(),
+                Some("aborted" | "canceled" | "cancelled" | "interrupted")
+            ) {
+                (State::Idle, Some(WaitingReason::Canceled))
+            } else if is_rate_limit_hook(facts.reason.as_deref(), facts.message.as_deref()) {
+                (State::Error, Some(WaitingReason::RateLimit))
             } else {
                 (State::Done, None)
             };
             agent.set_state(state, reason, at);
         }
-        HookKind::Interrupt | HookKind::SessionEnd => {
+        HookKind::Interrupt => {
+            agent.quiet();
+            agent.set_state(State::Idle, Some(WaitingReason::Canceled), at);
+        }
+        HookKind::SessionEnd => {
             agent.quiet();
             agent.set_state(State::Idle, None, at);
         }

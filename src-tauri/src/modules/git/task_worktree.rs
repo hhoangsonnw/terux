@@ -246,6 +246,7 @@ fn materialize(
     }
     let result = (|| {
         let target = std::fs::canonicalize(&task.path)?;
+        task.path = to_canon(&target);
         if let Some(snapshot) = snapshot {
             let restored = open_worktree(registry, &task.path, &repo.workspace)?;
             let hooks = super::plumbing::git_dir(&restored)?.join("terax-empty-hooks");

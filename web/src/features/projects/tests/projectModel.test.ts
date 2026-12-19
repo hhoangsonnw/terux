@@ -101,6 +101,19 @@ describe("projectModel", () => {
     expect(result.archived.map((t) => t.id)).toEqual(["t-old"]);
   });
 
+  it("does not attach an archived task record to a recreated worktree at the same path", () => {
+    const gitList = [
+      worktree("/repo", "main", true),
+      worktree("/wt/reused", "feat/reused"),
+    ];
+    const tasks = [task("t-archived", "/wt/reused", "archived")];
+
+    const result = worktreeRows(gitList, tasks);
+    expect(result.rows[1].path).toBe("/wt/reused");
+    expect(result.rows[1].task).toBeUndefined();
+    expect(result.archived.map((t) => t.id)).toEqual(["t-archived"]);
+  });
+
   it("extracts safe repository folder names from URLs", () => {
     expect(repoNameFromUrl("https://github.com/octocat/Hello-World.git")).toBe(
       "Hello-World",

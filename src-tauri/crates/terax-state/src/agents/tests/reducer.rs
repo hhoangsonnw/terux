@@ -245,10 +245,18 @@ fn failures_raise_attention_until_acknowledged() {
         facts.message = Some("Rate limited".into());
     });
     assert_eq!(run.agent().state, State::Error);
-    assert_eq!(run.agent().waiting_reason, Some(Reason::Error));
+    assert_eq!(run.agent().waiting_reason, Some(Reason::RateLimit));
     assert_eq!(run.agent().last_message.as_deref(), Some("Rate limited"));
     assert!(run.acknowledge());
     assert_eq!(run.agent().state, State::Idle);
+
+    let mut api_err = working();
+    api_err.hook_with(Hook::StopFailure, |facts| {
+        facts.reason = Some("server_error".into());
+        facts.message = Some("Upstream error".into());
+    });
+    assert_eq!(api_err.agent().state, State::Error);
+    assert_eq!(api_err.agent().waiting_reason, Some(Reason::Error));
 }
 
 #[test]
@@ -828,4 +836,137 @@ fn a_new_provider_session_drops_metadata_from_the_previous_session() {
     assert_eq!(agent.last_message, None);
     assert_eq!(agent.transcript_path, None);
     assert_eq!(agent.cwd, None);
+}
+
+#[test]
+fn terminal_sync_covers_non_hooked_states_is_idempotent_and_bridges_hook_blind_spots() {
+    let mut entry = None;
+    let sync = |entry: &mut Option<Agent>,
+                kind: Signal,
+                agent: Option<&str>,
+                cwd: Option<&str>,
+                detail: Option<&str>,
+                at: u64| {
+        reduce_agent(
+            entry,
+            ModelEvent::TerminalSync {
+                id: PTY,
+                kind,
+                agent,
+                cwd,
+                detail,
+                at,
+            },
+        )
+    };
+
+    assert!(sync(
+        &mut entry,
+        Signal::Started,
+        Some("gemini"),
+        Some("/work/repo"),
+        None,
+        10
+    ));
+    assert_eq!(entry.as_ref().unwrap().agent, "gemini");
+    assert_eq!(entry.as_ref().unwrap().cwd.as_deref(), Some("/work/repo"));
+    assert!(!sync(
+        &mut entry,
+        Signal::Started,
+        Some("gemini"),
+        Some("/work/repo"),
+        None,
+        11
+    ));
+    // Cold-boot TUI settling at its welcome banner transitions Starting -> Idle
+    // without triggering a false Finished notification.
+    assert!(sync(&mut entry, Signal::Finished, None, None, None, 15));
+    assert_eq!(entry.as_ref().unwrap().state, State::Idle);
+    assert_eq!(entry.as_ref().unwrap().waiting_reason, None);
+    assert!(!sync(&mut entry, Signal::Finished, None, None, None, 16));
+
+    assert!(sync(&mut entry, Signal::Working, None, None, None, 20));
+    assert!(!sync(&mut entry, Signal::Working, None, None, None, 21));
+    assert!(sync(
+        &mut entry,
+        Signal::Approval,
+        None,
+        None,
+        Some("Allow command? [y/n]"),
+        30
+    ));
+    assert_eq!(entry.as_ref().unwrap().state, State::NeedsApproval);
+    assert_eq!(
+        entry.as_ref().unwrap().waiting_reason,
+        Some(Reason::Permission)
+    );
+    assert!(!sync(
+        &mut entry,
+        Signal::Approval,
+        None,
+        None,
+        Some("Allow command? [y/n]"),
+        31
+    ));
+
+    assert!(sync(
+        &mut entry,
+        Signal::RateLimited,
+        None,
+        None,
+        Some("Usage limit reached"),
+        40
+    ));
+    assert_eq!(entry.as_ref().unwrap().state, State::Error);
+    assert_eq!(
+        entry.as_ref().unwrap().waiting_reason,
+        Some(Reason::RateLimit)
+    );
+
+    assert!(sync(&mut entry, Signal::Working, None, None, None, 50));
+    assert!(sync(
+        &mut entry,
+        Signal::Canceled,
+        None,
+        None,
+        Some("Interrupted"),
+        60
+    ));
+    assert_eq!(entry.as_ref().unwrap().state, State::Idle);
+    assert_eq!(
+        entry.as_ref().unwrap().waiting_reason,
+        Some(Reason::Canceled)
+    );
+
+    assert!(sync(&mut entry, Signal::Working, None, None, None, 70));
+    assert!(sync(&mut entry, Signal::Finished, None, None, None, 80));
+    assert_eq!(entry.as_ref().unwrap().state, State::Done);
+
+    // Hooked agent bridges NeedsApproval -> Working and Working -> Canceled / RateLimited.
+    let mut hooked = working();
+    hooked.permission(Some("d-1"), "ls", Some("Allow?"));
+    assert!(sync(
+        &mut hooked.entry,
+        Signal::Working,
+        None,
+        None,
+        None,
+        200
+    ));
+    assert_eq!(hooked.agent().state, State::Working);
+    assert!(hooked.agent().pending_permissions.is_empty());
+    assert!(sync(
+        &mut hooked.entry,
+        Signal::Canceled,
+        None,
+        None,
+        Some("Interrupted by user"),
+        210
+    ));
+    assert_eq!(hooked.agent().state, State::Idle);
+    assert_eq!(hooked.agent().waiting_reason, Some(Reason::Canceled));
+
+    // Exited always transitions regardless of provenance.
+    assert!(sync(&mut hooked.entry, Signal::Exited, None, None, None, 220));
+    assert_eq!(hooked.agent().state, State::Exited);
 }

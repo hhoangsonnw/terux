@@ -112,6 +112,13 @@ impl WindowAgents {
         Some((agent.agent.as_str(), agent.state, activity))
     }
 
+    pub fn pty_live_agent(&self, pty_id: u32) -> Option<(&Agent, Activity)> {
+        let terminal = self.terminals.get(&pty_id)?;
+        let agent = terminal.live()?;
+        let activity = terminal.activity().unwrap_or(Activity::Idle);
+        Some((agent, activity))
+    }
+
     fn pty_for_leaf(&self, leaf_id: u32) -> Option<u32> {
         self.terminals
             .iter()
@@ -210,10 +217,16 @@ impl WindowAgents {
         let (notification, ack) = match &event {
             ModelEvent::Signal {
                 kind, id: input, ..
+            }
+            | ModelEvent::TerminalSync {
+                kind, id: input, ..
             } if *input == id => (
                 match kind {
-                    SignalKind::Attention => Some(NotificationKind::Attention),
+                    SignalKind::Attention | SignalKind::Approval => {
+                        Some(NotificationKind::Attention)
+                    }
                     SignalKind::Finished => Some(NotificationKind::Finished),
+                    SignalKind::RateLimited | SignalKind::Failed => Some(NotificationKind::Error),
                     _ => None,
                 },
                 false,

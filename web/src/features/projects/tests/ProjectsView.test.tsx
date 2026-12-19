@@ -23,10 +23,32 @@ import {
 import { flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockAgentsSignal } = vi.hoisted(() => ({
+const { mockAgentsSignal, mockTauri } = vi.hoisted(() => ({
   mockAgentsSignal: {
     value: undefined as Record<string, AgentEntity_Serialize> | undefined,
+    notify: null as (() => void) | null,
   },
+  mockTauri: {
+    enabled: false,
+    listeners: new Map<string, (event: { payload: unknown }) => void>(),
+  },
+}));
+
+vi.mock("@tauri-apps/api/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tauri-apps/api/core")>();
+  return {
+    ...actual,
+    isTauri: () => mockTauri.enabled,
+  };
+});
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn((event: string, cb: (ev: { payload: unknown }) => void) => {
+    mockTauri.listeners.set(event, cb);
+    return Promise.resolve(() => {
+      mockTauri.listeners.delete(event);
+    });
+  }),
 }));
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
@@ -37,9 +59,17 @@ vi.mock("@/features/tabs/workspaceAction", () => ({
   workspaceAction: vi.fn().mockResolvedValue(null),
 }));
 
-vi.mock("@/features/terminal/terminalAgents", () => ({
-  useTerminalAgents: () => () => mockAgentsSignal.value,
-}));
+vi.mock("@/features/terminal/terminalAgents", async () => {
+  const { createSignal } = await import("solid-js");
+  const [tick, setTick] = createSignal(0);
+  mockAgentsSignal.notify = () => setTick((n) => n + 1);
+  return {
+    useTerminalAgents: () => () => {
+      tick();
+      return mockAgentsSignal.value;
+    },
+  };
+});
 
 const sampleProject: ProjectView = {
   id: "p-1234",
@@ -107,11 +137,15 @@ function makeSpace(id: string, root: string): SpaceMeta_Serialize {
 beforeEach(() => {
   localStorage.clear();
   mockAgentsSignal.value = undefined;
+  mockTauri.enabled = false;
+  mockTauri.listeners.clear();
 });
 
 afterEach(() => {
   cleanup();
   mockAgentsSignal.value = undefined;
+  mockTauri.enabled = false;
+  mockTauri.listeners.clear();
   vi.restoreAllMocks();
   vi.mocked(workspaceAction).mockClear();
 });
@@ -770,6 +804,184 @@ describe("ProjectsView", () => {
         null,
       );
       expect(onCloseSpace).toHaveBeenCalledWith("sp-feat");
+    });
+  });
+
+  it("syncs external worktree create, branch change, and deletion via Tauri events and unwatches on cleanup", async () => {
+    mockTauri.enabled = true;
+    localStorage.setItem(
+      "terax.projects.expanded",
+      JSON.stringify([sampleProject.id]),
+    );
+    vi.spyOn(commands, "projectList").mockResolvedValue({
+      projects: [sampleProject],
+      cloneDir: "/Users/dev/Terux/Projects",
+    });
+    const listSpy = vi
+      .spyOn(commands, "gitWorktreeList")
+      .mockResolvedValueOnce([mainWorktree])
+      .mockResolvedValueOnce([mainWorktree, featWorktree])
+      .mockResolvedValueOnce([
+        mainWorktree,
+        { ...featWorktree, branch: "task/renamed" },
+      ])
+      .mockResolvedValueOnce([mainWorktree]);
+    vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([]);
+    vi.spyOn(projectsCommands, "projectWorktreeStats").mockResolvedValue([]);
+    vi.spyOn(projectsCommands, "orchestrationAgentTree").mockResolvedValue({
+      panes: [],
+      workers: [],
+    });
+    const watchSpy = vi.spyOn(commands, "gitWatch").mockResolvedValue({
+      watching: true,
+      repo: "/repos/terux/.git",
+      watchedDirs: 4,
+      truncated: false,
+      reason: null,
+    });
+    const unwatchSpy = vi.spyOn(commands, "gitUnwatch").mockResolvedValue(null);
+
+    const ui = render(() => (
+      <ProjectsView
+        visible={true}
+        spaces={[]}
+        activeSpaceId={null}
+        onCloseSpace={vi.fn()}
+      />
+    ));
+
+    await ui.findByRole("button", { name: /main/ });
+    await vi.waitFor(() => {
+      expect(watchSpy).toHaveBeenCalledWith("/repos/terux", null);
+      expect(mockTauri.listeners.has("terax:worktrees-changed")).toBe(true);
+      expect(mockTauri.listeners.has("terax:git-changed")).toBe(true);
+    });
+
+    mockTauri.listeners.get("terax:worktrees-changed")?.({
+      payload: { repoRoot: "/repos/terux" },
+    });
+    expect((await ui.findAllByText("task/feat-x")).length).toBeGreaterThan(0);
+
+    mockTauri.listeners.get("terax:git-changed")?.({
+      payload: { repo: "/repos/terux/.git", kinds: ["worktrees"] },
+    });
+    expect((await ui.findAllByText("task/renamed")).length).toBeGreaterThan(0);
+
+    mockTauri.listeners.get("terax:git-changed")?.({
+      payload: { repo: "/repos/terux/.git", kinds: ["worktrees"] },
+    });
+    await vi.waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(4);
+      expect(ui.queryByText("task/renamed")).toBeNull();
+    });
+
+    ui.unmount();
+    expect(unwatchSpy).toHaveBeenCalledWith("/repos/terux/.git");
+  });
+
+  it("renders and reactively updates multi-AI state badges across non-Claude sessions", async () => {
+    localStorage.setItem(
+      "terax.projects.expanded",
+      JSON.stringify([sampleProject.id]),
+    );
+    vi.spyOn(commands, "projectList").mockResolvedValue({
+      projects: [sampleProject],
+      cloneDir: "/Users/dev/Terux/Projects",
+    });
+    vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([mainWorktree]);
+    vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([]);
+    vi.spyOn(projectsCommands, "projectWorktreeStats").mockResolvedValue([]);
+    vi.spyOn(projectsCommands, "orchestrationAgentTree").mockResolvedValue({
+      panes: [
+        { paneId: 101, tabId: 11, spaceId: "sp-main", title: "Terminal" },
+        { paneId: 102, tabId: 12, spaceId: "sp-main", title: "Terminal" },
+        { paneId: 103, tabId: 13, spaceId: "sp-main", title: "Terminal" },
+        { paneId: 104, tabId: 14, spaceId: "sp-main", title: "Terminal" },
+        { paneId: 105, tabId: 15, spaceId: "sp-main", title: "Terminal" },
+      ],
+      workers: [],
+    });
+
+    const baseSession = (
+      ptyId: number,
+      paneId: number,
+      agent: string,
+      state: "working" | "needs-input" | "idle" | "error" | "done",
+      waitingReason: "input" | "canceled" | "rate-limit" | "error" | null,
+      lastPrompt: string,
+    ) => ({
+      ptyId,
+      leafId: paneId,
+      tabId: paneId - 90,
+      activity: null,
+      managed: null,
+      session: {
+        ptyId,
+        paneId,
+        agent,
+        state,
+        waitingReason,
+        sessionId: null,
+        transcriptPath: null,
+        cwd: "/repos/terux",
+        lastMessage: null,
+        lastPrompt,
+        currentTool: null,
+        runningTools: {},
+        subagents: {},
+        pendingPermissions: [],
+        turn: 1,
+        provenance: "process" as const,
+        startedAt: 100,
+        updatedAt: 200 + ptyId,
+        stateSince: 200,
+        attentionSince: state === "needs-input" || state === "error" ? 200 : null,
+      },
+    });
+
+    mockAgentsSignal.value = {
+      "1": baseSession(1, 101, "codex", "needs-input", "input", "Codex step"),
+      "2": baseSession(2, 102, "gemini", "idle", "canceled", "Gemini step"),
+      "3": baseSession(3, 103, "agy", "error", "rate-limit", "Antigravity step"),
+      "4": baseSession(4, 104, "cursor", "error", "error", "Cursor step"),
+      "5": baseSession(5, 105, "opencode", "working", null, "OpenCode step"),
+    };
+
+    const ui = render(() => (
+      <ProjectsView
+        visible={true}
+        spaces={[makeSpace("sp-main", "/repos/terux")]}
+        activeSpaceId="sp-main"
+        onCloseSpace={vi.fn()}
+      />
+    ));
+
+    expect(await ui.findByText("Asking")).toBeTruthy();
+    expect(ui.getByText("Canceled")).toBeTruthy();
+    expect(ui.getByText("Rate limit")).toBeTruthy();
+    expect(ui.getByText("Failed")).toBeTruthy();
+    expect(
+      ui.getByRole("button", { name: /OpenCode step/ }).getAttribute("title"),
+    ).toContain("Running");
+
+    mockAgentsSignal.value = {
+      "1": baseSession(1, 101, "codex", "working", null, "Codex step"),
+      "2": baseSession(2, 102, "gemini", "idle", "canceled", "Gemini step"),
+      "3": baseSession(3, 103, "agy", "error", "rate-limit", "Antigravity step"),
+      "4": baseSession(4, 104, "cursor", "error", "error", "Cursor step"),
+      "5": baseSession(5, 105, "opencode", "done", null, "OpenCode step"),
+    };
+    mockAgentsSignal.notify?.();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(ui.queryByText("Asking")).toBeNull();
+      expect(
+        ui.getByRole("button", { name: /Codex step/ }).getAttribute("title"),
+      ).toContain("Running");
+      expect(
+        ui.getByRole("button", { name: /OpenCode step/ }).getAttribute("title"),
+      ).toContain("Finished");
     });
   });
 });

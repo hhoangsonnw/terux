@@ -112,11 +112,17 @@ describe("agentTree", () => {
     expect(mapAgentStateToBadge("needs-approval")).toBe("Asking");
     expect(mapAgentStateToBadge("done")).toBe("Finished");
     expect(mapAgentStateToBadge("idle")).toBe("Finished");
+    expect(mapAgentStateToBadge("idle", "idle")).toBe("Finished");
+    expect(mapAgentStateToBadge("idle", "canceled")).toBe("Canceled");
     expect(mapAgentStateToBadge("exited")).toBe("Exited");
     expect(mapAgentStateToBadge("error")).toBe("Failed");
+    expect(mapAgentStateToBadge("error", "error")).toBe("Failed");
+    expect(mapAgentStateToBadge("error", "rate-limit")).toBe("Rate limit");
 
     expect(mapDispatchStatusToBadge("active")).toBe("Running");
     expect(mapDispatchStatusToBadge("succeeded")).toBe("Finished");
+    expect(mapDispatchStatusToBadge("canceled")).toBe("Canceled");
+    expect(mapDispatchStatusToBadge("cancelled")).toBe("Canceled");
     expect(mapDispatchStatusToBadge("failed")).toBe("Failed");
     expect(mapDispatchStatusToBadge("stopped")).toBe("Exited");
 
@@ -576,6 +582,114 @@ describe("agentTree", () => {
       ["claude", "Refactor auth guards", "8h"],
       ["agy", "Using interview - P4", "3d"],
       ["cursor", "Checking types", "now"],
+    ]);
+  });
+
+  it("maps canceled, rate-limit, asking, running, finished, and failed badges across non-Claude agents", () => {
+    const now = 5_000_000;
+    const spaces = [makeSpace("sp-main", "/repos/app")];
+    const agents: Record<string, AgentEntity_Serialize> = {
+      "1": makeAgentEntity({
+        ptyId: 1,
+        leafId: 11,
+        tabId: 101,
+        agent: "codex",
+        state: "idle",
+        waitingReason: "canceled",
+        provenance: "process",
+        lastPrompt: "Run smoke suite",
+        updatedAt: now - 10_000,
+      }),
+      "2": makeAgentEntity({
+        ptyId: 2,
+        leafId: 22,
+        tabId: 102,
+        agent: "gemini",
+        state: "error",
+        waitingReason: "rate-limit",
+        provenance: "process",
+        lastPrompt: "Audit routes",
+        updatedAt: now - 20_000,
+      }),
+      "3": makeAgentEntity({
+        ptyId: 3,
+        leafId: 33,
+        tabId: 103,
+        agent: "agy",
+        state: "needs-input",
+        waitingReason: "input",
+        provenance: "process",
+        lastPrompt: "Draft release notes",
+        updatedAt: now - 30_000,
+      }),
+      "4": makeAgentEntity({
+        ptyId: 4,
+        leafId: 44,
+        tabId: 104,
+        agent: "cursor",
+        state: "working",
+        provenance: "process",
+        lastPrompt: "Patch parser",
+        updatedAt: now - 40_000,
+      }),
+      "5": makeAgentEntity({
+        ptyId: 5,
+        leafId: 55,
+        tabId: 105,
+        agent: "opencode",
+        state: "done",
+        provenance: "process",
+        lastPrompt: "Summarize diff",
+        updatedAt: now - 50_000,
+      }),
+      "6": makeAgentEntity({
+        ptyId: 6,
+        leafId: 66,
+        tabId: 106,
+        agent: "copilot",
+        state: "error",
+        waitingReason: "error",
+        provenance: "process",
+        lastPrompt: "Check CI logs",
+        updatedAt: now - 60_000,
+      }),
+      "7": makeAgentEntity({
+        ptyId: 7,
+        leafId: 77,
+        tabId: 107,
+        agent: "gemini",
+        state: "exited",
+        provenance: "process",
+        lastPrompt: "Closed helper",
+        updatedAt: now - 70_000,
+      }),
+    };
+    const tree: OrchestrationAgentTree_Serialize = {
+      panes: [11, 22, 33, 44, 55, 66, 77].map((paneId, idx) => ({
+        paneId,
+        tabId: 101 + idx,
+        spaceId: "sp-main",
+        title: "Terminal",
+      })),
+      workers: [],
+    };
+
+    const result = buildWorktreeAgentTrees(
+      ["/repos/app"],
+      spaces,
+      agents,
+      tree,
+      now,
+    );
+    const nodes = result.byWorktreePath.get("/repos/app") ?? [];
+    expect(nodes.map((n) => [n.agentId, n.badge])).toEqual([
+      ["codex", "Canceled"],
+      ["gemini", "Rate limit"],
+      ["agy", "Asking"],
+      ["cursor", "Running"],
+      ["opencode", "Finished"],
+      ["copilot", "Failed"],
+      ["gemini", "Exited"],
     ]);
   });
 });

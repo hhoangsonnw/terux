@@ -24,8 +24,10 @@ use crate::modules::git::plumbing::{common_dir, git_dir, open_worktree};
 use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry};
 
 pub const EVENT: &str = "terax:git-changed";
+pub const WORKTREES_EVENT: &str = "terax:worktrees-changed";
 const MAX_WORKTREE_DIRS: usize = 2048;
 const MAX_REF_DIRS: usize = 512;
+const MAX_LINKED_WORKTREES: usize = 256;
 const SHALLOW_DEPTH: usize = 2;
 /// Touched worktree directories examined one by one per flush; a wider burst
 /// is answered with a single resync walk instead.
@@ -47,6 +49,7 @@ pub enum DirKind {
     GitDir,
     CommonDir,
     Refs,
+    Worktrees,
     Worktree,
 }
 
@@ -69,6 +72,15 @@ pub fn classify(layout: &Layout, dir: &str) -> Option<DirKind> {
     if within(dir, &format!("{}/refs", layout.common_dir)) {
         return Some(DirKind::Refs);
     }
+    let worktrees_root = format!("{}/worktrees", layout.common_dir);
+    if dir == worktrees_root
+        || dir
+            .strip_prefix(&worktrees_root)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    {
+        return Some(DirKind::Worktrees);
+    }
     if within(dir, &layout.git_dir) || within(dir, &layout.common_dir) {
         return None;
     }
@@ -80,12 +92,13 @@ pub struct Kinds {
     pub head: bool,
     pub index: bool,
     pub refs: bool,
+    pub worktrees: bool,
     pub worktree: bool,
 }
 
 impl Kinds {
     pub fn is_empty(&self) -> bool {
-        !(self.head || self.index || self.refs || self.worktree)
+        !(self.head || self.index || self.refs || self.worktrees || self.worktree)
     }
 
     pub fn names(&self) -> Vec<&'static str> {
@@ -94,6 +107,7 @@ impl Kinds {
             (self.head, "head"),
             (self.index, "index"),
             (self.refs, "refs"),
+            (self.worktrees, "worktrees"),
             (self.worktree, "worktree"),
         ] {
             if on {
@@ -137,11 +151,10 @@ fn packed_ref(common_dir: &Path, name: &str) -> Option<String> {
     })
 }
 
-fn head_state(layout: &Layout) -> HeadState {
-    let content = std::fs::read_to_string(Path::new(&layout.git_dir).join("HEAD")).ok()?;
+fn head_state_at(git_dir: &Path, common: &Path) -> HeadState {
+    let content = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let content = content.trim().to_string();
     let resolved = content.strip_prefix("ref: ").and_then(|name| {
-        let common = Path::new(&layout.common_dir);
         match std::fs::read_to_string(common.join(name)) {
             Ok(sha) => Some(sha.trim().to_string()),
             Err(_) => packed_ref(common, name),
@@ -150,11 +163,86 @@ fn head_state(layout: &Layout) -> HeadState {
     Some((content, resolved))
 }
 
+fn head_state(layout: &Layout) -> HeadState {
+    head_state_at(Path::new(&layout.git_dir), Path::new(&layout.common_dir))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkedWorktreeStamp {
+    id: String,
+    head: HeadState,
+    gitdir: Option<String>,
+    root_exists: bool,
+    locked: bool,
+}
+
+fn collect_linked_worktrees(
+    common: &Path,
+    budget: usize,
+) -> (Vec<LinkedWorktreeStamp>, BTreeSet<PathBuf>) {
+    let admin_root = common.join("worktrees");
+    if !admin_root.is_dir() {
+        return (Vec::new(), BTreeSet::new());
+    }
+    let mut dirs = BTreeSet::new();
+    dirs.insert(PathBuf::from(to_canon(&admin_root)));
+    let Ok(read) = std::fs::read_dir(&admin_root) else {
+        return (Vec::new(), dirs);
+    };
+    let mut entries: Vec<(String, PathBuf)> = read
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut stamps = Vec::with_capacity(entries.len().min(budget));
+    for (id, wt_admin_dir) in entries.into_iter().take(budget) {
+        dirs.insert(PathBuf::from(to_canon(&wt_admin_dir)));
+        let gitdir = std::fs::read_to_string(wt_admin_dir.join("gitdir"))
+            .ok()
+            .map(|text| text.trim().to_string());
+        let root_exists = gitdir
+            .as_deref()
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| {
+                let gitdir_path = Path::new(raw);
+                let abs = if gitdir_path.is_absolute() {
+                    gitdir_path.to_path_buf()
+                } else {
+                    wt_admin_dir.join(gitdir_path)
+                };
+                abs.parent().map(|root| {
+                    if root.is_dir() {
+                        let canon =
+                            std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                        dirs.insert(PathBuf::from(to_canon(&canon)));
+                        true
+                    } else {
+                        false
+                    }
+                })
+            })
+            .unwrap_or(false);
+        let head = head_state_at(&wt_admin_dir, common);
+        let locked = wt_admin_dir.join("locked").exists();
+        stamps.push(LinkedWorktreeStamp {
+            id,
+            head,
+            gitdir,
+            root_exists,
+            locked,
+        });
+    }
+    (stamps, dirs)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamps {
     head: HeadState,
     index: Stamp,
     packed_refs: Stamp,
+    linked_worktrees: Vec<LinkedWorktreeStamp>,
 }
 
 impl Stamps {
@@ -163,6 +251,11 @@ impl Stamps {
             head: head_state(layout),
             index: stamp_of(&Path::new(&layout.git_dir).join("index")),
             packed_refs: stamp_of(&Path::new(&layout.common_dir).join("packed-refs")),
+            linked_worktrees: collect_linked_worktrees(
+                Path::new(&layout.common_dir),
+                MAX_LINKED_WORKTREES,
+            )
+            .0,
         }
     }
 
@@ -172,6 +265,7 @@ impl Stamps {
             head: self.head != previous.head,
             index: self.index != previous.index,
             refs: self.packed_refs != previous.packed_refs,
+            worktrees: self.linked_worktrees != previous.linked_worktrees,
             worktree: false,
         }
     }
@@ -245,18 +339,24 @@ struct RepoWatch {
     worktree_dirs: BTreeSet<PathBuf>,
     ref_dirs: BTreeSet<PathBuf>,
     git_dirs: Vec<PathBuf>,
+    linked_dirs: BTreeSet<PathBuf>,
     ignored: HashSet<PathBuf>,
     truncated: bool,
 }
 
 impl RepoWatch {
-    fn all_dirs(&self) -> Vec<PathBuf> {
+    fn all_dir_set(&self) -> BTreeSet<PathBuf> {
         self.worktree_dirs
             .iter()
             .chain(self.ref_dirs.iter())
             .chain(self.git_dirs.iter())
+            .chain(self.linked_dirs.iter())
             .cloned()
             .collect()
+    }
+
+    fn all_dirs(&self) -> Vec<PathBuf> {
+        self.all_dir_set().into_iter().collect()
     }
 }
 
@@ -277,6 +377,19 @@ pub struct GitWatchInfo {
 struct ChangedPayload {
     repo: String,
     kinds: Vec<&'static str>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct WorktreesChangedPayload {
+    repo_root: String,
+}
+
+pub fn emit_worktrees_changed(app: &AppHandle, repo_root: &str) {
+    let canon = std::fs::canonicalize(repo_root)
+        .map(to_canon)
+        .unwrap_or_else(|_| to_canon(Path::new(repo_root)));
+    let _ = app.emit(WORKTREES_EVENT, WorktreesChangedPayload { repo_root: canon });
 }
 
 pub(crate) fn matching_kinds<'a>(
@@ -462,6 +575,19 @@ struct Engine<H: Host> {
 }
 
 impl<H: Host> Engine<H> {
+    fn sync_dirs(host: &H, prev: &BTreeSet<PathBuf>, next: &BTreeSet<PathBuf>) {
+        let gone: Vec<PathBuf> = prev.difference(next).cloned().collect();
+        let added: Vec<PathBuf> = next.difference(prev).cloned().collect();
+        if !gone.is_empty() {
+            host.unwatch(&gone);
+        }
+        if !added.is_empty() {
+            if let Err(reason) = host.watch(added) {
+                log::debug!("git watch: could not watch new directories: {reason}");
+            }
+        }
+    }
+
     fn subscribe(&mut self, repo: String, layout: Layout) -> GitWatchInfo {
         if let Some(existing) = self.repos.get_mut(&repo) {
             existing.subscribers += 1;
@@ -477,13 +603,22 @@ impl<H: Host> Engine<H> {
         if layout.common_dir != layout.git_dir {
             git_dirs.push(PathBuf::from(&layout.common_dir));
         }
+        let (linked_worktrees, linked_dirs) =
+            collect_linked_worktrees(Path::new(&layout.common_dir), MAX_LINKED_WORKTREES);
+        let stamps = Stamps {
+            head: head_state(&layout),
+            index: stamp_of(&Path::new(&layout.git_dir).join("index")),
+            packed_refs: stamp_of(&Path::new(&layout.common_dir).join("packed-refs")),
+            linked_worktrees,
+        };
         let watch = RepoWatch {
-            stamps: Stamps::read(&layout),
+            stamps,
             layout,
             subscribers: 1,
             worktree_dirs: worktree.into_iter().collect(),
             ref_dirs,
             git_dirs,
+            linked_dirs,
             ignored: HashSet::new(),
             truncated,
         };
@@ -526,18 +661,15 @@ impl<H: Host> Engine<H> {
         let Some(watch) = self.repos.get_mut(repo) else {
             return;
         };
+        let prev = watch.all_dir_set();
         let (found, truncated) =
             collect_worktree_dirs(Path::new(&watch.layout.root), MAX_WORKTREE_DIRS);
         let now: BTreeSet<PathBuf> = found.into_iter().collect();
-        let added: Vec<PathBuf> = now.difference(&watch.worktree_dirs).cloned().collect();
-        let gone: Vec<PathBuf> = watch.worktree_dirs.difference(&now).cloned().collect();
         watch.worktree_dirs = now;
         watch.truncated = truncated;
         watch.ignored.clear();
-        self.host.unwatch(&gone);
-        if let Err(reason) = self.host.watch(added) {
-            log::debug!("git watch: could not watch new directories: {reason}");
-        }
+        let next = watch.all_dir_set();
+        Self::sync_dirs(&self.host, &prev, &next);
     }
 
     /// Keeps the registered directories in step with the tree after `dir`
@@ -551,6 +683,7 @@ impl<H: Host> Engine<H> {
         let Some(watch) = self.repos.get_mut(repo) else {
             return;
         };
+        let prev = watch.all_dir_set();
         let mut gone: Vec<PathBuf> = Vec::new();
         if !dir.is_dir() {
             gone = Self::subtree(&watch.worktree_dirs, dir);
@@ -582,7 +715,6 @@ impl<H: Host> Engine<H> {
                 }
             }
         }
-        let mut added: Vec<PathBuf> = Vec::new();
         if !candidates.is_empty() {
             let mut shallow = walker(dir);
             shallow.max_depth(Some(1));
@@ -605,9 +737,7 @@ impl<H: Host> Engine<H> {
                 let (found, cut) = collect_worktree_dirs(&candidate, room);
                 watch.truncated |= cut;
                 for path in found {
-                    if watch.worktree_dirs.insert(path.clone()) {
-                        added.push(path);
-                    }
+                    watch.worktree_dirs.insert(path);
                 }
             }
         }
@@ -615,25 +745,34 @@ impl<H: Host> Engine<H> {
         if watch.ignored.len() > 4096 {
             watch.ignored.clear();
         }
-        self.host.unwatch(&gone);
-        if let Err(reason) = self.host.watch(added) {
-            log::debug!("git watch: could not watch new directories: {reason}");
-        }
+        let next = watch.all_dir_set();
+        Self::sync_dirs(&self.host, &prev, &next);
     }
 
     fn rescan_refs(&mut self, repo: &str) {
         let Some(watch) = self.repos.get_mut(repo) else {
             return;
         };
+        let prev = watch.all_dir_set();
         let now: BTreeSet<PathBuf> =
             collect_ref_dirs(Path::new(&watch.layout.common_dir), MAX_REF_DIRS)
                 .into_iter()
                 .collect();
-        let added: Vec<PathBuf> = now.difference(&watch.ref_dirs).cloned().collect();
-        let gone: Vec<PathBuf> = watch.ref_dirs.difference(&now).cloned().collect();
         watch.ref_dirs = now;
-        self.host.unwatch(&gone);
-        let _ = self.host.watch(added);
+        let next = watch.all_dir_set();
+        Self::sync_dirs(&self.host, &prev, &next);
+    }
+
+    fn rescan_linked_worktrees(&mut self, repo: &str) {
+        let Some(watch) = self.repos.get_mut(repo) else {
+            return;
+        };
+        let prev = watch.all_dir_set();
+        let (_, linked_dirs) =
+            collect_linked_worktrees(Path::new(&watch.layout.common_dir), MAX_LINKED_WORKTREES);
+        watch.linked_dirs = linked_dirs;
+        let next = watch.all_dir_set();
+        Self::sync_dirs(&self.host, &prev, &next);
     }
 
     fn flush(&mut self, touched: HashSet<String>) {
@@ -643,12 +782,25 @@ impl<H: Host> Engine<H> {
             let mut check_git_files = false;
             let mut worktree_dirs: Vec<String> = Vec::new();
             let mut refs_touched = false;
+            let mut linked_touched = false;
             if let Some(watch) = self.repos.get(&repo) {
                 for dir in &touched {
+                    if watch.linked_dirs.contains(Path::new(dir.as_str())) {
+                        check_git_files = true;
+                        linked_touched = true;
+                    }
                     match classify(&watch.layout, dir) {
-                        Some(DirKind::GitDir | DirKind::CommonDir) => check_git_files = true,
+                        Some(DirKind::GitDir | DirKind::CommonDir) => {
+                            check_git_files = true;
+                            linked_touched = true;
+                        }
+                        Some(DirKind::Worktrees) => {
+                            check_git_files = true;
+                            linked_touched = true;
+                        }
                         Some(DirKind::Refs) => {
                             refs_touched = true;
+                            check_git_files = true;
                             kinds.refs = true;
                         }
                         Some(DirKind::Worktree) => {
@@ -673,10 +825,14 @@ impl<H: Host> Engine<H> {
                     kinds.head |= moved.head;
                     kinds.index |= moved.index;
                     kinds.refs |= moved.refs;
+                    kinds.worktrees |= moved.worktrees;
                 }
             }
             if refs_touched {
                 self.rescan_refs(&repo);
+            }
+            if linked_touched || kinds.worktrees {
+                self.rescan_linked_worktrees(&repo);
             }
             if worktree_dirs.len() > MAX_RESCANS_PER_FLUSH {
                 self.resync(&repo);

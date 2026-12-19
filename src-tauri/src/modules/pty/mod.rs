@@ -1,4 +1,6 @@
 pub(crate) mod agent_detect;
+mod agent_monitor;
+mod agent_screen;
 mod da_filter;
 mod foreground;
 mod gate;
@@ -20,13 +22,14 @@ mod wake;
 mod wire;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use portable_pty::PtySize;
-use tauri::Manager;
+use tauri::{AppHandle, Manager};
+use tokio::sync::Notify;
 
 use crate::modules::control::ControlState;
 use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry, user_spawn_cwd_or_home};
@@ -75,6 +78,12 @@ pub struct PtyState {
     hub: Hub,
     /// Resolved from the app's config on the first `terax-pty` request.
     origins: OnceLock<gate::AllowedOrigins>,
+    monitor_active: Arc<AtomicBool>,
+    monitor_notify: Arc<Notify>,
+}
+
+pub(crate) fn wake_agent_monitor(app: &AppHandle) {
+    agent_monitor::wake(app);
 }
 
 struct PendingOpen {
@@ -92,6 +101,8 @@ impl Default for PtyState {
             next_id: AtomicU32::new(1),
             hub: Hub::new(),
             origins: OnceLock::new(),
+            monitor_active: Arc::new(AtomicBool::new(false)),
+            monitor_notify: Arc::new(Notify::new()),
         }
     }
 }

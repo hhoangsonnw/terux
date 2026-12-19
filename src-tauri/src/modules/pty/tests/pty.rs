@@ -19,6 +19,8 @@ fn open_in_pane(state: &Arc<PtyState>, id: u32, owner: &str, pane_id: Option<u32
             notify: Arc::new(|_| {}),
             pane_id,
             link: agent_detect::AgentLink::new(),
+            input_metrics: Arc::new(super::agent_monitor::InputMetrics::default()),
+            on_input: None,
             close_agent: None,
             commit_open: None,
             reap: Box::new(move || {

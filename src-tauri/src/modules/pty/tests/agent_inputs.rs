@@ -18,6 +18,8 @@ fn pty_reader_supplies_agent_inputs_before_session_close() {
             notify: Arc::new(|_| {}),
             pane_id: Some(7),
             link: AgentLink::new(),
+            input_metrics: Arc::new(InputMetrics::default()),
+            on_input: None,
             close_agent: Some(Arc::new(move || {
                 let _ = exit.send(None);
             })),

@@ -132,7 +132,9 @@ pub async fn git_worktree_add(
     let base = dirs::home_dir()
         .map(|home| home.join(".terax").join("worktrees"))
         .ok_or_else(|| "could not resolve the home directory".to_string())?;
-    mutation(
+    let notify_app = app.clone();
+    let notify_root = repo_root.clone();
+    let added = mutation(
         app,
         repo_root,
         workspace,
@@ -141,7 +143,9 @@ pub async fn git_worktree_add(
             worktree::add(r, repo_root, &request, &base, workspace).map_err(Into::into)
         },
     )
-    .await
+    .await?;
+    super::watch::emit_worktrees_changed(&notify_app, &notify_root);
+    Ok(added)
 }
 
 #[tauri::command]
@@ -153,7 +157,9 @@ pub async fn git_worktree_remove(
     workspace: Option<WorkspaceEnv>,
     app: AppHandle,
 ) -> Result<WorktreeRemoveReport, String> {
-    mutation(
+    let notify_app = app.clone();
+    let notify_root = repo_root.clone();
+    let report = mutation(
         app,
         repo_root,
         workspace,
@@ -163,7 +169,11 @@ pub async fn git_worktree_remove(
                 .map_err(Into::into)
         },
     )
-    .await
+    .await?;
+    if report.removed {
+        super::watch::emit_worktrees_changed(&notify_app, &notify_root);
+    }
+    Ok(report)
 }
 
 #[tauri::command]
@@ -173,14 +183,20 @@ pub async fn git_worktree_prune(
     workspace: Option<WorkspaceEnv>,
     app: AppHandle,
 ) -> Result<PruneReport, String> {
-    mutation(
+    let notify_app = app.clone();
+    let notify_root = repo_root.clone();
+    let report = mutation(
         app,
         repo_root,
         workspace,
         None,
         move |r, repo_root, workspace| worktree::prune(r, repo_root, workspace).map_err(Into::into),
     )
-    .await
+    .await?;
+    if !report.pruned.is_empty() {
+        super::watch::emit_worktrees_changed(&notify_app, &notify_root);
+    }
+    Ok(report)
 }
 
 #[tauri::command]

@@ -116,6 +116,8 @@ fn host(id: u32, hub: &Hub) -> (Host, std_mpsc::Receiver<()>) {
             notify: Arc::new(|_| {}),
             pane_id: None,
             link: AgentLink::new(),
+            input_metrics: Arc::new(InputMetrics::default()),
+            on_input: None,
             close_agent: None,
             commit_open: None,
             reap: Box::new(move || {

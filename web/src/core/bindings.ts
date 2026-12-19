@@ -3202,7 +3202,7 @@ export type UpstreamInfo_Serialize = {
 
 export type Value = null | boolean | number | string | Value[] | { [key in string]: Value };
 
-export type WaitingReason = "permission" | "input" | "idle" | "elicitation" | "attention" | "error";
+export type WaitingReason = "permission" | "input" | "idle" | "elicitation" | "attention" | "rate-limit" | "canceled" | "error";
 
 export type WorkspaceCommand = WorkspaceCommand_Serialize | WorkspaceCommand_Deserialize;
 

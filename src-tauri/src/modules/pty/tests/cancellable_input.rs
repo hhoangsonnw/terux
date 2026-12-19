@@ -6,6 +6,7 @@ fn stop_skips_input_that_is_still_queued() {
     let (done, mut result) = oneshot::channel();
     let message = InputMessage {
         payload: InputPayload::Bytes(vec![b'\r']),
+        is_user: true,
         cancel: Some(cancel),
         done: Some(done),
     };
@@ -40,6 +41,7 @@ fn stop_preserves_the_actual_outcome_of_a_started_write() {
     let (done, mut result) = oneshot::channel();
     InputMessage {
         payload: InputPayload::Bytes(b"prompt\r".to_vec()),
+        is_user: true,
         cancel: Some(cancel),
         done: Some(done),
     }
@@ -73,6 +75,7 @@ fn large_input_is_written_in_order_in_bounded_chunks() {
     let mut writer = RecordingWriter(Vec::new());
     InputMessage {
         payload: InputPayload::Bytes(bytes.clone()),
+        is_user: true,
         cancel: None,
         done: Some(done),
     }

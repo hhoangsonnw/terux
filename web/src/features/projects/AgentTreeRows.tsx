@@ -1,4 +1,4 @@
-import { For, Match, Show, Switch } from "solid-js";
+import { For, Show } from "solid-js";
 import { AgentBrandIcon } from "./AgentBrandIcon";
 import type { AgentSessionNode, AgentTreeBadge } from "./agentTree";
 
@@ -12,6 +12,10 @@ function badgeClasses(badge: AgentTreeBadge): string {
   switch (badge) {
     case "Asking":
       return "bg-amber-500/20 text-amber-300";
+    case "Rate limit":
+      return "bg-orange-500/20 text-orange-300";
+    case "Canceled":
+      return "bg-foreground/12 text-foreground/70";
     case "Failed":
       return "bg-rose-500/15 text-rose-300";
     default:
@@ -19,138 +23,73 @@ function badgeClasses(badge: AgentTreeBadge): string {
   }
 }
 
+function statusIconClass(badge: AgentTreeBadge): string {
+  switch (badge) {
+    case "Running":
+      return "animate-spin text-emerald-400";
+    case "Finished":
+      return "text-emerald-400";
+    case "Asking":
+      return "text-amber-400";
+    case "Rate limit":
+      return "text-orange-400";
+    case "Failed":
+      return "text-rose-400";
+    case "Canceled":
+      return "text-muted-foreground/75";
+    default:
+      return "text-muted-foreground/55";
+  }
+}
+
+function statusIconPath(badge: AgentTreeBadge): string {
+  switch (badge) {
+    case "Finished":
+      return "M5.4 8.2L7.2 9.9L10.7 6.3";
+    case "Running":
+      return "M8 2A6 6 0 0 1 14 8";
+    case "Asking":
+      return "M6.6 6.3A1.5 1.5 0 0 1 9.5 6.8C9.5 7.7 8 8 8 9";
+    case "Canceled":
+      return "M4.6 11.4L11.4 4.6";
+    case "Rate limit":
+      return "M8 4.8V8.2L10.3 9.7";
+    case "Failed":
+      return "M8 5V8.6";
+    default:
+      return "M5.5 8H10.5";
+  }
+}
+
 function AgentStatusIcon(props: { badge: AgentTreeBadge }) {
   return (
-    <Switch
-      fallback={
-        <svg
-          aria-hidden="true"
-          width="14"
-          height="14"
-          viewBox="0 0 16 16"
-          fill="none"
-          class="shrink-0 text-muted-foreground/55"
-        >
-          <circle
-            cx="8"
-            cy="8"
-            r="6"
-            stroke="currentColor"
-            stroke-width="1.35"
-          />
-          <path
-            d="M5.5 8H10.5"
-            stroke="currentColor"
-            stroke-width="1.4"
-            stroke-linecap="round"
-          />
-        </svg>
-      }
+    <svg
+      aria-hidden="true"
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      class={`shrink-0 ${statusIconClass(props.badge)}`}
     >
-      <Match when={props.badge === "Finished"}>
-        <svg
-          aria-hidden="true"
-          width="14"
-          height="14"
-          viewBox="0 0 16 16"
-          fill="none"
-          class="shrink-0 text-emerald-400"
-        >
-          <circle
-            cx="8"
-            cy="8"
-            r="6"
-            stroke="currentColor"
-            stroke-width="1.35"
-          />
-          <path
-            d="M5.4 8.2L7.2 9.9L10.7 6.3"
-            stroke="currentColor"
-            stroke-width="1.45"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-      </Match>
-
-      <Match when={props.badge === "Running"}>
-        <svg
-          aria-hidden="true"
-          width="14"
-          height="14"
-          viewBox="0 0 16 16"
-          fill="none"
-          class="shrink-0 animate-spin text-emerald-400"
-        >
-          <circle
-            cx="8"
-            cy="8"
-            r="6"
-            stroke="currentColor"
-            stroke-opacity="0.28"
-            stroke-width="1.5"
-          />
-          <path
-            d="M8 2A6 6 0 0 1 14 8"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-          />
-        </svg>
-      </Match>
-
-      <Match when={props.badge === "Asking"}>
-        <svg
-          aria-hidden="true"
-          width="14"
-          height="14"
-          viewBox="0 0 16 16"
-          fill="none"
-          class="shrink-0 text-amber-400"
-        >
-          <circle
-            cx="8"
-            cy="8"
-            r="6"
-            stroke="currentColor"
-            stroke-width="1.35"
-          />
-          <path
-            d="M6.6 6.3A1.5 1.5 0 0 1 9.5 6.8C9.5 7.7 8 8 8 9"
-            stroke="currentColor"
-            stroke-width="1.4"
-            stroke-linecap="round"
-          />
-          <circle cx="8" cy="11.2" r="0.85" fill="currentColor" />
-        </svg>
-      </Match>
-
-      <Match when={props.badge === "Failed"}>
-        <svg
-          aria-hidden="true"
-          width="14"
-          height="14"
-          viewBox="0 0 16 16"
-          fill="none"
-          class="shrink-0 text-rose-400"
-        >
-          <circle
-            cx="8"
-            cy="8"
-            r="6"
-            stroke="currentColor"
-            stroke-width="1.35"
-          />
-          <path
-            d="M8 5V8.6"
-            stroke="currentColor"
-            stroke-width="1.45"
-            stroke-linecap="round"
-          />
-          <circle cx="8" cy="11.1" r="0.85" fill="currentColor" />
-        </svg>
-      </Match>
-    </Switch>
+      <circle
+        cx="8"
+        cy="8"
+        r="6"
+        stroke="currentColor"
+        stroke-opacity={props.badge === "Running" ? "0.28" : undefined}
+        stroke-width={props.badge === "Running" ? "1.5" : "1.35"}
+      />
+      <path
+        d={statusIconPath(props.badge)}
+        stroke="currentColor"
+        stroke-width="1.45"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+      <Show when={props.badge === "Asking" || props.badge === "Failed"}>
+        <circle cx="8" cy="11.15" r="0.85" fill="currentColor" />
+      </Show>
+    </svg>
   );
 }
 
@@ -193,7 +132,12 @@ export function AgentTreeRows(props: AgentTreeRowsProps) {
               <AgentBrandIcon agentId={node().agentId} size={14} />
               <span class="min-w-0 flex-1 truncate">{node().label}</span>
               <Show
-                when={node().badge === "Asking" || node().badge === "Failed"}
+                when={
+                  node().badge === "Asking" ||
+                  node().badge === "Failed" ||
+                  node().badge === "Rate limit" ||
+                  node().badge === "Canceled"
+                }
               >
                 <span
                   class={`shrink-0 rounded px-1 py-px text-[9.5px] font-medium ${badgeClasses(node().badge)}`}

@@ -829,3 +829,32 @@ fn does_not_false_positive_on_cursor_editor_or_agent_lookalikes() {
         );
     }
 }
+
+#[test]
+fn parses_osc7_cwd_and_updates_detector_link() {
+    assert_eq!(
+        parse_osc7_cwd(b"file://MacBook.local/Users/dev/My%20Repo/"),
+        Some("/Users/dev/My Repo".to_string())
+    );
+    assert_eq!(
+        parse_osc7_cwd(b"file:///C:/Users/dev/repo/"),
+        Some("C:/Users/dev/repo".to_string())
+    );
+    assert_eq!(parse_osc7_cwd(b"https://example.com/repo"), None);
+
+    let mut d = AgentDetector::new();
+    let link = d.link.clone();
+    assert!(run(&mut d, &osc("7;file://host/tmp/worktree%20one/")).is_empty());
+    assert_eq!(link.cwd().as_deref(), Some("/tmp/worktree one"));
+}
+
+#[test]
+fn detect_agent_command_covers_multi_agent_clis() {
+    assert_eq!(detect_agent_command("codex --full-auto").as_deref(), Some("codex"));
+    assert_eq!(detect_agent_command("gemini -p test").as_deref(), Some("gemini"));
+    assert_eq!(detect_agent_command("agy").as_deref(), Some("agy"));
+    assert_eq!(detect_agent_command("cursor agent").as_deref(), Some("cursor"));
+    assert_eq!(detect_agent_command("opencode").as_deref(), Some("opencode"));
+    assert_eq!(detect_agent_command("copilot").as_deref(), Some("copilot"));
+    assert_eq!(detect_agent_command("cursor ."), None);
+}

@@ -232,6 +232,7 @@ pub struct AgentLink {
     armed: AtomicBool,
     hooked: AtomicBool,
     waiting: AtomicBool,
+    cwd: Mutex<Option<String>>,
 }
 
 impl AgentLink {
@@ -253,6 +254,23 @@ impl AgentLink {
         self.waiting.load(Ordering::Acquire)
     }
 
+    pub(crate) fn cwd(&self) -> Option<String> {
+        self.cwd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_cwd(&self, cwd: String) {
+        if !cwd.is_empty() {
+            *self.cwd.lock().unwrap_or_else(|e| e.into_inner()) = Some(cwd);
+        }
+    }
+
+    pub(crate) fn arm_process(&self) -> bool {
+        self.arm()
+    }
+
     fn arm(&self) -> bool {
         self.arm_run(&mut self.run.lock().unwrap())
     }
@@ -266,6 +284,10 @@ impl AgentLink {
         self.waiting.store(false, Ordering::Release);
         self.armed.store(true, Ordering::Release);
         true
+    }
+
+    pub(crate) fn disarm_process(&self) -> bool {
+        self.disarm()
     }
 
     fn disarm(&self) -> bool {
@@ -521,6 +543,11 @@ impl AgentDetector {
             None => (&body[..], &body[0..0]),
         };
         match ps {
+            b"7" => {
+                if let Some(cwd) = parse_osc7_cwd(pt) {
+                    self.link.set_cwd(cwd);
+                }
+            }
             b"133" => self.handle_osc133(pt, emit),
             // OSC 9;4 is taskbar progress and 9;<n>; are ConEmu commands.
             b"9" if !is_conemu_command(pt) => {
@@ -756,6 +783,64 @@ impl AgentDetector {
     fn match_agent(&self, cmd: &[u8]) -> Option<String> {
         let cmd = std::str::from_utf8(cmd).ok()?;
         detect_agent_in_command(cmd, &self.agents, 0)
+    }
+}
+
+pub(crate) fn detect_agent_command(cmd: &str) -> Option<String> {
+    static AGENTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let allowed = AGENTS.get_or_init(|| DEFAULT_AGENTS.iter().map(|s| (*s).to_string()).collect());
+    detect_agent_in_command(cmd, allowed, 0)
+}
+
+fn parse_osc7_cwd(pt: &[u8]) -> Option<String> {
+    let raw = std::str::from_utf8(pt).ok()?.trim();
+    let without_scheme = raw.strip_prefix("file://")?;
+    let slash = without_scheme.find('/')?;
+    let encoded_path = &without_scheme[slash..];
+    let decoded = percent_decode(encoded_path);
+    let bytes = decoded.as_bytes();
+    let normalized = if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    let trimmed = if normalized.len() > 1 && !(normalized.len() == 3 && normalized.ends_with(":/"))
+    {
+        normalized.trim_end_matches('/')
+    } else {
+        normalized
+    };
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

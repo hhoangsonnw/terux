@@ -3,6 +3,7 @@ import type {
   AgentState,
   SpaceMeta_Serialize,
   SubagentSummary_Serialize,
+  WaitingReason,
 } from "@/core/commands";
 import type {
   OrchestrationAgentTree_Serialize,
@@ -15,6 +16,8 @@ export type AgentTreeBadge =
   | "Running"
   | "Asking"
   | "Finished"
+  | "Canceled"
+  | "Rate limit"
   | "Exited"
   | "Failed";
 
@@ -187,7 +190,10 @@ export function canonicalAgentId(raw: string): string {
   return normalized;
 }
 
-export function mapAgentStateToBadge(state: AgentState): AgentTreeBadge {
+export function mapAgentStateToBadge(
+  state: AgentState,
+  waitingReason?: WaitingReason | null,
+): AgentTreeBadge {
   switch (state) {
     case "starting":
     case "working":
@@ -196,12 +202,13 @@ export function mapAgentStateToBadge(state: AgentState): AgentTreeBadge {
     case "needs-approval":
       return "Asking";
     case "done":
-    case "idle":
       return "Finished";
+    case "idle":
+      return waitingReason === "canceled" ? "Canceled" : "Finished";
     case "exited":
       return "Exited";
     case "error":
-      return "Failed";
+      return waitingReason === "rate-limit" ? "Rate limit" : "Failed";
   }
 }
 
@@ -211,6 +218,9 @@ export function mapDispatchStatusToBadge(status: string): AgentTreeBadge {
       return "Running";
     case "succeeded":
       return "Finished";
+    case "canceled":
+    case "cancelled":
+      return "Canceled";
     case "failed":
       return "Failed";
     case "stopped":
@@ -435,7 +445,7 @@ export function buildWorktreeAgentTrees(
       const badge =
         worker && worker.status !== "active"
           ? mapDispatchStatusToBadge(worker.status)
-          : mapAgentStateToBadge(session.state);
+          : mapAgentStateToBadge(session.state, session.waitingReason);
       const detail =
         session.currentTool?.name ??
         session.waitingReason ??

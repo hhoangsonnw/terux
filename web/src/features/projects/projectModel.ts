@@ -36,9 +36,11 @@ export function worktreeRows(
   gitList: readonly WorktreeEntry_Serialize[],
   tasks: readonly TaskRecord_Serialize[],
 ): { rows: WorktreeRow[]; archived: TaskRecord_Serialize[] } {
-  const taskByPath = new Map(
-    tasks.map((task) => [normalizePath(task.path), task]),
-  );
+  const taskByPath = new Map<string, TaskRecord_Serialize>();
+  for (const task of tasks) {
+    if (task.status === "archived") continue;
+    taskByPath.set(normalizePath(task.path), task);
+  }
 
   const mainRows: WorktreeRow[] = [];
   const linkedRows: WorktreeRow[] = [];

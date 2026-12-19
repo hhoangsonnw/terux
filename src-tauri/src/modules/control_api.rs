@@ -546,7 +546,10 @@ fn handle_worktree_list(app: &AppHandle, raw_params: Value) -> Result<Value, Api
             Err(_) => continue,
         };
         for record in records {
-            if !params.include_archived && record.status == TaskStatus::Archived {
+            if !params.include_archived
+                && (record.status == TaskStatus::Archived
+                    || !std::path::Path::new(&record.path).exists())
+            {
                 continue;
             }
             let space_id = space_by_root.get(&canon_or_string(&record.path)).cloned();
@@ -611,6 +614,7 @@ fn handle_worktree_create(app: &AppHandle, raw_params: Value) -> Result<Value, A
     .map_err(|e| ApiError::new("git_error", e.to_string()))?;
 
     let _ = registry.authorize(&created.task.path);
+    crate::modules::git::watch::emit_worktrees_changed(app, &project.root);
     let space = if params.open {
         let (summary, _) = workspace_state::open_worktree_space(
             app,
@@ -770,6 +774,10 @@ fn handle_worktree_archive(app: &AppHandle, raw_params: Value) -> Result<Value, 
         &home,
     )
     .map_err(|e| ApiError::new("git_error", e.to_string()))?;
+
+    if archive.removal.removed {
+        crate::modules::git::watch::emit_worktrees_changed(app, &project.root);
+    }
 
     if !params.force && !archive.removal.blockers.is_empty() {
         let reasons: Vec<&'static str> = archive

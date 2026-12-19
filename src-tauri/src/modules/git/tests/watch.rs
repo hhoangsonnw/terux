@@ -562,6 +562,14 @@ fn classifies_git_and_worktree_directories() {
         Some(DirKind::Refs)
     );
     assert_eq!(classify(&l, "/m/.git/objects/ab"), None);
+    assert_eq!(
+        classify(&l, "/m/.git/worktrees"),
+        Some(DirKind::Worktrees)
+    );
+    assert_eq!(
+        classify(&l, "/m/.git/worktrees/other"),
+        Some(DirKind::Worktrees)
+    );
     assert_eq!(classify(&l, "/m/.git/worktrees/repo/logs"), None);
     assert_eq!(classify(&l, "/w/repo"), Some(DirKind::Worktree));
     assert_eq!(classify(&l, "/w/repo/src/deep"), Some(DirKind::Worktree));
@@ -588,6 +596,7 @@ fn kinds_list_in_a_stable_order() {
         head: true,
         index: false,
         refs: true,
+        worktrees: false,
         worktree: true,
     };
     assert_eq!(kinds.names(), vec!["head", "refs", "worktree"]);
@@ -684,4 +693,65 @@ fn ref_dirs_include_namespaces() {
         assert!(rel.contains(expected), "{expected}");
     }
     assert_eq!(collect_ref_dirs(common, 2).len(), 2);
+}
+
+#[test]
+fn linked_worktrees_emit_worktrees_event_on_create_branch_switch_and_remove() {
+    let repo = TestRepo::new();
+    let (mut engine, host, key, layout) = engine_for(&repo);
+    let initial = engine.subscribe(key, layout.clone());
+    assert!(initial.watching);
+    assert_eq!(
+        initial.watched_dirs as usize,
+        host.watched.lock().unwrap().len()
+    );
+
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_path = std::fs::canonicalize(wt_parent.path())
+        .unwrap()
+        .join("feat-sync");
+    let wt_arg = wt_path.to_string_lossy().into_owned();
+
+    repo.git(&["worktree", "add", "-b", "feat/sync", &wt_arg]);
+    engine.flush(touched(&[&layout.common_dir]));
+    let ev = events(&host);
+    assert_eq!(ev.len(), 1);
+    assert!(ev[0].contains(&"worktrees"), "expected worktrees in {ev:?}");
+
+    let admin_root = PathBuf::from(&layout.common_dir).join("worktrees");
+    let wt_admin = admin_root.join("feat-sync");
+    {
+        let watched = host.watched.lock().unwrap();
+        assert!(watched.contains(&admin_root));
+        assert!(watched.contains(&wt_admin));
+        assert!(watched.contains(&wt_path));
+    }
+
+    repo.git(&["branch", "feat/other"]);
+    let wt_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&wt_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    wt_git(&["checkout", "feat/other"]);
+    engine.flush(touched(&[&to_canon(&wt_admin)]));
+    assert_eq!(events(&host), vec![vec!["worktrees"]]);
+
+    std::fs::remove_dir_all(&wt_path).unwrap();
+    engine.flush(touched(&[&to_canon(&wt_path)]));
+    assert_eq!(events(&host), vec![vec!["worktrees"]]);
+
+    repo.git(&["worktree", "prune"]);
+    engine.flush(touched(&[&to_canon(&admin_root)]));
+    assert_eq!(events(&host), vec![vec!["worktrees"]]);
+    let watched = host.watched.lock().unwrap().clone();
+    assert!(!watched.contains(&wt_admin));
+    assert!(!watched.contains(&wt_path));
 }

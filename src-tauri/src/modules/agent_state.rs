@@ -183,6 +183,54 @@ pub(crate) fn pty_summary(app: &AppHandle, label: &str, pty_id: u32) -> Option<P
     })
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PtyMonitorSnapshot {
+    pub state: terax_state::agents::reducer::AgentState,
+    pub provenance: terax_state::agents::reducer::Provenance,
+}
+
+pub(crate) fn pty_monitor_snapshot(
+    app: &AppHandle,
+    label: &str,
+    pty_id: u32,
+) -> Option<PtyMonitorSnapshot> {
+    let service = app.try_state::<AgentService>()?;
+    let registry = service.lock();
+    let owner = registry.windows.get(label)?;
+    let (agent, _) = owner.agents.pty_live_agent(pty_id)?;
+    Some(PtyMonitorSnapshot {
+        state: agent.state,
+        provenance: agent.provenance,
+    })
+}
+
+pub(super) fn terminal_sync(
+    app: &AppHandle,
+    id: u32,
+    kind: SignalKind,
+    agent: Option<&str>,
+    cwd: Option<&str>,
+    detail: Option<&str>,
+) {
+    if app.try_state::<AgentService>().is_none() {
+        return;
+    }
+    update_pty(app, id, |model, at| {
+        model.apply(
+            id,
+            ModelEvent::TerminalSync {
+                id,
+                kind,
+                agent,
+                cwd,
+                detail,
+                at,
+            },
+            elapsed_ms(),
+        )
+    });
+}
+
 pub(super) fn pty_opened(
     app: &AppHandle,
     id: u32,
@@ -263,9 +311,24 @@ pub(super) fn signal(
     agent: Option<&str>,
     link: &super::pty::agent_detect::AgentLink,
 ) {
+    let cwd = link.cwd();
     update_pty(app, id, |model, at| {
         if kind == SignalKind::Exited && link.is_armed() {
             return Update::default();
+        }
+        if kind == SignalKind::Started {
+            return model.apply(
+                id,
+                ModelEvent::TerminalSync {
+                    id,
+                    kind,
+                    agent,
+                    cwd: cwd.as_deref(),
+                    detail: None,
+                    at,
+                },
+                elapsed_ms(),
+            );
         }
         model.apply(
             id,
@@ -278,6 +341,9 @@ pub(super) fn signal(
             elapsed_ms(),
         )
     });
+    if kind == SignalKind::Started || link.is_armed() {
+        super::pty::wake_agent_monitor(app);
+    }
 }
 
 pub(super) fn hook(
@@ -292,6 +358,9 @@ pub(super) fn hook(
         }
         model.apply(event.pty_id, ModelEvent::Hook(event), elapsed_ms())
     });
+    if link.is_armed() {
+        super::pty::wake_agent_monitor(app);
+    }
 }
 
 pub(crate) fn reset_focus(app: &AppHandle, label: &str) {
