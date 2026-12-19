@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
-use terax_orchestration::{OrchError, OrchHub};
+use terax_orchestration::{DispatchStatus, OrchError, OrchHub, RunStatus};
 
 use crate::modules::{fs, pty::PtyState, workspace_state};
 
@@ -42,6 +42,20 @@ pub struct OrchestrationAgentTree {
     pub workers: Vec<OrchestrationWorkerNode>,
 }
 
+pub(super) fn worker_node_rank(
+    run_status: RunStatus,
+    dispatch_status: DispatchStatus,
+    created_at_ms: i64,
+    seq_idx: usize,
+) -> (bool, bool, i64, usize) {
+    (
+        run_status == RunStatus::Open,
+        dispatch_status == DispatchStatus::Active,
+        created_at_ms,
+        seq_idx,
+    )
+}
+
 pub(crate) fn collect_worker_nodes(
     hub: &OrchHub,
     live_pane_ids: &HashSet<u32>,
@@ -52,18 +66,22 @@ pub(crate) fn collect_worker_nodes(
             return Ok(Vec::new());
         }
 
-        let mut nodes = Vec::with_capacity(raw_workers.len());
-        for worker in raw_workers {
+        let mut winners: Vec<((bool, bool, i64, usize), OrchestrationWorkerNode)> =
+            Vec::with_capacity(raw_workers.len());
+        let mut index_by_pane: HashMap<u32, usize> = HashMap::with_capacity(raw_workers.len());
+        for (seq_idx, worker) in raw_workers.into_iter().enumerate() {
             if !live_pane_ids.contains(&worker.pane_id) {
                 continue;
             }
 
+            let run = store.run_get(&worker.run_id)?;
             let dispatch = store.dispatch_get(&worker.dispatch_id)?;
             let task = store.task_get(&dispatch.task_id)?;
             let parent_pane_id = worker
                 .parent_pane_id
                 .filter(|parent| live_pane_ids.contains(parent));
-            nodes.push(OrchestrationWorkerNode {
+            let rank = worker_node_rank(run.status, dispatch.status, worker.created_at_ms, seq_idx);
+            let node = OrchestrationWorkerNode {
                 worker_id: worker.id,
                 run_id: worker.run_id,
                 dispatch_id: worker.dispatch_id,
@@ -77,9 +95,18 @@ pub(crate) fn collect_worker_nodes(
                 task_title: task.title,
                 status: dispatch.status.as_str().to_owned(),
                 updated_at_ms: dispatch.settled_at_ms.unwrap_or(worker.created_at_ms),
-            });
+            };
+            if let Some(&existing_idx) = index_by_pane.get(&node.pane_id) {
+                if rank > winners[existing_idx].0 {
+                    winners[existing_idx] = (rank, node);
+                }
+            } else {
+                let idx = winners.len();
+                index_by_pane.insert(node.pane_id, idx);
+                winners.push((rank, node));
+            }
         }
-        Ok(nodes)
+        Ok(winners.into_iter().map(|(_, node)| node).collect())
     })
 }
 

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,7 +15,10 @@ use terax_control_protocol::{
     METHOD_ORCH_WORKER_LIST, METHOD_ORCH_WORKER_READ, METHOD_ORCH_WORKER_RELEASE,
     METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START, METHOD_ORCH_WORKER_STOP,
 };
-use terax_orchestration::{CreateDispatchInput, DispatchStatus, OrchHub, RegisterWorkerInput, TerminalState};
+use terax_orchestration::{
+    AbandonWorkerInput, CreateDispatchInput, DEFAULT_LEASE_TTL_MS, DispatchStatus,
+    MAX_SUMMARY_BYTES, OrchError, OrchHub, RegisterWorkerInput, TerminalState,
+};
 use terax_state::agents::reducer::AgentState;
 
 use super::handlers::dispatch_core;
@@ -377,6 +381,7 @@ struct FakeWorkerHost {
     next_pane: AtomicU32,
     next_pty: AtomicU32,
     fail_worktree: bool,
+    fail_worktree_reason: Mutex<Option<String>>,
     fail_terminal: Option<(Option<u32>, String)>,
     fail_send: bool,
     fail_stop: bool,
@@ -385,6 +390,11 @@ struct FakeWorkerHost {
     closed_panes: Mutex<Vec<u32>>,
     tail_text: Mutex<String>,
     probe: Mutex<PaneProbe>,
+    panes: Mutex<HashMap<u32, (TerminalSpawned, SpacePlacement, bool)>>,
+    pane_probes: Mutex<HashMap<u32, PaneProbe>>,
+    last_placement: Mutex<Option<SpacePlacement>>,
+    active_space: Mutex<Option<String>>,
+    focused_spaces: Mutex<Vec<String>>,
 }
 
 impl FakeWorkerHost {
@@ -394,6 +404,7 @@ impl FakeWorkerHost {
             next_pane: AtomicU32::new(20),
             next_pty: AtomicU32::new(200),
             fail_worktree: false,
+            fail_worktree_reason: Mutex::new(None),
             fail_terminal: None,
             fail_send: false,
             fail_stop: false,
@@ -405,21 +416,59 @@ impl FakeWorkerHost {
                 pty_alive: true,
                 pty_id: Some(200),
                 agent_state: Some(AgentState::Working),
+                agent_name: None,
                 last_output_ms_ago: Some(12),
             }),
+            panes: Mutex::new(HashMap::new()),
+            pane_probes: Mutex::new(HashMap::new()),
+            last_placement: Mutex::new(None),
+            active_space: Mutex::new(None),
+            focused_spaces: Mutex::new(Vec::new()),
         }
+    }
+
+    fn register_user_pane(
+        &self,
+        pane_id: u32,
+        space_id: &str,
+        worktree_path: &str,
+        is_private: bool,
+        probe: PaneProbe,
+    ) {
+        self.panes.lock().unwrap().insert(
+            pane_id,
+            (
+                TerminalSpawned {
+                    pane_id,
+                    tab_id: pane_id + 100,
+                    pty_id: probe.pty_id.unwrap_or(pane_id + 1000),
+                },
+                SpacePlacement {
+                    space_id: space_id.to_owned(),
+                    worktree_path: worktree_path.to_owned(),
+                    worktree_name: Some("user-wt".to_owned()),
+                    project_id: Some("proj-1".to_owned()),
+                },
+                is_private,
+            ),
+        );
+        self.pane_probes.lock().unwrap().insert(pane_id, probe);
+    }
+
+    fn set_pane_probe(&self, pane_id: u32, probe: PaneProbe) {
+        self.pane_probes.lock().unwrap().insert(pane_id, probe);
     }
 }
 
 impl WorkerHost for FakeWorkerHost {
-    fn prompts_dir(&self) -> Result<PathBuf, terax_orchestration::OrchError> {
+    fn prompts_dir(&self) -> Result<PathBuf, OrchError> {
         Ok(self.prompts_dir.clone())
     }
 
     fn binary_exists(&self, bin: &str) -> bool {
         matches!(
             bin,
-            "claude" | "codex" | "gemini" | "opencode" | "qwen" | "cursor-agent"
+            "claude" | "codex" | "gemini" | "opencode" | "qwen" | "cursor-agent" | "agy" | "copilot"
         )
     }
 
@@ -428,15 +477,20 @@ impl WorkerHost for FakeWorkerHost {
         space_id: Option<&str>,
         _caller_pane_id: Option<u32>,
     ) -> Result<SpacePlacement, String> {
+        if let Some(custom) = self.fail_worktree_reason.lock().unwrap().clone() {
+            return Err(custom);
+        }
         if self.fail_worktree {
             return Err("simulated worktree resolution failure".into());
         }
-        Ok(SpacePlacement {
+        let placement = SpacePlacement {
             space_id: space_id.unwrap_or("sp-main").to_owned(),
             worktree_path: "/tmp/repo".to_owned(),
             worktree_name: Some("main".to_owned()),
             project_id: Some("proj-1".to_owned()),
-        })
+        };
+        *self.last_placement.lock().unwrap() = Some(placement.clone());
+        Ok(placement)
     }
 
     fn create_worktree_space(
@@ -446,21 +500,26 @@ impl WorkerHost for FakeWorkerHost {
         _base: Option<&str>,
         _caller_pane_id: Option<u32>,
     ) -> Result<SpacePlacement, String> {
+        if let Some(custom) = self.fail_worktree_reason.lock().unwrap().clone() {
+            return Err(custom);
+        }
         if self.fail_worktree {
             return Err(format!("git worktree add {slug} failed"));
         }
-        Ok(SpacePlacement {
+        let placement = SpacePlacement {
             space_id: format!("sp-{slug}"),
             worktree_path: format!("/tmp/worktrees/{slug}"),
             worktree_name: Some(slug.to_owned()),
             project_id: Some("proj-1".to_owned()),
-        })
+        };
+        *self.last_placement.lock().unwrap() = Some(placement.clone());
+        Ok(placement)
     }
 
     fn create_and_wait_terminal(
         &self,
-        _space_id: &str,
-        _cwd: &str,
+        space_id: &str,
+        cwd: &str,
         _title: &str,
         _focus: bool,
         _wait_ready_ms: u64,
@@ -470,14 +529,27 @@ impl WorkerHost for FakeWorkerHost {
         }
         let pane_id = self.next_pane.fetch_add(1, Ordering::Relaxed);
         let pty_id = self.next_pty.fetch_add(1, Ordering::Relaxed);
-        Ok((
-            Some(pane_id),
-            TerminalSpawned {
-                pane_id,
-                tab_id: pane_id + 100,
-                pty_id,
-            },
-        ))
+        let spawned = TerminalSpawned {
+            pane_id,
+            tab_id: pane_id + 100,
+            pty_id,
+        };
+        let placement = self
+            .last_placement
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| SpacePlacement {
+                space_id: space_id.to_owned(),
+                worktree_path: cwd.to_owned(),
+                worktree_name: Some("main".to_owned()),
+                project_id: Some("proj-1".to_owned()),
+            });
+        self.panes
+            .lock()
+            .unwrap()
+            .insert(pane_id, (spawned.clone(), placement, false));
+        Ok((Some(pane_id), spawned))
     }
 
     fn send_command_to_pane(&self, pane_id: u32, _pty_id: u32, command: &str) -> Result<(), String> {
@@ -491,31 +563,67 @@ impl WorkerHost for FakeWorkerHost {
         Ok(())
     }
 
-    fn probe_pane(&self, _pane_id: u32) -> PaneProbe {
+    fn probe_pane(&self, pane_id: u32) -> PaneProbe {
+        if let Some(custom) = self.pane_probes.lock().unwrap().get(&pane_id).cloned() {
+            return custom;
+        }
         self.probe.lock().unwrap().clone()
+    }
+
+    fn inspect_existing_pane(
+        &self,
+        pane_id: u32,
+    ) -> Result<(TerminalSpawned, SpacePlacement, PaneProbe), OrchError> {
+        let maybe_pane = self.panes.lock().unwrap().get(&pane_id).cloned();
+        let (mut spawned, placement, is_private) = maybe_pane.ok_or_else(|| {
+            OrchError::WorkerNotFound(format!("terminal pane {pane_id} was not found"))
+        })?;
+        if is_private {
+            return Err(OrchError::InvalidTransition(format!(
+                "terminal pane {pane_id} is in Privacy mode and cannot host a dispatched worker"
+            )));
+        }
+        let probe = self.probe_pane(pane_id);
+        let Some(pty_id) = probe.pty_id.filter(|_| probe.pty_alive) else {
+            return Err(OrchError::WorkerNotFound(format!(
+                "terminal pane {pane_id} has no live PTY"
+            )));
+        };
+        spawned.pty_id = pty_id;
+        Ok((spawned, placement, probe))
     }
 
     fn read_pane_tail(
         &self,
         _pane_id: u32,
         _lines: u32,
-    ) -> Result<(u32, String), terax_orchestration::OrchError> {
+    ) -> Result<(u32, String), OrchError> {
         Ok((200, self.tail_text.lock().unwrap().clone()))
     }
 
-    fn stop_pane(&self, pane_id: u32) -> Result<(), terax_orchestration::OrchError> {
+    fn stop_pane(&self, pane_id: u32) -> Result<(), OrchError> {
         self.stopped_panes.lock().unwrap().push(pane_id);
         if self.fail_stop {
-            return Err(terax_orchestration::OrchError::Db(
+            return Err(OrchError::Db(
                 "simulated stop_pane failure".into(),
             ));
         }
         Ok(())
     }
 
-    fn close_pane_force(&self, pane_id: u32) -> Result<(), terax_orchestration::OrchError> {
+    fn close_pane_force(&self, pane_id: u32) -> Result<(), OrchError> {
         self.closed_panes.lock().unwrap().push(pane_id);
+        self.panes.lock().unwrap().remove(&pane_id);
         Ok(())
+    }
+
+    fn active_space_id(&self) -> Option<String> {
+        self.active_space.lock().unwrap().clone()
+    }
+
+    fn focus_space(&self, space_id: &str) {
+        *self.active_space.lock().unwrap() = Some(space_id.to_owned());
+        self.focused_spaces.lock().unwrap().push(space_id.to_owned());
     }
 }
 
@@ -703,14 +811,15 @@ fn worker_start_failure_receipts_settle_dispatch_at_each_stage() {
     let v1: Value = serde_json::from_str(&err1.to_string()).unwrap();
     assert_eq!(v1["failedStage"], "worktree_create");
 
-    // Stage 2 failure: terminal_create
+    // Stage 2 failure: terminal_create with focus=false restores prior active_space.
     let mut host2 = FakeWorkerHost::new(dir.path().join("prompts"));
+    *host2.active_space.lock().unwrap() = Some("sp-orig".into());
     host2.fail_terminal = Some((Some(77), "spawn pty failed".into()));
     let err2 = dispatch_worker(
         &hub,
         &host2,
         METHOD_ORCH_WORKER_START,
-        json!({ "spec": "Do 2", "worktree": "new:wt-fail-2", "command": "echo hi" }),
+        json!({ "spec": "Do 2", "worktree": "new:wt-fail-2", "command": "echo hi", "focus": false }),
         Some(10),
     )
     .unwrap_err();
@@ -718,8 +827,12 @@ fn worker_start_failure_receipts_settle_dispatch_at_each_stage() {
     assert_eq!(v2["failedStage"], "terminal_create");
     assert_eq!(v2["residualResources"]["worktreePath"], "/tmp/worktrees/wt-fail-2");
     assert_eq!(v2["residualResources"]["paneId"], 77);
+    assert_eq!(
+        host2.focused_spaces.lock().unwrap().last().map(String::as_str),
+        Some("sp-orig")
+    );
 
-    // Stage 3 failure: agent_launch
+    // Stage 3 failure: agent_launch on fresh spawn marks both dispatch and worker Stopped.
     let mut host3 = FakeWorkerHost::new(dir.path().join("prompts"));
     host3.fail_send = true;
     let err3 = dispatch_worker(
@@ -734,14 +847,75 @@ fn worker_start_failure_receipts_settle_dispatch_at_each_stage() {
     assert_eq!(v3["failedStage"], "agent_launch");
     assert!(v3["residualResources"]["paneId"].as_u64().is_some());
 
-    // Zero dispatches left active
+    // Stage 4 failure: agent_launch on paneId reuse also marks its worker row Stopped in SQLite.
+    let host4 = FakeWorkerHost::new(dir.path().join("prompts"));
+    host4.next_pane.store(25, Ordering::Relaxed);
+    let (w_ok, _) = dispatch_worker(
+        &hub,
+        &host4,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Ok before reuse fail", "command": "echo ok" }),
+        Some(10),
+    )
+    .unwrap();
+    let reuse_pane = w_ok["paneId"].as_u64().unwrap() as u32;
+    let ok_dsp = w_ok["dispatch"]["id"].as_str().unwrap().to_owned();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": w_ok["task"]["id"], "dispatchId": ok_dsp, "outcome": "succeeded", "summary": "done" }),
+        Some(reuse_pane),
+    )
+    .unwrap();
+    host4.set_pane_probe(
+        reuse_pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(299),
+            agent_state: Some(AgentState::Exited),
+            agent_name: None,
+            last_output_ms_ago: Some(10),
+        },
+    );
+    let mut host4_fail = host4;
+    host4_fail.fail_send = true;
+    let err4 = dispatch_worker(
+        &hub,
+        &host4_fail,
+        METHOD_ORCH_WORKER_START,
+        json!({ "paneId": reuse_pane, "spec": "Do 4 reuse fail", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap_err();
+    assert_eq!(err4.code(), "worker_start_failed");
+    let v4: Value = serde_json::from_str(&err4.to_string()).unwrap();
+    assert_eq!(v4["failedStage"], "agent_launch");
+    let fail_reuse_dsp = v4["residualResources"]["dispatchId"].as_str().unwrap();
+    hub.read(|s| {
+        assert_eq!(s.worker_get_by_dispatch(fail_reuse_dsp)?.terminal_state, TerminalState::Stopped);
+        Ok(())
+    })
+    .unwrap();
+
+    // Zero dispatches left active; worker rows from failed send stages are Stopped.
     let summary = hub.read(|s| s.run_show(&run_id)).unwrap();
-    assert_eq!(summary.dispatches.len(), 3);
+    assert_eq!(summary.dispatches.len(), 5);
     assert!(
         summary
             .dispatches
             .iter()
+            .filter(|d| d.id != ok_dsp)
             .all(|d| d.status == DispatchStatus::Stopped)
+    );
+    let failed_send_dsp = v3["residualResources"]["dispatchId"].as_str().unwrap();
+    assert_eq!(
+        summary
+            .workers
+            .iter()
+            .find(|w| w.dispatch_id == failed_send_dsp)
+            .unwrap()
+            .terminal_state,
+        TerminalState::Stopped
     );
 }
 
@@ -930,13 +1104,14 @@ fn worker_nesting_enforces_depth_limit_3() {
     let hub = OrchHub::open(dir.path().join("depth.sqlite3")).unwrap();
     let host = FakeWorkerHost::new(dir.path().join("prompts"));
 
-    dispatch_core(
+    let (r, _) = dispatch_core(
         &hub,
         METHOD_ORCH_RUN_CREATE,
         json!({ "objective": "Nested workers" }),
         Some(10),
     )
     .unwrap();
+    let run_id = r["run"]["id"].as_str().unwrap().to_owned();
 
     // Depth 1 spawned from coordinator pane 10
     let (w1, _) = dispatch_worker(
@@ -974,7 +1149,7 @@ fn worker_nesting_enforces_depth_limit_3() {
     assert_eq!(w3["dispatch"]["depth"], 3);
     let p3 = w3["paneId"].as_u64().unwrap() as u32;
 
-    // Depth 4 from p3 rejected with depth_exceeded
+    // Depth 4 from p3 rejected with depth_exceeded and leaks ZERO orphan tasks or dispatches.
     let err = dispatch_worker(
         &hub,
         &host,
@@ -984,6 +1159,9 @@ fn worker_nesting_enforces_depth_limit_3() {
     )
     .unwrap_err();
     assert_eq!(err.code(), "depth_exceeded");
+    let after_depth = hub.read(|s| s.run_show(&run_id)).unwrap();
+    assert_eq!(after_depth.tasks.len(), 3);
+    assert_eq!(after_depth.dispatches.len(), 3);
 }
 
 #[test]
@@ -2344,5 +2522,1635 @@ fn handler_blocks_role_bypasses_and_closed_run_pane_poisoning() {
     .unwrap_err();
     assert_eq!(second_stop_err.code(), "already_settled");
     assert_eq!(host.stopped_panes.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn handler_caller_pane_fencing_inference() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("fence_inf.sqlite3")).unwrap();
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    let (r1, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Fencing inference" }),
+        Some(10),
+    )
+    .unwrap();
+    let run1_id = r1["run"]["id"].as_str().unwrap().to_owned();
+
+    // Case 1: Abandoned worker calling send/check/ask without dispatchId -> consumer_fenced (with and without runId).
+    let (w_ab, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": run1_id, "spec": "Abandoned worker", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap();
+    let ab_pane = w_ab["paneId"].as_u64().unwrap() as u32;
+    let ab_dsp = w_ab["dispatch"]["id"].as_str().unwrap().to_owned();
+    hub.write(|s| {
+        s.worker_abandon(AbandonWorkerInput {
+            dispatch_id: ab_dsp.clone(),
+            reason: Some("abandoned".into()),
+        })
+    })
+    .unwrap();
+
+    for explicit_run in [None, Some(run1_id.as_str())] {
+        assert_eq!(
+            dispatch_core(
+                &hub,
+                METHOD_ORCH_MESSAGE_SEND,
+                json!({ "runId": explicit_run, "to": "coordinator", "type": "note", "body": "zombie" }),
+                Some(ab_pane),
+            )
+            .unwrap_err()
+            .code(),
+            "consumer_fenced"
+        );
+        assert_eq!(
+            dispatch_core(
+                &hub,
+                METHOD_ORCH_MESSAGE_CHECK,
+                json!({ "runId": explicit_run, "wait": false }),
+                Some(ab_pane),
+            )
+            .unwrap_err()
+            .code(),
+            "consumer_fenced"
+        );
+        assert_eq!(
+            dispatch_core(
+                &hub,
+                METHOD_ORCH_MESSAGE_ASK,
+                json!({ "runId": explicit_run, "body": "zombie ask", "timeoutMs": 0 }),
+                Some(ab_pane),
+            )
+            .unwrap_err()
+            .code(),
+            "consumer_fenced"
+        );
+    }
+
+    // Release abandoned worker, then create a new run as coordinator on that same pane -> works on new run, still fenced on run1.
+    dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": ab_dsp }),
+        Some(10),
+    )
+    .unwrap();
+    let (r_new, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Recovered user pane" }),
+        Some(ab_pane),
+    )
+    .unwrap();
+    let r_new_id = r_new["run"]["id"].as_str().unwrap().to_owned();
+    let (t_new, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_TASK_CREATE,
+        json!({ "title": "New task", "spec": "New spec" }),
+        Some(ab_pane),
+    )
+    .unwrap();
+    assert_eq!(t_new["task"]["runId"], r_new_id);
+    // Bound coordinator exemption on r_new exercises is_bound_coordinator_pane in BOTH check and send while run1 is still open.
+    let (w_rnew, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "taskId": t_new["task"]["id"], "command": "echo rnew" }),
+        Some(ab_pane),
+    )
+    .unwrap();
+    let w_rnew_dsp = w_rnew["dispatch"]["id"].as_str().unwrap();
+    let (coord_chk, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_MESSAGE_CHECK,
+        json!({ "wait": false }),
+        Some(ab_pane),
+    )
+    .unwrap();
+    assert!(coord_chk["messages"].is_array());
+    let (coord_snd, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_MESSAGE_SEND,
+        json!({ "to": w_rnew_dsp, "type": "note", "body": "coord exempted" }),
+        Some(ab_pane),
+    )
+    .unwrap();
+    assert_eq!(coord_snd["message"]["runId"], r_new_id);
+    assert_eq!(coord_snd["message"]["senderRole"], "coordinator");
+    assert_eq!(
+        dispatch_core(
+            &hub,
+            METHOD_ORCH_MESSAGE_SEND,
+            json!({ "runId": run1_id, "to": "coordinator", "type": "note", "body": "old run spoof" }),
+            Some(ab_pane),
+        )
+        .unwrap_err()
+        .code(),
+        "consumer_fenced"
+    );
+
+    // Case 2: Lease-expired worker calling send/check/ask without dispatchId -> consumer_fenced.
+    let (t_exp, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_TASK_CREATE,
+        json!({ "runId": run1_id, "title": "Expiring", "spec": "Will expire" }),
+        Some(10),
+    )
+    .unwrap();
+    let exp_dsp_id = hub
+        .write(|store| {
+            let dsp = store.dispatch_create(CreateDispatchInput {
+                task_id: t_exp["task"]["id"].as_str().unwrap().to_owned(),
+                lease_ttl_ms: Some(10_000),
+                ..Default::default()
+            })?;
+            store.worker_register(RegisterWorkerInput {
+                run_id: run1_id.clone(),
+                dispatch_id: dsp.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 222,
+                tab_id: 2,
+                space_id: "sp-exp".into(),
+                worktree_path: "/tmp/wt-exp".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "codex".into(),
+            })?;
+            let expires_at = dsp.lease_expires_at_ms.unwrap();
+            store.expire_dispatch_lease(&dsp.id, expires_at)?;
+            Ok(dsp.id)
+        })
+        .unwrap();
+    let _ = exp_dsp_id;
+    for explicit_run in [None, Some(run1_id.as_str())] {
+        assert_eq!(
+            dispatch_core(
+                &hub,
+                METHOD_ORCH_MESSAGE_SEND,
+                json!({ "runId": explicit_run, "to": "coordinator", "type": "note", "body": "expired" }),
+                Some(222),
+            )
+            .unwrap_err()
+            .code(),
+            "consumer_fenced"
+        );
+        assert_eq!(
+            dispatch_core(
+                &hub,
+                METHOD_ORCH_MESSAGE_CHECK,
+                json!({ "runId": explicit_run, "wait": false }),
+                Some(222),
+            )
+            .unwrap_err()
+            .code(),
+            "consumer_fenced"
+        );
+        assert_eq!(
+            dispatch_core(
+                &hub,
+                METHOD_ORCH_MESSAGE_ASK,
+                json!({ "runId": explicit_run, "body": "expired ask", "timeoutMs": 0 }),
+                Some(222),
+            )
+            .unwrap_err()
+            .code(),
+            "consumer_fenced"
+        );
+    }
+
+    // Case 3: Cross-run superseded worker -> targeting run1 fails with consumer_fenced while run2 routes normally.
+    let (w_cross, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": run1_id, "spec": "Cross-run pane", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap();
+    let cross_pane = w_cross["paneId"].as_u64().unwrap() as u32;
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({
+            "taskId": w_cross["task"]["id"],
+            "dispatchId": w_cross["dispatch"]["id"],
+            "outcome": "succeeded",
+            "summary": "run1 done"
+        }),
+        Some(cross_pane),
+    )
+    .unwrap();
+    host.set_pane_probe(
+        cross_pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(250),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(50),
+        },
+    );
+    let (r2, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Run 2" }),
+        Some(11),
+    )
+    .unwrap();
+    let run2_id = r2["run"]["id"].as_str().unwrap().to_owned();
+    let (w_r2, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": run2_id, "paneId": cross_pane, "spec": "Run 2 work", "agent": "claude" }),
+        Some(11),
+    )
+    .unwrap();
+    assert_eq!(w_r2["reusedPane"], true);
+
+    assert_eq!(
+        dispatch_core(
+            &hub,
+            METHOD_ORCH_MESSAGE_SEND,
+            json!({ "runId": run1_id, "to": "coordinator", "type": "note", "body": "stale run1" }),
+            Some(cross_pane),
+        )
+        .unwrap_err()
+        .code(),
+        "consumer_fenced"
+    );
+    assert_eq!(
+        dispatch_core(
+            &hub,
+            METHOD_ORCH_MESSAGE_CHECK,
+            json!({ "runId": run1_id, "wait": false }),
+            Some(cross_pane),
+        )
+        .unwrap_err()
+        .code(),
+        "consumer_fenced"
+    );
+    assert_eq!(
+        dispatch_core(
+            &hub,
+            METHOD_ORCH_MESSAGE_ASK,
+            json!({ "runId": run1_id, "body": "stale run1 ask", "timeoutMs": 0 }),
+            Some(cross_pane),
+        )
+        .unwrap_err()
+        .code(),
+        "consumer_fenced"
+    );
+
+    // Run 2 caller works cleanly with implicit runId.
+    let (ok_note, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_MESSAGE_SEND,
+        json!({ "to": "coordinator", "type": "note", "body": "active run2" }),
+        Some(cross_pane),
+    )
+    .unwrap();
+    assert_eq!(ok_note["message"]["runId"], run2_id);
+}
+
+#[test]
+fn worker_start_pane_reuse_idle_and_done_tui_panes() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("tui_reuse.sqlite3")).unwrap();
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    let (r, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "TUI Reuse" }),
+        Some(10),
+    )
+    .unwrap();
+    let run_id = r["run"]["id"].as_str().unwrap().to_owned();
+
+    // Start dsp_1 fresh -> default lease 300_000, ownsTerminal=true, launchMode=shell, reusedPane=false.
+    let (w1, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Initial task", "command": "echo init" }),
+        Some(10),
+    )
+    .unwrap();
+    let pane = w1["paneId"].as_u64().unwrap() as u32;
+    let dsp1_id = w1["dispatch"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(w1["reusedPane"], false);
+    assert_eq!(w1["launchMode"], "shell");
+    assert_eq!(w1["worker"]["ownsTerminal"], true);
+    assert_eq!(w1["worker"]["retained"], false);
+    assert_eq!(w1["dispatch"]["leaseTtlMs"], DEFAULT_LEASE_TTL_MS);
+
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({
+            "taskId": w1["task"]["id"],
+            "dispatchId": dsp1_id,
+            "outcome": "succeeded",
+            "summary": "dsp1 done"
+        }),
+        Some(pane),
+    )
+    .unwrap();
+
+    // Prepare task_2 with an approved pre-dispatch gate and tricky multi-line/quoted spec.
+    let (t2, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_TASK_CREATE,
+        json!({
+            "title": "Reused TUI Task",
+            "spec": "Line 1 'quotes' $(pwd)\n/slash-command-attempt\nLine 3"
+        }),
+        Some(10),
+    )
+    .unwrap();
+    let t2_id = t2["task"]["id"].as_str().unwrap().to_owned();
+    let (g2, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_GATE_CREATE,
+        json!({ "taskId": t2_id, "stage": "pre_dispatch", "question": "Use SQLite?" }),
+        Some(10),
+    )
+    .unwrap();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_GATE_RESOLVE,
+        json!({ "gateId": g2["gate"]["id"], "outcome": "approved", "resolution": "Yes, WAL mode" }),
+        Some(10),
+    )
+    .unwrap();
+
+    // Reuse pane in Idle state with claude.
+    host.set_pane_probe(
+        pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(301),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(100),
+        },
+    );
+    let (w2, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "taskId": t2_id, "paneId": pane, "agent": "claude", "focus": true }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp2_id = w2["dispatch"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(w2["reusedPane"], true);
+    assert_eq!(w2["launchMode"], "tui_prompt");
+    assert_eq!(w2["paneId"], pane);
+    assert_eq!(w2["worker"]["ownsTerminal"], true);
+    assert_eq!(w2["worker"]["retained"], false);
+
+    // dsp1 atomically transitioned to Released + disowned + fenced.
+    hub.read(|s| {
+        let old = s.worker_get_by_dispatch(&dsp1_id)?;
+        assert_eq!(old.terminal_state, TerminalState::Released);
+        assert!(!old.owns_terminal);
+        assert!(!old.retained);
+        assert!(old.released_at_ms.is_some());
+        assert_eq!(
+            s.verify_dispatch_not_fenced(&dsp1_id).unwrap_err().code(),
+            "consumer_fenced"
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    // Verify single-line safe PTY prompt + prompt file contents.
+    let sent = host.sent_commands.lock().unwrap().last().unwrap().1.clone();
+    assert!(sent.starts_with("[TERUX ORCHESTRATION WORKER PREAMBLE] "));
+    assert!(!sent.contains('\n'));
+    assert!(!sent.contains('\r'));
+    assert!(!sent.contains('\0'));
+    assert!(!sent.contains("export TERUX_ORCH_"));
+    assert!(!sent.contains("/slash-command-attempt"));
+    assert!(sent.contains(&format!("Dispatch ID={dsp2_id}")));
+    let prompt_file = PathBuf::from(w2["promptFile"].as_str().unwrap());
+    let prompt_contents = std::fs::read_to_string(&prompt_file).unwrap();
+    assert!(prompt_contents.contains("- Reused Terminal Notice:"));
+    assert!(prompt_contents.contains("Use SQLite? => Yes, WAL mode"));
+    assert!(prompt_contents.contains("Line 1 'quotes' $(pwd)\n/slash-command-attempt\nLine 3"));
+
+    // Subsequent calls from caller_pane_id auto-bind to dsp2.
+    let (note, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_MESSAGE_SEND,
+        json!({ "to": "coordinator", "type": "note", "body": "from dsp2" }),
+        Some(pane),
+    )
+    .unwrap();
+    assert_eq!(note["message"]["senderDispatchId"], dsp2_id);
+
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": t2_id, "dispatchId": dsp2_id, "outcome": "succeeded", "summary": "dsp2 done" }),
+        Some(pane),
+    )
+    .unwrap();
+
+    // Reuse pane in Done state with "cursor" live name + "cursor-agent" arg + "pane" alias and focus=false.
+    host.set_pane_probe(
+        pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(301),
+            agent_state: Some(AgentState::Done),
+            agent_name: Some("cursor".into()),
+            last_output_ms_ago: Some(25),
+        },
+    );
+    *host.active_space.lock().unwrap() = Some("sp-other".into());
+    host.focused_spaces.lock().unwrap().clear();
+    let (w3, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": run_id, "pane": pane, "spec": "Cursor follow-up", "agent": "cursor-agent", "focus": false }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(w3["reusedPane"], true);
+    assert_eq!(w3["launchMode"], "tui_prompt");
+    assert_eq!(w3["worker"]["agent"], "cursor-agent");
+    assert!(host.focused_spaces.lock().unwrap().is_empty());
+
+    // Generic fallback placeholder "agent" from reducer.rs is tolerated cleanly for TUI reuse, and focus=true focuses space.
+    let d3_id = w3["dispatch"]["id"].as_str().unwrap().to_owned();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": w3["task"]["id"], "dispatchId": d3_id, "outcome": "succeeded", "summary": "dsp3 done" }),
+        Some(pane),
+    )
+    .unwrap();
+    host.set_pane_probe(
+        pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(301),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("agent".into()),
+            last_output_ms_ago: Some(15),
+        },
+    );
+    let (w4, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "runId": run_id, "paneId": pane, "spec": "Fallback placeholder follow-up", "agent": "claude", "focus": true }),
+        Some(10),
+    )
+    .unwrap();
+    let d4_id = w4["dispatch"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(w4["reusedPane"], true);
+    assert_eq!(w4["launchMode"], "tui_prompt");
+    assert_eq!(w4["worker"]["agent"], "claude");
+    assert_eq!(
+        host.focused_spaces.lock().unwrap().as_slice(),
+        &["sp-main".to_owned()]
+    );
+    let sent4 = host.sent_commands.lock().unwrap().last().unwrap().1.clone();
+    assert!(sent4.starts_with("[TERUX ORCHESTRATION WORKER PREAMBLE] "));
+    assert!(!sent4.contains(['\n', '\r', '\0']));
+    assert!(sent4.contains(&format!("Dispatch ID={d4_id}")));
+    let prompt4 = PathBuf::from(w4["promptFile"].as_str().unwrap());
+    assert!(prompt4.exists());
+    assert!(std::fs::read_to_string(&prompt4).unwrap().contains("Fallback placeholder follow-up"));
+    hub.read(|s| {
+        assert_eq!(s.worker_get_by_dispatch(&d3_id)?.terminal_state, TerminalState::Released);
+        assert_eq!(s.verify_dispatch_not_fenced(&d3_id).unwrap_err().code(), "consumer_fenced");
+        let persisted_w4 = s.worker_get_by_dispatch(&d4_id)?;
+        assert_eq!(persisted_w4.agent, "claude");
+        assert!(persisted_w4.owns_terminal);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn worker_start_pane_reuse_shell_panes_leases_and_retry_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("shell_reuse.sqlite3")).unwrap();
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    let (r, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Shell Reuse" }),
+        Some(10),
+    )
+    .unwrap();
+    let run_id = r["run"]["id"].as_str().unwrap().to_owned();
+
+    host.register_user_pane(
+        60,
+        "sp-shell",
+        "/tmp/shell-repo",
+        false,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(600),
+            agent_state: Some(AgentState::Exited),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(500),
+        },
+    );
+
+    // 1. Exited agent pane uses shell launch mode with custom command and leaseMs=0 (unleased).
+    let (w1, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({
+            "paneId": 60,
+            "spec": "Attempt 1 spec",
+            "command": "echo SHELL_REUSE_1",
+            "leaseMs": 0
+        }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(w1["reusedPane"], true);
+    assert_eq!(w1["launchMode"], "shell");
+    assert!(w1["dispatch"]["leaseTtlMs"].is_null());
+    let cmd1 = host.sent_commands.lock().unwrap().last().unwrap().1.clone();
+    assert!(cmd1.contains("export TERUX_ORCH_RUN_ID="));
+    assert!(cmd1.contains("SHELL_REUSE_1"));
+
+    let t1_id = w1["task"]["id"].as_str().unwrap().to_owned();
+    let dsp1_id = w1["dispatch"]["id"].as_str().unwrap().to_owned();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": t1_id, "dispatchId": dsp1_id, "outcome": "failed", "summary": "failed 1" }),
+        Some(60),
+    )
+    .unwrap();
+
+    // Out-of-range leaseMs or invalid retryOf rejects BEFORE touching DB (0 dispatches added).
+    let pre_err = hub.read(|s| s.run_show(&run_id)).unwrap();
+    assert_eq!(pre_err.tasks.len(), 1);
+    assert_eq!(pre_err.dispatches.len(), 1);
+    for bad_lease in [1_u64, 9_999, 3_600_001] {
+        assert_eq!(
+            dispatch_worker(
+                &hub,
+                &host,
+                METHOD_ORCH_WORKER_START,
+                json!({ "paneId": 60, "taskId": t1_id, "agent": "codex", "leaseMs": bad_lease }),
+                Some(10),
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_params"
+        );
+    }
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_START,
+            json!({ "paneId": 60, "spec": "bad", "agent": "codex", "retryOf": dsp1_id }),
+            Some(10),
+        )
+        .unwrap_err()
+        .code(),
+        "invalid_params"
+    );
+    let post_err = hub.read(|s| s.run_show(&run_id)).unwrap();
+    assert_eq!(post_err.tasks.len(), 1);
+    assert_eq!(post_err.dispatches.len(), 1);
+
+    // 2. agent_state=None pane launches codex via shell and links explicit retryOf + default 300_000ms lease.
+    host.set_pane_probe(
+        60,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(600),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: Some(10),
+        },
+    );
+    let (w2, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({
+            "paneId": 60,
+            "taskId": t1_id,
+            "agent": "codex",
+            "retryOf": dsp1_id
+        }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(w2["reusedPane"], true);
+    assert_eq!(w2["launchMode"], "shell");
+    assert_eq!(w2["dispatch"]["attempt"], 2);
+    assert_eq!(w2["dispatch"]["retryOfDispatchId"], dsp1_id);
+    assert_eq!(w2["dispatch"]["leaseTtlMs"], DEFAULT_LEASE_TTL_MS);
+    let cmd2 = host.sent_commands.lock().unwrap().last().unwrap().1.clone();
+    assert!(cmd2.contains("TERUX_ORCH_DISPATCH_ID="));
+    assert!(cmd2.contains("codex --no-daemon"));
+
+    // 3. Auto-link attempt 3 omitting retryOf with custom valid leaseMs=15_000.
+    let dsp2_id = w2["dispatch"]["id"].as_str().unwrap().to_owned();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": t1_id, "dispatchId": dsp2_id, "outcome": "failed", "summary": "failed 2" }),
+        Some(60),
+    )
+    .unwrap();
+    let (w3, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({
+            "paneId": 60,
+            "taskId": t1_id,
+            "command": "echo ATTEMPT_3",
+            "leaseTtlMs": 15_000
+        }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(w3["dispatch"]["attempt"], 3);
+    assert_eq!(w3["dispatch"]["retryOfDispatchId"], dsp2_id);
+    assert_eq!(w3["dispatch"]["leaseTtlMs"], 15_000);
+}
+
+#[test]
+fn worker_start_pane_reuse_rejections_leak_zero_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("reuse_reject.sqlite3")).unwrap();
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    let (r, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Rejections" }),
+        Some(10),
+    )
+    .unwrap();
+    let run_id = r["run"]["id"].as_str().unwrap().to_owned();
+
+    // Register coordinator pane 10 with Working state to verify wrong_terminal beats busy state.
+    host.register_user_pane(
+        10,
+        "sp-main",
+        "/tmp/repo",
+        false,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(100),
+            agent_state: Some(AgentState::Working),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(1),
+        },
+    );
+    // Register active worker pane 20, abandoned pane 21, expired pane 22, private pane 70, dead PTY 71, idle claude pane 72.
+    let (w_act, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Active worker", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap();
+    let act_pane = w_act["paneId"].as_u64().unwrap() as u32;
+
+    let (w_ab, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Abandoned worker", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap();
+    let ab_pane = w_ab["paneId"].as_u64().unwrap() as u32;
+    let ab_dsp = w_ab["dispatch"]["id"].as_str().unwrap().to_owned();
+    hub.write(|s| {
+        s.worker_abandon(AbandonWorkerInput {
+            dispatch_id: ab_dsp,
+            reason: Some("hung".into()),
+        })
+    })
+    .unwrap();
+
+    let (w_exp, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Expired worker", "agent": "claude", "leaseMs": 10_000 }),
+        Some(10),
+    )
+    .unwrap();
+    let exp_pane = w_exp["paneId"].as_u64().unwrap() as u32;
+    let exp_dsp = w_exp["dispatch"]["id"].as_str().unwrap().to_owned();
+    let exp_at = w_exp["dispatch"]["leaseExpiresAtMs"].as_i64().unwrap();
+    hub.write(|s| s.expire_dispatch_lease(&exp_dsp, exp_at)).unwrap();
+
+    host.register_user_pane(
+        70,
+        "sp-priv",
+        "/tmp/repo",
+        true,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(700),
+            agent_state: None,
+            agent_name: None,
+            last_output_ms_ago: None,
+        },
+    );
+    host.register_user_pane(
+        71,
+        "sp-dead",
+        "/tmp/repo",
+        false,
+        PaneProbe {
+            pty_alive: false,
+            pty_id: None,
+            agent_state: Some(AgentState::Exited),
+            agent_name: None,
+            last_output_ms_ago: None,
+        },
+    );
+    host.register_user_pane(
+        72,
+        "sp-claude",
+        "/tmp/repo",
+        false,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(702),
+            agent_state: Some(AgentState::Working),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(5),
+        },
+    );
+
+    // Ensure ab_pane and exp_pane have Idle probes so verify_pane_reusable_for_worker isn't shadowed by busy probe state.
+    host.set_pane_probe(
+        ab_pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(280),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(50),
+        },
+    );
+    host.set_pane_probe(
+        exp_pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(281),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(50),
+        },
+    );
+
+    let baseline = hub.read(|s| s.run_show(&run_id)).unwrap();
+    let base_tasks = baseline.tasks.len();
+    let base_dispatches = baseline.dispatches.len();
+
+    let cases: Vec<(Value, &str, Option<&str>)> = vec![
+        (json!({ "paneId": 72, "worktree": "new:bad", "spec": "x", "agent": "claude" }), "invalid_params", None),
+        (json!({ "paneId": 72, "project": "p", "spec": "x", "agent": "claude" }), "invalid_params", None),
+        (json!({ "paneId": 72, "base": "main", "spec": "x", "agent": "claude" }), "invalid_params", None),
+        (json!({ "paneId": 72, "spaceId": "wrong-space", "spec": "x", "agent": "claude" }), "invalid_params", None),
+        (json!({ "paneId": 9999, "spec": "x", "agent": "claude" }), "worker_not_found", None),
+        (json!({ "paneId": 71, "spec": "x", "agent": "claude" }), "worker_not_found", None),
+        (json!({ "paneId": 70, "spec": "x", "agent": "claude" }), "invalid_transition", None),
+        (json!({ "paneId": 10, "spec": "x", "agent": "claude" }), "wrong_terminal", None),
+        (json!({ "paneId": act_pane, "spec": "x", "agent": "claude" }), "dispatch_active", None),
+        (json!({ "paneId": ab_pane, "spec": "x", "agent": "claude" }), "invalid_transition", Some("unreleased abandoned dispatch")),
+        (json!({ "paneId": exp_pane, "spec": "x", "agent": "claude" }), "invalid_transition", Some("unreleased abandoned dispatch")),
+    ];
+    for (payload, expected_code, expected_substr) in cases {
+        let err = dispatch_worker(&hub, &host, METHOD_ORCH_WORKER_START, payload.clone(), Some(10))
+            .unwrap_err();
+        assert_eq!(err.code(), expected_code, "unexpected error for {payload}");
+        if let Some(substr) = expected_substr {
+            assert!(
+                err.to_string().contains(substr),
+                "expected '{substr}' in '{err}' for {payload}"
+            );
+        }
+    }
+
+    for busy_state in [
+        AgentState::Starting,
+        AgentState::Working,
+        AgentState::NeedsInput,
+        AgentState::NeedsApproval,
+        AgentState::Error,
+    ] {
+        host.set_pane_probe(
+            72,
+            PaneProbe {
+                pty_alive: true,
+                pty_id: Some(702),
+                agent_state: Some(busy_state),
+                agent_name: Some("claude".into()),
+                last_output_ms_ago: Some(2),
+            },
+        );
+        assert_eq!(
+            dispatch_worker(
+                &hub,
+                &host,
+                METHOD_ORCH_WORKER_START,
+                json!({ "paneId": 72, "spec": "x", "agent": "claude" }),
+                Some(10),
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_transition"
+        );
+    }
+
+    // Idle TUI rejects custom command and mismatched agent CLI.
+    host.set_pane_probe(
+        72,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(702),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(100),
+        },
+    );
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_START,
+            json!({ "paneId": 72, "spec": "x", "command": "echo nope" }),
+            Some(10),
+        )
+        .unwrap_err()
+        .code(),
+        "invalid_transition"
+    );
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_START,
+            json!({ "paneId": 72, "spec": "x", "agent": "codex" }),
+            Some(10),
+        )
+        .unwrap_err()
+        .code(),
+        "invalid_transition"
+    );
+
+    // Non-orchestration Terux-detected TUI (e.g. aider) also refuses mismatched reuse (DEFECT-01) with zero PTY writes.
+    let cmds_before_aider = host.sent_commands.lock().unwrap().len();
+    host.set_pane_probe(
+        72,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(702),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("aider".into()),
+            last_output_ms_ago: Some(100),
+        },
+    );
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_START,
+            json!({ "paneId": 72, "spec": "x", "agent": "claude" }),
+            Some(10),
+        )
+        .unwrap_err()
+        .code(),
+        "invalid_transition"
+    );
+    assert_eq!(host.sent_commands.lock().unwrap().len(), cmds_before_aider);
+
+    let after = hub.read(|s| s.run_show(&run_id)).unwrap();
+    assert_eq!(after.tasks.len(), base_tasks);
+    assert_eq!(after.dispatches.len(), base_dispatches);
+}
+
+#[test]
+fn worker_release_ownership_transfer_and_user_pane_preservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("release_own.sqlite3")).unwrap();
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Release ownership" }),
+        Some(10),
+    )
+    .unwrap();
+
+    // Live worker on separate pane keeps owns_terminal=true across operations on owned_pane and user pane 80.
+    let (w_other, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Separate pane worker", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap();
+    let other_dsp = w_other["dispatch"]["id"].as_str().unwrap().to_owned();
+
+    // Part A: Orchestration-owned pane reused dsp1 -> dsp2.
+    let (w1, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Owned 1", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap();
+    let owned_pane = w1["paneId"].as_u64().unwrap() as u32;
+    let dsp1_id = w1["dispatch"]["id"].as_str().unwrap().to_owned();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": w1["task"]["id"], "dispatchId": dsp1_id, "outcome": "succeeded", "summary": "ok1" }),
+        Some(owned_pane),
+    )
+    .unwrap();
+    host.set_pane_probe(
+        owned_pane,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(250),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("claude".into()),
+            last_output_ms_ago: Some(10),
+        },
+    );
+    let (w2, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "paneId": owned_pane, "spec": "Owned 2", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap();
+    let dsp2_id = w2["dispatch"]["id"].as_str().unwrap().to_owned();
+
+    // Stale release on dsp1 while dsp2 is active does NOT close pane or change dsp2.
+    let stale_rel = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": dsp1_id }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(stale_rel.1, None);
+    assert_eq!(stale_rel.0["released"], true);
+    assert_eq!(stale_rel.0["paneClosed"], false);
+    assert!(stale_rel.0["closedPaneId"].is_null());
+    assert!(host.closed_panes.lock().unwrap().is_empty());
+
+    // Active dsp2 refuses release.
+    assert_eq!(
+        dispatch_worker(
+            &hub,
+            &host,
+            METHOD_ORCH_WORKER_RELEASE,
+            json!({ "dispatchId": dsp2_id }),
+            Some(10),
+        )
+        .unwrap_err()
+        .code(),
+        "dispatch_not_settled"
+    );
+
+    // Settle dsp2, release once -> closes owned pane once; repeat release -> paneClosed=false.
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": w2["task"]["id"], "dispatchId": dsp2_id, "outcome": "succeeded", "summary": "ok2" }),
+        Some(owned_pane),
+    )
+    .unwrap();
+    let rel2 = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": dsp2_id }),
+        Some(10),
+    )
+    .unwrap();
+    assert!(rel2.1.is_some());
+    assert_eq!(rel2.0["paneClosed"], true);
+    assert_eq!(rel2.0["closedPaneId"], owned_pane);
+    assert_eq!(host.closed_panes.lock().unwrap().as_slice(), &[owned_pane]);
+
+    let rel2_repeat = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": dsp2_id }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(rel2_repeat.1, None);
+    assert_eq!(rel2_repeat.0["paneClosed"], false);
+    assert!(rel2_repeat.0["closedPaneId"].is_null());
+    assert_eq!(host.closed_panes.lock().unwrap().as_slice(), &[owned_pane]);
+    hub.read(|s| {
+        assert!(s.worker_get_by_dispatch(&other_dsp)?.owns_terminal);
+        Ok(())
+    })
+    .unwrap();
+
+    // Part B: Pre-existing user pane 80 preserves ownsTerminal=false and is NEVER closed on release.
+    host.register_user_pane(
+        80,
+        "sp-user",
+        "/tmp/user",
+        false,
+        PaneProbe {
+            pty_alive: true,
+            pty_id: Some(800),
+            agent_state: Some(AgentState::Idle),
+            agent_name: Some("codex".into()),
+            last_output_ms_ago: Some(20),
+        },
+    );
+    let (uw1, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "paneId": 80, "spec": "User 1", "agent": "codex" }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(uw1["worker"]["ownsTerminal"], false);
+    assert_eq!(uw1["worker"]["retained"], true);
+    let ud1 = uw1["dispatch"]["id"].as_str().unwrap().to_owned();
+    hub.read(|s| {
+        let p = s.worker_get_by_dispatch(&ud1)?;
+        assert!(!p.owns_terminal);
+        assert!(p.retained);
+        Ok(())
+    })
+    .unwrap();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": uw1["task"]["id"], "dispatchId": ud1, "outcome": "succeeded", "summary": "u1" }),
+        Some(80),
+    )
+    .unwrap();
+
+    let (uw2, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "paneId": 80, "spec": "User 2", "agent": "codex" }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(uw2["worker"]["ownsTerminal"], false);
+    assert_eq!(uw2["worker"]["retained"], true);
+    let ud2 = uw2["dispatch"]["id"].as_str().unwrap().to_owned();
+    hub.read(|s| {
+        let p = s.worker_get_by_dispatch(&ud2)?;
+        assert!(!p.owns_terminal);
+        assert!(p.retained);
+        Ok(())
+    })
+    .unwrap();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({ "taskId": uw2["task"]["id"], "dispatchId": ud2, "outcome": "succeeded", "summary": "u2" }),
+        Some(80),
+    )
+    .unwrap();
+
+    let rel_user = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": ud2 }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(rel_user.0["released"], true);
+    assert_eq!(rel_user.0["paneClosed"], false);
+    assert!(rel_user.0["closedPaneId"].is_null());
+    assert_eq!(rel_user.0["worker"]["terminalState"], "released");
+    assert_eq!(rel_user.0["worker"]["retained"], false);
+    assert!(!host.closed_panes.lock().unwrap().contains(&80));
+
+    // Part C (DEFECT-02): Stale unreleased closed-run row on recycled pane_id 85 does NOT block fresh owner release.
+    let (r_stale, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Stale closed pane 85" }),
+        Some(12),
+    )
+    .unwrap();
+    let r_stale_id = r_stale["run"]["id"].as_str().unwrap().to_owned();
+    let stale_dsp = hub.write(|store| {
+        let ts = store.task_create(terax_orchestration::CreateTaskInput {
+            run_id: r_stale_id.clone(),
+            title: "Stale 85".into(),
+            spec: "S".into(),
+            deps: vec![],
+        })?;
+        let ds = store.dispatch_create(CreateDispatchInput { task_id: ts.id, ..Default::default() })?;
+        store.worker_register(RegisterWorkerInput {
+            run_id: r_stale_id.clone(),
+            dispatch_id: ds.id.clone(),
+            parent_pane_id: Some(12),
+            pane_id: 85,
+            tab_id: 8,
+            space_id: "sp-85".into(),
+            worktree_path: "/tmp/wt-85".into(),
+            worktree_name: None,
+            project_id: None,
+            agent: "claude".into(),
+        })?;
+        store.run_close(&r_stale_id)?;
+        Ok(ds.id)
+    })
+    .unwrap();
+
+    host.next_pane.store(85, Ordering::Relaxed);
+    let (w_recycled, _) = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Fresh spawn on recycled pane 85", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(w_recycled["paneId"], 85);
+    assert_eq!(w_recycled["worker"]["ownsTerminal"], true);
+    let rec_dsp = w_recycled["dispatch"]["id"].as_str().unwrap().to_owned();
+    dispatch_core(
+        &hub,
+        METHOD_ORCH_WORKER_DONE,
+        json!({
+            "taskId": w_recycled["task"]["id"],
+            "dispatchId": rec_dsp,
+            "outcome": "succeeded",
+            "summary": "recycled 85 done"
+        }),
+        Some(85),
+    )
+    .unwrap();
+
+    let rel_recycled = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_RELEASE,
+        json!({ "dispatchId": rec_dsp }),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(rel_recycled.0["released"], true);
+    assert_eq!(rel_recycled.0["paneClosed"], true);
+    assert_eq!(rel_recycled.0["closedPaneId"], 85);
+    assert!(host.closed_panes.lock().unwrap().contains(&85));
+    hub.read(|s| {
+        let stale_w = s.worker_get_by_dispatch(&stale_dsp)?;
+        assert!(!stale_w.owns_terminal);
+        assert_eq!(stale_w.terminal_state, TerminalState::Live);
+        let released_w = s.worker_get_by_dispatch(&rec_dsp)?;
+        assert_eq!(released_w.terminal_state, TerminalState::Released);
+        assert!(!released_w.retained);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn worker_start_oversized_failure_reason_truncates_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("oversize_fail.sqlite3")).unwrap();
+    let host = FakeWorkerHost::new(dir.path().join("prompts"));
+
+    let (r, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Oversized fail" }),
+        Some(10),
+    )
+    .unwrap();
+    let run_id = r["run"]["id"].as_str().unwrap().to_owned();
+
+    let huge = format!("hook\0err {}", "ế".repeat(6_000));
+    *host.fail_worktree_reason.lock().unwrap() = Some(huge);
+
+    let err = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Trigger hook fail", "worktree": "new:wt-big", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "worker_start_failed");
+
+    let summary = hub.read(|s| s.run_show(&run_id)).unwrap();
+    assert_eq!(summary.dispatches.len(), 1);
+    let dsp = &summary.dispatches[0];
+    assert_eq!(dsp.status, DispatchStatus::Stopped);
+    let msg = dsp.summary.as_deref().unwrap();
+    assert!(!msg.contains('\0'));
+    assert_eq!(msg.len(), 8_190);
+    assert!(msg.ends_with("..."));
+    assert!(msg.starts_with("worker-start failed at worktree_create: hookerr "));
+
+    // Exact MAX_SUMMARY_BYTES boundary (`<= MAX_SUMMARY_BYTES`) is NOT truncated.
+    let prefix = "worker-start failed at worktree_create: ";
+    let exact_reason = "a".repeat(MAX_SUMMARY_BYTES - prefix.len());
+    *host.fail_worktree_reason.lock().unwrap() = Some(exact_reason.clone());
+    let err_exact = dispatch_worker(
+        &hub,
+        &host,
+        METHOD_ORCH_WORKER_START,
+        json!({ "spec": "Trigger exact boundary", "worktree": "new:wt-exact", "agent": "claude" }),
+        Some(10),
+    )
+    .unwrap_err();
+    assert_eq!(err_exact.code(), "worker_start_failed");
+    let v_exact: Value = serde_json::from_str(&err_exact.to_string()).unwrap();
+    let exact_dsp = hub
+        .read(|s| s.dispatch_get(v_exact["residualResources"]["dispatchId"].as_str().unwrap()))
+        .unwrap();
+    let exact_msg = exact_dsp.summary.as_deref().unwrap();
+    assert_eq!(exact_msg.len(), MAX_SUMMARY_BYTES);
+    assert!(!exact_msg.ends_with("..."));
+    assert_eq!(exact_msg, format!("{prefix}{exact_reason}"));
+}
+
+#[test]
+fn collect_worker_nodes_deduplicates_reused_panes() {
+    use std::collections::HashSet;
+    use terax_orchestration::RunStatus;
+    use super::tree::{collect_worker_nodes, worker_node_rank};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = OrchHub::open(dir.path().join("dedup_tree.sqlite3")).unwrap();
+
+    let (r1, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Dedup tree" }),
+        Some(10),
+    )
+    .unwrap();
+    let run_id = r1["run"]["id"].as_str().unwrap().to_owned();
+
+    // Pane 50: two non-released settled dispatches (dsp_old, dsp_mid), plus active dsp_active -> active wins.
+    // Pane 51: two non-released settled dispatches (dsp_p51_old, dsp_p51_new) -> newer rowid/timestamp wins.
+    let p50_51 = hub
+        .write(|store| {
+            let t_old = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: run_id.clone(),
+                title: "P50 Old".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let t_mid = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: run_id.clone(),
+                title: "P50 Mid".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let t_act = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: run_id.clone(),
+                title: "P50 Active".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let t_51a = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: run_id.clone(),
+                title: "P51 Older".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let t_51b = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: run_id.clone(),
+                title: "P51 Newer".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+
+            let d_old = store.dispatch_create(CreateDispatchInput { task_id: t_old.id.clone(), ..Default::default() })?;
+            store.worker_register(RegisterWorkerInput {
+                run_id: run_id.clone(),
+                dispatch_id: d_old.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 50,
+                tab_id: 2,
+                space_id: "sp-50".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "claude".into(),
+            })?;
+            store.dispatch_settle(&d_old.id, DispatchStatus::Succeeded, Some("old".into()), vec![], None)?;
+
+            let d_mid = store.dispatch_create(CreateDispatchInput { task_id: t_mid.id.clone(), ..Default::default() })?;
+            store.worker_register(RegisterWorkerInput {
+                run_id: run_id.clone(),
+                dispatch_id: d_mid.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 50,
+                tab_id: 2,
+                space_id: "sp-50".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "claude".into(),
+            })?;
+            store.dispatch_settle(&d_mid.id, DispatchStatus::Failed, Some("mid".into()), vec![], None)?;
+
+            let d_act = store.dispatch_create(CreateDispatchInput { task_id: t_act.id.clone(), ..Default::default() })?;
+            let w_act = store.worker_register(RegisterWorkerInput {
+                run_id: run_id.clone(),
+                dispatch_id: d_act.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 50,
+                tab_id: 2,
+                space_id: "sp-50".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "codex".into(),
+            })?;
+
+            let d_51a = store.dispatch_create(CreateDispatchInput { task_id: t_51a.id.clone(), ..Default::default() })?;
+            store.worker_register(RegisterWorkerInput {
+                run_id: run_id.clone(),
+                dispatch_id: d_51a.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 51,
+                tab_id: 3,
+                space_id: "sp-51".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "claude".into(),
+            })?;
+            store.dispatch_settle(&d_51a.id, DispatchStatus::Succeeded, Some("51a".into()), vec![], None)?;
+
+            let d_51b = store.dispatch_create(CreateDispatchInput { task_id: t_51b.id.clone(), ..Default::default() })?;
+            let w_51b = store.worker_register(RegisterWorkerInput {
+                run_id: run_id.clone(),
+                dispatch_id: d_51b.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 51,
+                tab_id: 3,
+                space_id: "sp-51".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "gemini".into(),
+            })?;
+            // Ensure settled_at_ms is strictly later than w_51b.created_at_ms without raw SQL.
+            std::thread::sleep(Duration::from_millis(3));
+            let (d_51b_settled, _) = store.dispatch_settle(&d_51b.id, DispatchStatus::Stopped, Some("51b".into()), vec![], None)?;
+            let settled_51b_ms = d_51b_settled.settled_at_ms.unwrap();
+            assert!(settled_51b_ms > w_51b.created_at_ms);
+
+            Ok((d_act.id, w_act.created_at_ms, d_51b.id, settled_51b_ms))
+        })
+        .unwrap();
+    let (dsp_act_id, dsp_act_created_ms, dsp_p51_new_id, settled_51b_ms) = p50_51;
+
+    // Pane 52: two closed-run rows where earlier rowid is Active and later rowid is Settled -> Active wins.
+    // Pane 53: closed-run Active row followed by open-run Settled row -> Open run wins.
+    // Pane 54: two open-run settled rows where earlier-inserted worker has HIGHER created_at_ms -> created_at_ms beats seq_idx.
+    let (r_closed1, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Closed run 1" }),
+        Some(12),
+    )
+    .unwrap();
+    let r_closed1_id = r_closed1["run"]["id"].as_str().unwrap().to_owned();
+    let (r_closed2, _) = dispatch_core(
+        &hub,
+        METHOD_ORCH_RUN_CREATE,
+        json!({ "objective": "Closed run 2" }),
+        Some(13),
+    )
+    .unwrap();
+    let r_closed2_id = r_closed2["run"]["id"].as_str().unwrap().to_owned();
+
+    let p52_54 = hub
+        .write(|store| {
+            let t52_a = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: r_closed1_id.clone(),
+                title: "P52 ActiveFirst".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let d52_a = store.dispatch_create(CreateDispatchInput { task_id: t52_a.id, ..Default::default() })?;
+            store.worker_register(RegisterWorkerInput {
+                run_id: r_closed1_id.clone(),
+                dispatch_id: d52_a.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 52,
+                tab_id: 4,
+                space_id: "sp-52".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "claude".into(),
+            })?;
+
+            let t53_closed = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: r_closed1_id.clone(),
+                title: "P53 ClosedActive".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let d53_closed = store.dispatch_create(CreateDispatchInput { task_id: t53_closed.id, ..Default::default() })?;
+            store.worker_register(RegisterWorkerInput {
+                run_id: r_closed1_id.clone(),
+                dispatch_id: d53_closed.id,
+                parent_pane_id: Some(10),
+                pane_id: 53,
+                tab_id: 5,
+                space_id: "sp-53".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "claude".into(),
+            })?;
+            store.run_close(&r_closed1_id)?;
+
+            let t52_b = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: r_closed2_id.clone(),
+                title: "P52 SettledLater".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let d52_b = store.dispatch_create(CreateDispatchInput { task_id: t52_b.id, ..Default::default() })?;
+            store.worker_register(RegisterWorkerInput {
+                run_id: r_closed2_id.clone(),
+                dispatch_id: d52_b.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 52,
+                tab_id: 4,
+                space_id: "sp-52".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "codex".into(),
+            })?;
+            store.dispatch_settle(&d52_b.id, DispatchStatus::Succeeded, Some("52b".into()), vec![], None)?;
+            store.run_close(&r_closed2_id)?;
+
+            let t53_open = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: run_id.clone(),
+                title: "P53 OpenSettled".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let d53_open = store.dispatch_create(CreateDispatchInput { task_id: t53_open.id, ..Default::default() })?;
+            store.worker_register(RegisterWorkerInput {
+                run_id: run_id.clone(),
+                dispatch_id: d53_open.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 53,
+                tab_id: 5,
+                space_id: "sp-53".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "codex".into(),
+            })?;
+            store.dispatch_settle(&d53_open.id, DispatchStatus::Succeeded, Some("53 open".into()), vec![], None)?;
+
+            let t54_a = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: run_id.clone(),
+                title: "P54 Earlier".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let t54_b = store.task_create(terax_orchestration::CreateTaskInput {
+                run_id: run_id.clone(),
+                title: "P54 Later".into(),
+                spec: "S".into(),
+                deps: vec![],
+            })?;
+            let d54_a = store.dispatch_create(CreateDispatchInput { task_id: t54_a.id, ..Default::default() })?;
+            store.worker_register(RegisterWorkerInput {
+                run_id: run_id.clone(),
+                dispatch_id: d54_a.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 54,
+                tab_id: 6,
+                space_id: "sp-54".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "claude".into(),
+            })?;
+            store.dispatch_settle(&d54_a.id, DispatchStatus::Succeeded, Some("54a".into()), vec![], None)?;
+            std::thread::sleep(Duration::from_millis(3));
+            let d54_b = store.dispatch_create(CreateDispatchInput { task_id: t54_b.id, ..Default::default() })?;
+            let w54_b = store.worker_register(RegisterWorkerInput {
+                run_id: run_id.clone(),
+                dispatch_id: d54_b.id.clone(),
+                parent_pane_id: Some(10),
+                pane_id: 54,
+                tab_id: 6,
+                space_id: "sp-54".into(),
+                worktree_path: "/tmp/wt".into(),
+                worktree_name: None,
+                project_id: None,
+                agent: "gemini".into(),
+            })?;
+            std::thread::sleep(Duration::from_millis(3));
+            let (d54_b_settled, _) = store.dispatch_settle(&d54_b.id, DispatchStatus::Failed, Some("54b".into()), vec![], None)?;
+            let settled_54b_ms = d54_b_settled.settled_at_ms.unwrap();
+            assert!(settled_54b_ms > w54_b.created_at_ms);
+            Ok((d52_a.id, d53_open.id, d54_b.id, settled_54b_ms))
+        })
+        .unwrap();
+    let (dsp_p52_act_id, dsp_p53_open_id, dsp_p54_winner_id, settled_54b_ms) = p52_54;
+
+    // Directly pin every rank comparator axis in worker_node_rank (seq_idx tie & created_at_ms vs -created_at_ms).
+    assert!(
+        worker_node_rank(RunStatus::Open, DispatchStatus::Succeeded, 1_000, 1)
+            > worker_node_rank(RunStatus::Open, DispatchStatus::Succeeded, 1_000, 0)
+    );
+    assert!(
+        worker_node_rank(RunStatus::Open, DispatchStatus::Succeeded, 5_000, 0)
+            > worker_node_rank(RunStatus::Open, DispatchStatus::Succeeded, 2_000, 1)
+    );
+    assert!(
+        worker_node_rank(RunStatus::Open, DispatchStatus::Active, 100, 0)
+            > worker_node_rank(RunStatus::Open, DispatchStatus::Succeeded, 9_999, 99)
+    );
+    assert!(
+        worker_node_rank(RunStatus::Open, DispatchStatus::Failed, 100, 0)
+            > worker_node_rank(RunStatus::Closed, DispatchStatus::Active, 9_999, 99)
+    );
+
+    let live_panes: HashSet<u32> = [10, 50, 51, 52, 53, 54].into_iter().collect();
+    let nodes = collect_worker_nodes(&hub, &live_panes).unwrap();
+    assert_eq!(nodes.len(), 5);
+    assert_eq!(nodes[0].pane_id, 50);
+    assert_eq!(nodes[0].dispatch_id, dsp_act_id);
+    assert_eq!(nodes[0].status, "active");
+    assert_eq!(nodes[0].agent, "codex");
+    assert_eq!(nodes[0].updated_at_ms, dsp_act_created_ms);
+    assert_eq!(nodes[1].pane_id, 51);
+    assert_eq!(nodes[1].dispatch_id, dsp_p51_new_id);
+    assert_eq!(nodes[1].status, "stopped");
+    assert_eq!(nodes[1].agent, "gemini");
+    assert_eq!(nodes[1].updated_at_ms, settled_51b_ms);
+    assert_eq!(nodes[2].pane_id, 52);
+    assert_eq!(nodes[2].dispatch_id, dsp_p52_act_id);
+    assert_eq!(nodes[2].status, "active");
+    assert_eq!(nodes[2].agent, "claude");
+    assert_eq!(nodes[3].pane_id, 53);
+    assert_eq!(nodes[3].dispatch_id, dsp_p53_open_id);
+    assert_eq!(nodes[3].status, "succeeded");
+    assert_eq!(nodes[3].agent, "codex");
+    assert_eq!(nodes[4].pane_id, 54);
+    assert_eq!(nodes[4].dispatch_id, dsp_p54_winner_id);
+    assert_eq!(nodes[4].status, "failed");
+    assert_eq!(nodes[4].agent, "gemini");
+    assert_eq!(nodes[4].updated_at_ms, settled_54b_ms);
 }
 

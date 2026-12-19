@@ -30,6 +30,13 @@ pub struct LaunchPlan {
     pub prompt_file: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiReusePlan {
+    pub tui_prompt: String,
+    pub agent_label: String,
+    pub prompt_file: PathBuf,
+}
+
 /// Quotes `raw` with POSIX single quotes for zsh/bash.
 pub fn posix_single_quote(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
@@ -70,6 +77,15 @@ fn format_preamble_body(
     spec_section: &str,
     include_gates: bool,
 ) -> String {
+    format_preamble_body_with_notice(ctx, spec_section, include_gates, false)
+}
+
+fn format_preamble_body_with_notice(
+    ctx: &PreambleContext<'_>,
+    spec_section: &str,
+    include_gates: bool,
+    reused_terminal: bool,
+) -> String {
     let parent_label = ctx
         .parent_pane_id
         .map_or_else(|| "none".to_owned(), |id| id.to_string());
@@ -78,6 +94,11 @@ fn format_preamble_body(
     } else {
         String::new()
     };
+    let reused_notice = if reused_terminal {
+        "\n- Reused Terminal Notice: This assignment was dispatched into an existing terminal session. Ignore any older TERUX_ORCH_RUN_ID, TERUX_ORCH_TASK_ID, or TERUX_ORCH_DISPATCH_ID shell environment variables or prior task instructions in scrollback; use ONLY the Run ID, Task ID, and Dispatch ID above."
+    } else {
+        ""
+    };
     format!(
         "[TERUX ORCHESTRATION WORKER PREAMBLE]\n\
 You are a dispatched worker inside Terux. Authority belongs solely to this assignment:\n\
@@ -85,7 +106,7 @@ You are a dispatched worker inside Terux. Authority belongs solely to this assig
 - Task ID: {}\n\
 - Dispatch ID: {}\n\
 - Parent Pane: {parent_label}\n\
-- Binary: terux (already on PATH inside this Terux terminal; fallback: \"$TERAX_CLI\")\n\
+- Binary: terux (already on PATH inside this Terux terminal; fallback: \"$TERAX_CLI\"){reused_notice}\n\
 \n\
 Rules:\n\
 1. Work strictly within the Task specification below.\n\
@@ -230,6 +251,105 @@ pub fn validate_custom_command(raw: &str) -> Result<String, OrchError> {
         )));
     }
     Ok(raw.to_owned())
+}
+
+pub fn validate_tui_reuse_agent(
+    agent: Option<&str>,
+    command: Option<&str>,
+    live_agent_name: Option<&str>,
+    binary_exists: impl Fn(&str) -> bool,
+) -> Result<&'static str, OrchError> {
+    let raw_agent = match (agent, command) {
+        (Some(_), Some(_)) | (None, None) => {
+            return Err(OrchError::InvalidParams(
+                "worker.start requires exactly one of 'agent' or 'command'".into(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(OrchError::InvalidTransition(
+                "cannot run custom 'command' inside a live interactive agent TUI; exit the agent to a shell prompt or pass 'agent'"
+                    .into(),
+            ));
+        }
+        (Some(raw), None) => raw,
+    };
+
+    let (canonical, binary) = resolve_agent_binary(raw_agent, &binary_exists)?;
+    if !binary_exists(binary) {
+        return Err(OrchError::UnsupportedAgent(format!(
+            "agent CLI '{binary}' was not found on PATH; install it or pass --command"
+        )));
+    }
+    if let Some(live_raw) = live_agent_name.map(str::trim).filter(|s| !s.is_empty()) {
+        // Generic "agent" placeholder from reducer.rs marks unidentified OSC/hook state, not a specific CLI.
+        if !live_raw.eq_ignore_ascii_case("agent") {
+            match normalize_agent_binary(live_raw) {
+                Ok((live_canonical, _)) => {
+                    if live_canonical != canonical {
+                        return Err(OrchError::InvalidTransition(format!(
+                            "pane is running live '{live_canonical}' TUI; cannot reuse as '{canonical}' without exiting to shell"
+                        )));
+                    }
+                }
+                Err(_) => {
+                    return Err(OrchError::InvalidTransition(format!(
+                        "pane is running live '{live_raw}' TUI; cannot reuse as '{canonical}' without exiting to shell"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(canonical)
+}
+
+pub fn build_tui_reuse_plan(
+    agent: Option<&str>,
+    command: Option<&str>,
+    live_agent_name: Option<&str>,
+    ctx: &PreambleContext<'_>,
+    prompts_dir: &Path,
+    binary_exists: impl Fn(&str) -> bool,
+) -> Result<TuiReusePlan, OrchError> {
+    let canonical = validate_tui_reuse_agent(agent, command, live_agent_name, binary_exists)?;
+    fs::create_dir_all(prompts_dir).map_err(|err| {
+        OrchError::WorkerStartFailed(format!(
+            "create orchestration prompts dir {}: {err}",
+            prompts_dir.display()
+        ))
+    })?;
+    let path = prompts_dir.join(format!("{}.md", ctx.dispatch_id));
+    let full = format_preamble_body_with_notice(ctx, ctx.task_spec, true, true);
+    fs::write(&path, full.as_bytes()).map_err(|err| {
+        OrchError::WorkerStartFailed(format!("write prompt file {}: {err}", path.display()))
+    })?;
+
+    let path_str = path.display().to_string();
+    if path_str.contains(['\n', '\r', '\0']) {
+        return Err(OrchError::WorkerStartFailed(
+            "prompt file path contains invalid control characters".into(),
+        ));
+    }
+
+    let tui_prompt = format!(
+        "[TERUX ORCHESTRATION WORKER PREAMBLE] Reused-terminal assignment: Run ID={}, Task ID={}, Dispatch ID={}. Ignore any older TERUX_ORCH_* env vars or prior tasks in this session. Read the complete assignment and task spec from {} before acting, and when finished report once via: terux orch worker-done --task {} --dispatch {} --outcome succeeded|failed --summary \"<3-sentence summary>\" --json",
+        ctx.run_id,
+        ctx.task_id,
+        ctx.dispatch_id,
+        posix_single_quote(&path_str),
+        ctx.task_id,
+        ctx.dispatch_id,
+    );
+    if tui_prompt.contains(['\n', '\r', '\0']) || tui_prompt.len() + 1 > MAX_COMMAND_BYTES {
+        return Err(OrchError::WorkerStartFailed(
+            "reused-terminal TUI prompt exceeds bounds or contains control characters".into(),
+        ));
+    }
+
+    Ok(TuiReusePlan {
+        tui_prompt,
+        agent_label: canonical.to_owned(),
+        prompt_file: path,
+    })
 }
 
 pub fn build_launch_plan(

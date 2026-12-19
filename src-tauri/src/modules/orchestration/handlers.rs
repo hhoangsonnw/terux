@@ -228,6 +228,30 @@ pub(crate) fn verify_strict_coordinator_caller(
     Ok(())
 }
 
+fn normalize_optional_run_id(raw: Option<&str>) -> Result<Option<&str>, OrchError> {
+    match raw {
+        Some(val) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(OrchError::InvalidParams("runId must not be empty".into()));
+            }
+            Ok(Some(trimmed))
+        }
+        None => Ok(None),
+    }
+}
+
+fn is_bound_coordinator_pane(
+    store: &Store,
+    pane_id: u32,
+    explicit_run: Option<&str>,
+) -> Result<bool, OrchError> {
+    match explicit_run {
+        Some(rid) => Ok(store.run_get(rid)?.coordinator_pane_id == Some(pane_id)),
+        None => Ok(store.run_for_coordinator_pane(pane_id)?.is_some()),
+    }
+}
+
 pub(crate) fn dispatch_core(
     hub: &OrchHub,
     method: &str,
@@ -363,15 +387,24 @@ fn handle_send(
     };
 
     let message = hub.write(|store| {
-        let run_id = resolve_run_id(store, params.run_id.as_deref(), caller_pane_id)?;
-        let (sender_role, sender_dispatch_id) = match caller_pane_id {
+        let explicit_run = normalize_optional_run_id(params.run_id.as_deref())?;
+        let (sender_role, sender_dispatch_id, run_id) = match caller_pane_id {
             Some(pane) => match store.worker_active_for_pane(pane)? {
-                Some(worker) if worker.run_id == run_id => {
-                    (SenderRole::Worker, Some(worker.dispatch_id))
+                Some(worker) if explicit_run.is_none_or(|r| r == worker.run_id) => {
+                    (SenderRole::Worker, Some(worker.dispatch_id), worker.run_id)
                 }
-                _ => (SenderRole::Coordinator, None),
+                _ => {
+                    if !is_bound_coordinator_pane(store, pane, explicit_run)? {
+                        store.check_caller_pane_not_fenced(pane, explicit_run)?;
+                    }
+                    let run_id = resolve_run_id(store, explicit_run, caller_pane_id)?;
+                    (SenderRole::Coordinator, None, run_id)
+                }
             },
-            None => (SenderRole::Coordinator, None),
+            None => {
+                let run_id = resolve_run_id(store, explicit_run, caller_pane_id)?;
+                (SenderRole::Coordinator, None, run_id)
+            }
         };
         if sender_role == SenderRole::Coordinator {
             let run = store.run_get(&run_id)?;
@@ -439,13 +472,10 @@ fn handle_check(
             return Ok((dispatch.run_id, RecipientRole::Worker, Some(dispatch.id)));
         }
 
+        let explicit_run = normalize_optional_run_id(params.run_id.as_deref())?;
         if let Some(pane) = caller_pane_id {
             if let Some(worker) = store.worker_active_for_pane(pane)? {
-                if params
-                    .run_id
-                    .as_deref()
-                    .is_none_or(|r| r.trim() == worker.run_id)
-                {
+                if explicit_run.is_none_or(|r| r == worker.run_id) {
                     return Ok((
                         worker.run_id,
                         RecipientRole::Worker,
@@ -453,9 +483,12 @@ fn handle_check(
                     ));
                 }
             }
+            if !is_bound_coordinator_pane(store, pane, explicit_run)? {
+                store.check_caller_pane_not_fenced(pane, explicit_run)?;
+            }
         }
 
-        let run_id = resolve_run_id(store, params.run_id.as_deref(), caller_pane_id)?;
+        let run_id = resolve_run_id(store, explicit_run, caller_pane_id)?;
         let run = store.run_get(&run_id)?;
         verify_strict_coordinator_caller(store, &run, caller_pane_id)?;
         Ok((run.id, RecipientRole::Coordinator, None))
@@ -511,19 +544,21 @@ fn handle_ask(
             return Ok((dispatch.run_id, dispatch.id));
         }
 
+        let explicit_run = normalize_optional_run_id(params.run_id.as_deref())?;
         if let Some(pane) = caller_pane_id {
             if let Some(worker) = store.worker_active_for_pane(pane)? {
-                if let Some(ref explicit_run) = params.run_id {
-                    if explicit_run.trim() != worker.run_id {
+                if let Some(rid) = explicit_run {
+                    if rid != worker.run_id {
+                        store.check_caller_pane_not_fenced(pane, Some(rid))?;
                         return Err(OrchError::WrongTerminal(format!(
-                            "caller terminal belongs to run '{}', not '{}'",
-                            worker.run_id,
-                            explicit_run.trim()
+                            "caller terminal belongs to run '{}', not '{rid}'",
+                            worker.run_id
                         )));
                     }
                 }
                 return Ok((worker.run_id, worker.dispatch_id));
             }
+            store.check_caller_pane_not_fenced(pane, explicit_run)?;
         }
         Err(OrchError::WrongTerminal(
             "ask requires an active worker terminal or explicit dispatchId".into(),

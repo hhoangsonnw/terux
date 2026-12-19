@@ -108,8 +108,79 @@ pub(crate) fn verify_worker_pane_in_conn(
     Ok(())
 }
 
+/// Verifies that `pane_id` can host a worker dispatch right now.
+pub(crate) fn check_pane_reusable_in_conn(conn: &Connection, pane_id: u32) -> Result<()> {
+    let pane_i64 = i64::from(pane_id);
+    let coord_run: Option<String> = conn
+        .query_row(
+            "SELECT id FROM runs WHERE coordinator_pane_id = ?1 AND status = 'open' LIMIT 1",
+            [pane_i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(coord_run_id) = coord_run {
+        return Err(OrchError::WrongTerminal(format!(
+            "pane {pane_id} is bound as coordinator for open run '{coord_run_id}'"
+        )));
+    }
+
+    let active_on_pane: Option<String> = conn
+        .query_row(
+            "SELECT w.dispatch_id
+             FROM workers w
+             JOIN dispatches d ON d.id = w.dispatch_id
+             JOIN runs r ON r.id = w.run_id
+             WHERE w.pane_id = ?1
+               AND d.status = 'active'
+               AND r.status = 'open'
+             LIMIT 1",
+            [pane_i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(active_dsp) = active_on_pane {
+        return Err(OrchError::DispatchActive(format!(
+            "pane {pane_id} already hosts active dispatch '{active_dsp}'"
+        )));
+    }
+
+    let abandoned_on_pane: Option<String> = conn
+        .query_row(
+            "SELECT w.dispatch_id
+             FROM workers w
+             JOIN runs r ON r.id = w.run_id
+             WHERE w.pane_id = ?1
+               AND w.abandoned_at_ms IS NOT NULL
+               AND w.terminal_state != 'released'
+               AND r.status = 'open'
+             LIMIT 1",
+            [pane_i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(abandoned_dsp) = abandoned_on_pane {
+        return Err(OrchError::InvalidTransition(format!(
+            "pane {pane_id} still holds unreleased abandoned dispatch '{abandoned_dsp}'"
+        )));
+    }
+
+    Ok(())
+}
+
 impl Store {
     pub fn worker_register(&mut self, input: RegisterWorkerInput) -> Result<Worker> {
+        self.worker_register_inner(input, false)
+    }
+
+    pub fn worker_register_existing_pane(&mut self, input: RegisterWorkerInput) -> Result<Worker> {
+        self.worker_register_inner(input, true)
+    }
+
+    fn worker_register_inner(
+        &mut self,
+        input: RegisterWorkerInput,
+        reused_existing_pane: bool,
+    ) -> Result<Worker> {
         let space_id = validate_bounded_text("spaceId", &input.space_id, 256)?;
         let worktree_path = validate_bounded_text("worktreePath", &input.worktree_path, 4_096)?;
         let worktree_name =
@@ -153,62 +224,47 @@ impl Store {
             )));
         }
 
+        check_pane_reusable_in_conn(&tx, input.pane_id)?;
+
         let pane_i64 = i64::from(input.pane_id);
-        let coord_run: Option<String> = tx
-            .query_row(
-                "SELECT id FROM runs WHERE coordinator_pane_id = ?1 AND status = 'open' LIMIT 1",
+        let (owns_terminal, retained) = if reused_existing_pane {
+            let had_owned_non_released: i64 = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM workers
+                     WHERE pane_id = ?1
+                       AND terminal_state != 'released'
+                       AND owns_terminal = 1
+                 )",
                 [pane_i64],
                 |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(coord_run_id) = coord_run {
-            return Err(OrchError::WrongTerminal(format!(
-                "pane {} is bound as coordinator for open run '{coord_run_id}'",
-                input.pane_id
-            )));
-        }
-
-        let active_on_pane: Option<String> = tx
-            .query_row(
-                "SELECT w.dispatch_id
-                 FROM workers w
-                 JOIN dispatches d ON d.id = w.dispatch_id
-                 JOIN runs r ON r.id = w.run_id
-                 WHERE w.pane_id = ?1
-                   AND d.status = 'active'
-                   AND r.status = 'open'
-                 LIMIT 1",
+            )?;
+            tx.execute(
+                "UPDATE workers
+                 SET terminal_state = 'released',
+                     owns_terminal = 0,
+                     retained = 0,
+                     released_at_ms = ?1
+                 WHERE pane_id = ?2
+                   AND terminal_state != 'released'",
+                params![now, pane_i64],
+            )?;
+            if had_owned_non_released != 0 {
+                (true, false)
+            } else {
+                (false, true)
+            }
+        } else {
+            tx.execute(
+                "UPDATE workers
+                 SET owns_terminal = 0
+                 WHERE pane_id = ?1
+                   AND terminal_state != 'released'
+                   AND owns_terminal = 1",
                 [pane_i64],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(active_dsp) = active_on_pane {
-            return Err(OrchError::DispatchActive(format!(
-                "pane {} already hosts active dispatch '{active_dsp}'",
-                input.pane_id
-            )));
-        }
-
-        let abandoned_on_pane: Option<String> = tx
-            .query_row(
-                "SELECT w.dispatch_id
-                 FROM workers w
-                 JOIN runs r ON r.id = w.run_id
-                 WHERE w.pane_id = ?1
-                   AND w.abandoned_at_ms IS NOT NULL
-                   AND w.terminal_state != 'released'
-                   AND r.status = 'open'
-                 LIMIT 1",
-                [pane_i64],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(abandoned_dsp) = abandoned_on_pane {
-            return Err(OrchError::InvalidTransition(format!(
-                "pane {} still holds unreleased abandoned dispatch '{abandoned_dsp}'",
-                input.pane_id
-            )));
-        }
+            )?;
+            (true, false)
+        };
 
         tx.execute(
             "INSERT INTO workers (
@@ -216,7 +272,7 @@ impl Store {
                 worktree_path, worktree_name, project_id, agent, terminal_state,
                 created_at_ms, released_at_ms, owns_terminal, retained, abandoned_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'live', ?12, NULL, 1, 0, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'live', ?12, NULL, ?13, ?14, NULL)",
             params![
                 id,
                 run.id,
@@ -229,7 +285,9 @@ impl Store {
                 worktree_name,
                 project_id,
                 agent,
-                now
+                now,
+                i64::from(owns_terminal),
+                i64::from(retained)
             ],
         )?;
         tx.commit()?;
@@ -249,8 +307,8 @@ impl Store {
             terminal_state: TerminalState::Live,
             created_at_ms: now,
             released_at_ms: None,
-            owns_terminal: true,
-            retained: false,
+            owns_terminal,
+            retained,
             abandoned_at_ms: None,
         })
     }
@@ -296,6 +354,109 @@ impl Store {
             )
             .map(|flag| flag != 0)
             .map_err(Into::into)
+    }
+
+    pub fn pane_has_non_released_worker(&self, pane_id: u32) -> Result<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM workers
+                     WHERE pane_id = ?1
+                       AND terminal_state != 'released'
+                 )",
+                [i64::from(pane_id)],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
+            .map_err(Into::into)
+    }
+
+    pub fn pane_has_blocking_worker_for_release(
+        &self,
+        pane_id: u32,
+        released_dispatch_id: &str,
+    ) -> Result<bool> {
+        let trimmed = released_dispatch_id.trim();
+        if trimmed.is_empty() {
+            return Err(OrchError::InvalidParams(
+                "dispatchId must not be empty".into(),
+            ));
+        }
+        let released_rowid: i64 = self
+            .conn()
+            .query_row(
+                "SELECT rowid FROM workers WHERE dispatch_id = ?1",
+                [trimmed],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                OrchError::WorkerNotFound(format!("worker for dispatch '{trimmed}' was not found"))
+            })?;
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM workers w
+                     JOIN dispatches d ON d.id = w.dispatch_id
+                     JOIN runs r ON r.id = w.run_id
+                     WHERE w.pane_id = ?1
+                       AND w.dispatch_id != ?2
+                       AND (
+                           (w.rowid > ?3 AND w.terminal_state != 'released')
+                           OR (d.status = 'active' AND r.status = 'open')
+                           OR (w.owns_terminal = 1 AND w.terminal_state != 'released')
+                       )
+                 )",
+                params![i64::from(pane_id), trimmed, released_rowid],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
+            .map_err(Into::into)
+    }
+
+    pub fn verify_pane_reusable_for_worker(&self, pane_id: u32) -> Result<()> {
+        check_pane_reusable_in_conn(self.conn(), pane_id)
+    }
+
+    pub fn check_caller_pane_not_fenced(
+        &self,
+        pane_id: u32,
+        explicit_run_id: Option<&str>,
+    ) -> Result<()> {
+        let pane_i64 = i64::from(pane_id);
+        let explicit = explicit_run_id.map(str::trim).filter(|s| !s.is_empty());
+        let dispatch_id: Option<String> = if let Some(run_id) = explicit {
+            self.conn()
+                .query_row(
+                    "SELECT dispatch_id
+                     FROM workers
+                     WHERE pane_id = ?1 AND run_id = ?2
+                     ORDER BY rowid DESC
+                     LIMIT 1",
+                    params![pane_i64, run_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+        } else {
+            self.conn()
+                .query_row(
+                    "SELECT w.dispatch_id
+                     FROM workers w
+                     JOIN runs r ON r.id = w.run_id
+                     WHERE w.pane_id = ?1 AND r.status = 'open'
+                     ORDER BY w.rowid DESC
+                     LIMIT 1",
+                    [pane_i64],
+                    |row| row.get(0),
+                )
+                .optional()?
+        };
+        if let Some(dsp_id) = dispatch_id {
+            self.verify_dispatch_not_fenced(&dsp_id)?;
+        }
+        Ok(())
     }
 
     pub fn worker_list_for_run(&self, run_id: &str) -> Result<Vec<Worker>> {

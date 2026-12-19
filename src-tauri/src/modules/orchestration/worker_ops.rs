@@ -10,9 +10,10 @@ use terax_control_protocol::{
     METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START, METHOD_ORCH_WORKER_STOP,
 };
 use terax_orchestration::{
-    CreateDispatchInput, CreateTaskInput, Dispatch, DispatchStatus, GateStage, GateStatus,
-    ListGatesInput, MAX_TITLE_BYTES, OrchError, OrchHub, RegisterWorkerInput, Task, TerminalState,
-    Worker,
+    CreateDispatchInput, CreateTaskInput, DEFAULT_LEASE_TTL_MS, Dispatch, DispatchStatus,
+    GateStage, GateStatus, ListGatesInput, MAX_LEASE_TTL_MS, MAX_SUMMARY_BYTES, MAX_TITLE_BYTES,
+    MAX_WORKER_DEPTH, MIN_LEASE_TTL_MS, OrchError, OrchHub, RegisterWorkerInput, Task,
+    TerminalState, Worker,
 };
 use terax_state::agents::reducer::AgentState;
 
@@ -29,8 +30,8 @@ use crate::modules::workspace_state;
 
 use super::handlers::{parse_params, resolve_run_id, verify_strict_coordinator_caller};
 use super::launcher::{
-    agent_state_label, build_launch_plan, classify_liveness, resolve_agent_binary,
-    validate_custom_command,
+    agent_state_label, build_launch_plan, build_tui_reuse_plan, classify_liveness,
+    resolve_agent_binary, validate_custom_command, validate_tui_reuse_agent,
 };
 
 const DEFAULT_READ_LINES: u32 = 200;
@@ -60,6 +61,7 @@ pub(crate) struct PaneProbe {
     pub pty_alive: bool,
     pub pty_id: Option<u32>,
     pub agent_state: Option<AgentState>,
+    pub agent_name: Option<String>,
     pub last_output_ms_ago: Option<u64>,
 }
 
@@ -88,6 +90,10 @@ pub(crate) trait WorkerHost {
     ) -> Result<(Option<u32>, TerminalSpawned), (Option<u32>, String)>;
     fn send_command_to_pane(&self, pane_id: u32, pty_id: u32, command: &str) -> Result<(), String>;
     fn probe_pane(&self, pane_id: u32) -> PaneProbe;
+    fn inspect_existing_pane(
+        &self,
+        pane_id: u32,
+    ) -> Result<(TerminalSpawned, SpacePlacement, PaneProbe), OrchError>;
     fn read_pane_tail(&self, pane_id: u32, lines: u32) -> Result<(u32, String), OrchError>;
     fn stop_pane(&self, pane_id: u32) -> Result<(), OrchError>;
     fn close_pane_force(&self, pane_id: u32) -> Result<(), OrchError>;
@@ -290,9 +296,65 @@ impl WorkerHost for TauriWorkerHost<'_> {
         PaneProbe {
             pty_alive: meta.as_ref().is_some_and(|m| m.alive),
             pty_id: meta.as_ref().map(|m| m.pty_id),
+            agent_name: agent.as_ref().map(|a| a.agent.clone()),
             agent_state: agent.map(|a| a.state),
             last_output_ms_ago: meta.as_ref().map(|m| m.last_output_ms_ago),
         }
+    }
+
+    fn inspect_existing_pane(
+        &self,
+        pane_id: u32,
+    ) -> Result<(TerminalSpawned, SpacePlacement, PaneProbe), OrchError> {
+        let record = workspace_state::find_terminal_pane(self.0, pane_id)
+            .map_err(OrchError::Db)?
+            .ok_or_else(|| {
+                OrchError::WorkerNotFound(format!("terminal pane {pane_id} was not found"))
+            })?;
+        if record.private {
+            return Err(OrchError::InvalidTransition(format!(
+                "terminal pane {pane_id} is in Privacy mode and cannot host a dispatched worker"
+            )));
+        }
+        let probe = self.probe_pane(pane_id);
+        let Some(pty_id) = probe.pty_id.filter(|_| probe.pty_alive) else {
+            return Err(OrchError::WorkerNotFound(format!(
+                "terminal pane {pane_id} has no live PTY"
+            )));
+        };
+
+        let spaces = workspace_state::list_spaces(self.0).map_err(OrchError::Db)?;
+        let space = spaces.into_iter().find(|s| s.id == record.space_id);
+        let worktree_name = space
+            .as_ref()
+            .map(|s| s.name.clone())
+            .or_else(|| Some(record.space_name.clone()));
+        let project_id = space.as_ref().and_then(|s| s.project_id.clone());
+        let space_root = space.and_then(|s| s.root);
+        let worktree_path = space_root
+            .or_else(|| record.cwd.clone())
+            .or_else(|| dirs::home_dir().map(|p| p.to_string_lossy().into_owned()))
+            .ok_or_else(|| {
+                OrchError::InvalidParams(format!(
+                    "pane {pane_id} space '{}' has no working directory",
+                    record.space_id
+                ))
+            })?;
+
+        Ok((
+            TerminalSpawned {
+                pane_id: record.pane_id,
+                tab_id: record.tab_id,
+                pty_id,
+            },
+            SpacePlacement {
+                space_id: record.space_id,
+                worktree_path,
+                worktree_name,
+                project_id,
+            },
+            probe,
+        ))
     }
 
     fn read_pane_tail(&self, pane_id: u32, lines: u32) -> Result<(u32, String), OrchError> {
@@ -349,6 +411,18 @@ struct WorkerStartParams {
     command: Option<String>,
     focus: Option<bool>,
     wait_ready_ms: Option<u64>,
+    #[serde(alias = "pane")]
+    pane_id: Option<u32>,
+    #[serde(alias = "retryOfDispatchId")]
+    retry_of: Option<String>,
+    #[serde(alias = "leaseTtlMs")]
+    lease_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum ReuseMode {
+    TuiPrompt,
+    Shell,
 }
 
 #[derive(Default, Deserialize)]
@@ -470,6 +544,19 @@ struct ResidualTracker {
     prompt_file: Option<String>,
 }
 
+fn sanitize_failure_summary(stage: &str, reason: &str) -> String {
+    let clean_reason = reason.replace('\0', "");
+    let full = format!("worker-start failed at {stage}: {clean_reason}");
+    if full.len() <= MAX_SUMMARY_BYTES {
+        return full;
+    }
+    let mut end = MAX_SUMMARY_BYTES.saturating_sub(3);
+    while end > 0 && !full.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &full[..end])
+}
+
 fn fail_worker_start(
     hub: &OrchHub,
     stage: &str,
@@ -484,7 +571,7 @@ fn fail_worker_start(
         let _ = store.dispatch_settle(
             &residual.dispatch_id,
             DispatchStatus::Stopped,
-            Some(format!("worker-start failed at {stage}: {reason}")),
+            Some(sanitize_failure_summary(stage, &reason)),
             vec![],
             None,
         );
@@ -564,6 +651,92 @@ fn handle_worker_start(
     }
 
     let worktree_target = parse_worktree_target(params.worktree.as_deref())?;
+    let effective_lease_ms = params.lease_ms.unwrap_or(DEFAULT_LEASE_TTL_MS);
+    if effective_lease_ms != 0
+        && !(MIN_LEASE_TTL_MS..=MAX_LEASE_TTL_MS).contains(&effective_lease_ms)
+    {
+        return Err(OrchError::InvalidParams(format!(
+            "leaseMs must be 0 or between {MIN_LEASE_TTL_MS} and {MAX_LEASE_TTL_MS}"
+        )));
+    }
+    let retry_of_owned = if let Some(ref raw_retry) = params.retry_of {
+        let trimmed = raw_retry.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') || trimmed.len() > 128 {
+            return Err(OrchError::InvalidParams(
+                "retryOf must be 1-128 valid characters".into(),
+            ));
+        }
+        if params.spec.is_some() {
+            return Err(OrchError::InvalidParams(
+                "retryOf requires 'taskId' for an existing failed or stopped task".into(),
+            ));
+        }
+        Some(trimmed.to_owned())
+    } else {
+        None
+    };
+
+    let reused_existing = if let Some(target_pane_id) = params.pane_id {
+        if matches!(worktree_target, WorktreeTarget::New { .. }) {
+            return Err(OrchError::InvalidParams(
+                "cannot combine 'paneId' with 'worktree' mode 'new:<name>'".into(),
+            ));
+        }
+        if params.project.is_some() || params.base.is_some() {
+            return Err(OrchError::InvalidParams(
+                "cannot combine 'paneId' with 'project' or 'base'".into(),
+            ));
+        }
+        let (existing_term, existing_placement, probe) =
+            host.inspect_existing_pane(target_pane_id)?;
+        if let Some(explicit_sid) = params
+            .space_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if explicit_sid != existing_placement.space_id {
+                return Err(OrchError::InvalidParams(format!(
+                    "pane {target_pane_id} belongs to space '{}', not '{explicit_sid}'",
+                    existing_placement.space_id
+                )));
+            }
+        }
+        hub.read(|store| store.verify_pane_reusable_for_worker(target_pane_id))?;
+
+        let reuse_mode = match probe.agent_state {
+            Some(
+                st @ (AgentState::Starting
+                | AgentState::Working
+                | AgentState::NeedsInput
+                | AgentState::NeedsApproval),
+            ) => {
+                return Err(OrchError::InvalidTransition(format!(
+                    "pane {target_pane_id} has a busy agent in '{}' state",
+                    agent_state_label(st)
+                )));
+            }
+            Some(AgentState::Error) => {
+                return Err(OrchError::InvalidTransition(format!(
+                    "pane {target_pane_id} agent is in 'error' state; inspect or stop before reusing"
+                )));
+            }
+            Some(AgentState::Idle | AgentState::Done) => {
+                validate_tui_reuse_agent(
+                    params.agent.as_deref(),
+                    params.command.as_deref(),
+                    probe.agent_name.as_deref(),
+                    |bin| host.binary_exists(bin),
+                )?;
+                ReuseMode::TuiPrompt
+            }
+            None | Some(AgentState::Exited) => ReuseMode::Shell,
+        };
+        Some((existing_term, existing_placement, probe, reuse_mode))
+    } else {
+        None
+    };
+
     let focus = params.focus.unwrap_or(true);
     let wait_ready_ms = params
         .wait_ready_ms
@@ -571,6 +744,9 @@ fn handle_worker_start(
         .min(MAX_WAIT_READY_MS);
 
     let (task, dispatch, approved_pre_gates): (Task, Dispatch, Vec<(String, String)>) = hub.write(|store| {
+        if let Some(target_pane_id) = params.pane_id {
+            store.verify_pane_reusable_for_worker(target_pane_id)?;
+        }
         let run_id = resolve_run_id(store, params.run_id.as_deref(), caller_pane_id)?;
         let parent_dispatch_id = match caller_pane_id {
             Some(pane) => match store.worker_active_for_pane(pane)? {
@@ -586,6 +762,14 @@ fn handle_worker_start(
             return Err(OrchError::WrongTerminal(
                 "active worker terminals cannot dispatch existing tasks with 'taskId'; pass 'spec' for child tasks".into(),
             ));
+        }
+        if let Some(ref parent_id) = parent_dispatch_id {
+            let parent = store.dispatch_get(parent_id)?;
+            if parent.depth >= MAX_WORKER_DEPTH {
+                return Err(OrchError::DepthExceeded {
+                    max: MAX_WORKER_DEPTH,
+                });
+            }
         }
 
         let task = match (&params.spec, &params.task_id) {
@@ -614,7 +798,8 @@ fn handle_worker_start(
         let dispatch = store.dispatch_create(CreateDispatchInput {
             task_id: task.id.clone(),
             parent_dispatch_id,
-            ..Default::default()
+            retry_of_dispatch_id: retry_of_owned.clone(),
+            lease_ttl_ms: Some(effective_lease_ms),
         })?;
         let approved_pre_gates = store
             .gate_list(ListGatesInput {
@@ -635,76 +820,6 @@ fn handle_worker_start(
         ..Default::default()
     };
 
-    let prior_space = if !focus {
-        host.active_space_id()
-    } else {
-        None
-    };
-
-    let placement = match worktree_target {
-        WorktreeTarget::Current => {
-            host.resolve_current_space(params.space_id.as_deref(), caller_pane_id)
-        }
-        WorktreeTarget::New { slug } => host.create_worktree_space(
-            params.project.as_deref(),
-            &slug,
-            params.base.as_deref(),
-            caller_pane_id,
-        ),
-    }
-    .map_err(|reason| fail_worker_start(hub, "worktree_create", reason, std::mem::take(&mut residual), false))?;
-
-    residual.worktree_path = Some(placement.worktree_path.clone());
-    residual.space_id = Some(placement.space_id.clone());
-
-    let pane_title = format!("{} ({})", task.title, dispatch.id);
-    let spawned = match host.create_and_wait_terminal(
-        &placement.space_id,
-        &placement.worktree_path,
-        &pane_title,
-        focus,
-        wait_ready_ms,
-    ) {
-        Ok((_pane_id, spawned)) => {
-            if let Some(prev) = prior_space
-                .as_deref()
-                .filter(|id| *id != placement.space_id)
-            {
-                host.focus_space(prev);
-            }
-            spawned
-        }
-        Err((maybe_pane, reason)) => {
-            if let Some(prev) = prior_space
-                .as_deref()
-                .filter(|id| *id != placement.space_id)
-            {
-                host.focus_space(prev);
-            }
-            residual.pane_id = maybe_pane;
-            return Err(fail_worker_start(
-                hub,
-                "terminal_create",
-                reason,
-                residual,
-                false,
-            ));
-        }
-    };
-    residual.pane_id = Some(spawned.pane_id);
-
-    let prompts_dir = match host.prompts_dir() {
-        Ok(dir) => dir,
-        Err(err) => {
-            return Err(fail_worker_start(
-                hub,
-                "agent_launch",
-                err.to_string(),
-                residual,
-                false,
-            ));
-        }
-    };
     let ctx = super::launcher::PreambleContext {
         run_id: &dispatch.run_id,
         task_id: &task.id,
@@ -714,64 +829,271 @@ fn handle_worker_start(
         task_spec: &task.spec,
         decision_gates: &approved_pre_gates,
     };
-    let launch_plan = match build_launch_plan(
-        params.agent.as_deref(),
-        params.command.as_deref(),
-        &ctx,
-        Some(&prompts_dir),
-        |bin| host.binary_exists(bin),
-    ) {
-        Ok(plan) => plan,
-        Err(err) => {
-            return Err(fail_worker_start(
-                hub,
-                "agent_launch",
-                err.to_string(),
-                residual,
-                false,
-            ));
-        }
-    };
-    residual.prompt_file = launch_plan
-        .prompt_file
-        .as_ref()
-        .map(|p| p.display().to_string());
 
-    let worker: Worker = match hub.write(|store| {
-        store.worker_register(RegisterWorkerInput {
-            run_id: dispatch.run_id.clone(),
-            dispatch_id: dispatch.id.clone(),
-            parent_pane_id: caller_pane_id,
-            pane_id: spawned.pane_id,
-            tab_id: spawned.tab_id,
-            space_id: placement.space_id.clone(),
-            worktree_path: placement.worktree_path.clone(),
-            worktree_name: placement.worktree_name.clone(),
-            project_id: placement.project_id.clone(),
-            agent: launch_plan.agent_label.clone(),
-        })
-    }) {
-        Ok(w) => w,
-        Err(err) => {
-            return Err(fail_worker_start(
-                hub,
-                "agent_launch",
-                err.to_string(),
-                residual,
-                false,
-            ));
-        }
-    };
+    let (worker, placement, spawned, reused_pane, launch_mode) =
+        if let Some((existing_term, existing_placement, probe, reuse_mode)) = reused_existing {
+            residual.worktree_path = Some(existing_placement.worktree_path.clone());
+            residual.space_id = Some(existing_placement.space_id.clone());
+            residual.pane_id = Some(existing_term.pane_id);
 
-    if let Err(reason) = host.send_command_to_pane(spawned.pane_id, spawned.pty_id, &launch_plan.shell_command) {
-        return Err(fail_worker_start(
-            hub,
-            "agent_launch",
-            reason,
-            residual,
-            true,
-        ));
-    }
+            if focus
+                && host.active_space_id().as_deref()
+                    != Some(existing_placement.space_id.as_str())
+            {
+                host.focus_space(&existing_placement.space_id);
+            }
+
+            let prompts_dir = match host.prompts_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    return Err(fail_worker_start(
+                        hub,
+                        "agent_launch",
+                        err.to_string(),
+                        residual,
+                        false,
+                    ));
+                }
+            };
+
+            let (payload, agent_label, prompt_file, launch_mode) = match reuse_mode {
+                ReuseMode::TuiPrompt => {
+                    let plan = match build_tui_reuse_plan(
+                        params.agent.as_deref(),
+                        params.command.as_deref(),
+                        probe.agent_name.as_deref(),
+                        &ctx,
+                        &prompts_dir,
+                        |bin| host.binary_exists(bin),
+                    ) {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            return Err(fail_worker_start(
+                                hub,
+                                "agent_launch",
+                                err.to_string(),
+                                residual,
+                                false,
+                            ));
+                        }
+                    };
+                    (
+                        plan.tui_prompt,
+                        plan.agent_label,
+                        Some(plan.prompt_file),
+                        "tui_prompt",
+                    )
+                }
+                ReuseMode::Shell => {
+                    let plan = match build_launch_plan(
+                        params.agent.as_deref(),
+                        params.command.as_deref(),
+                        &ctx,
+                        Some(&prompts_dir),
+                        |bin| host.binary_exists(bin),
+                    ) {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            return Err(fail_worker_start(
+                                hub,
+                                "agent_launch",
+                                err.to_string(),
+                                residual,
+                                false,
+                            ));
+                        }
+                    };
+                    (plan.shell_command, plan.agent_label, plan.prompt_file, "shell")
+                }
+            };
+
+            residual.prompt_file = prompt_file.as_ref().map(|p| p.display().to_string());
+
+            let worker: Worker = match hub.write(|store| {
+                store.worker_register_existing_pane(RegisterWorkerInput {
+                    run_id: dispatch.run_id.clone(),
+                    dispatch_id: dispatch.id.clone(),
+                    parent_pane_id: caller_pane_id,
+                    pane_id: existing_term.pane_id,
+                    tab_id: existing_term.tab_id,
+                    space_id: existing_placement.space_id.clone(),
+                    worktree_path: existing_placement.worktree_path.clone(),
+                    worktree_name: existing_placement.worktree_name.clone(),
+                    project_id: existing_placement.project_id.clone(),
+                    agent: agent_label.clone(),
+                })
+            }) {
+                Ok(w) => w,
+                Err(err) => {
+                    return Err(fail_worker_start(
+                        hub,
+                        "agent_launch",
+                        err.to_string(),
+                        residual,
+                        false,
+                    ));
+                }
+            };
+
+            if let Err(reason) = host.send_command_to_pane(
+                existing_term.pane_id,
+                existing_term.pty_id,
+                &payload,
+            ) {
+                return Err(fail_worker_start(
+                    hub,
+                    "agent_launch",
+                    reason,
+                    residual,
+                    true,
+                ));
+            }
+
+            (worker, existing_placement, existing_term, true, launch_mode)
+        } else {
+            let prior_space = if !focus {
+                host.active_space_id()
+            } else {
+                None
+            };
+
+            let placement = match worktree_target {
+                WorktreeTarget::Current => {
+                    host.resolve_current_space(params.space_id.as_deref(), caller_pane_id)
+                }
+                WorktreeTarget::New { slug } => host.create_worktree_space(
+                    params.project.as_deref(),
+                    &slug,
+                    params.base.as_deref(),
+                    caller_pane_id,
+                ),
+            }
+            .map_err(|reason| {
+                fail_worker_start(
+                    hub,
+                    "worktree_create",
+                    reason,
+                    std::mem::take(&mut residual),
+                    false,
+                )
+            })?;
+
+            residual.worktree_path = Some(placement.worktree_path.clone());
+            residual.space_id = Some(placement.space_id.clone());
+
+            let pane_title = format!("{} ({})", task.title, dispatch.id);
+            let spawned = match host.create_and_wait_terminal(
+                &placement.space_id,
+                &placement.worktree_path,
+                &pane_title,
+                focus,
+                wait_ready_ms,
+            ) {
+                Ok((_pane_id, spawned)) => {
+                    if let Some(prev) = prior_space
+                        .as_deref()
+                        .filter(|id| *id != placement.space_id)
+                    {
+                        host.focus_space(prev);
+                    }
+                    spawned
+                }
+                Err((maybe_pane, reason)) => {
+                    if let Some(prev) = prior_space
+                        .as_deref()
+                        .filter(|id| *id != placement.space_id)
+                    {
+                        host.focus_space(prev);
+                    }
+                    residual.pane_id = maybe_pane;
+                    return Err(fail_worker_start(
+                        hub,
+                        "terminal_create",
+                        reason,
+                        residual,
+                        false,
+                    ));
+                }
+            };
+            residual.pane_id = Some(spawned.pane_id);
+
+            let prompts_dir = match host.prompts_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    return Err(fail_worker_start(
+                        hub,
+                        "agent_launch",
+                        err.to_string(),
+                        residual,
+                        false,
+                    ));
+                }
+            };
+            let launch_plan = match build_launch_plan(
+                params.agent.as_deref(),
+                params.command.as_deref(),
+                &ctx,
+                Some(&prompts_dir),
+                |bin| host.binary_exists(bin),
+            ) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    return Err(fail_worker_start(
+                        hub,
+                        "agent_launch",
+                        err.to_string(),
+                        residual,
+                        false,
+                    ));
+                }
+            };
+            residual.prompt_file = launch_plan
+                .prompt_file
+                .as_ref()
+                .map(|p| p.display().to_string());
+
+            let worker: Worker = match hub.write(|store| {
+                store.worker_register(RegisterWorkerInput {
+                    run_id: dispatch.run_id.clone(),
+                    dispatch_id: dispatch.id.clone(),
+                    parent_pane_id: caller_pane_id,
+                    pane_id: spawned.pane_id,
+                    tab_id: spawned.tab_id,
+                    space_id: placement.space_id.clone(),
+                    worktree_path: placement.worktree_path.clone(),
+                    worktree_name: placement.worktree_name.clone(),
+                    project_id: placement.project_id.clone(),
+                    agent: launch_plan.agent_label.clone(),
+                })
+            }) {
+                Ok(w) => w,
+                Err(err) => {
+                    return Err(fail_worker_start(
+                        hub,
+                        "agent_launch",
+                        err.to_string(),
+                        residual,
+                        false,
+                    ));
+                }
+            };
+
+            if let Err(reason) = host.send_command_to_pane(
+                spawned.pane_id,
+                spawned.pty_id,
+                &launch_plan.shell_command,
+            ) {
+                return Err(fail_worker_start(
+                    hub,
+                    "agent_launch",
+                    reason,
+                    residual,
+                    true,
+                ));
+            }
+
+            (worker, placement, spawned, false, "shell")
+        };
 
     let run_id = dispatch.run_id.clone();
     Ok((
@@ -784,6 +1106,8 @@ fn handle_worker_start(
             "tabId": spawned.tab_id,
             "ptyId": spawned.pty_id,
             "promptFile": residual.prompt_file,
+            "reusedPane": reused_pane,
+            "launchMode": launch_mode,
         }),
         Some(run_id),
     ))
@@ -973,21 +1297,33 @@ fn handle_worker_release(
     caller_pane_id: Option<u32>,
 ) -> Result<(Value, Option<String>), OrchError> {
     let params: WorkerDispatchParams = parse_params(raw_params, false)?;
-    let worker = hub.write(|store| {
+    let (worker, close_pane, did_mutate) = hub.write(|store| {
         let existing = store.worker_get_by_dispatch(&params.dispatch_id)?;
         verify_worker_supervisor_caller(store, &existing, caller_pane_id)?;
-        store.worker_mark_released(&params.dispatch_id)
+        if existing.terminal_state == TerminalState::Released {
+            return Ok((existing, false, false));
+        }
+        let released = store.worker_mark_released(&existing.dispatch_id)?;
+        let close_pane = released.owns_terminal
+            && !store.pane_has_blocking_worker_for_release(
+                released.pane_id,
+                &released.dispatch_id,
+            )?;
+        Ok((released, close_pane, true))
     })?;
-    host.close_pane_force(worker.pane_id)?;
-    let run_id = worker.run_id.clone();
-    let closed_pane_id = worker.pane_id;
+    if close_pane {
+        host.close_pane_force(worker.pane_id)?;
+    }
+    let changed_run = did_mutate.then(|| worker.run_id.clone());
+    let closed_pane_id = close_pane.then_some(worker.pane_id);
     Ok((
         json!({
             "released": true,
+            "paneClosed": close_pane,
             "worker": worker,
             "closedPaneId": closed_pane_id,
             "worktreeRetained": true,
         }),
-        Some(run_id),
+        changed_run,
     ))
 }

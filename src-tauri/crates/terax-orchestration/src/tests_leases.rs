@@ -3147,3 +3147,573 @@ fn post_lease_expiry_retry_preserves_pending_post_gates_and_unlocks_downstream_d
         .unwrap();
     assert_eq!(dsp_b.attempt, 1);
 }
+
+#[test]
+fn worker_register_existing_pane_transfers_and_preserves_terminal_ownership() {
+    let (mut store, run_id, task1_id) = setup_run_and_task(Some(10));
+    let task2 = store
+        .task_create(CreateTaskInput {
+            run_id: run_id.clone(),
+            title: "Task 2".into(),
+            spec: "Spec 2".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let task3 = store
+        .task_create(CreateTaskInput {
+            run_id: run_id.clone(),
+            title: "Task 3".into(),
+            spec: "Spec 3".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let task4 = store
+        .task_create(CreateTaskInput {
+            run_id: run_id.clone(),
+            title: "Task 4".into(),
+            spec: "Spec 4".into(),
+            deps: vec![],
+        })
+        .unwrap();
+
+    // Live Worker A on separate pane 39 must keep owns_terminal=true across operations on panes 40/41.
+    let task39 = store
+        .task_create(CreateTaskInput {
+            run_id: run_id.clone(),
+            title: "Task 39".into(),
+            spec: "Spec 39".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let dsp39 = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: task39.id,
+            ..Default::default()
+        })
+        .unwrap();
+    let w39 = register_worker_for(&mut store, &run_id, &dsp39.id, 39);
+    assert!(w39.owns_terminal);
+
+    // Case 1: Orchestration-owned pane (owns_terminal=true) reused twice transfers ownership cleanly.
+    let dsp1 = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: task1_id,
+            ..Default::default()
+        })
+        .unwrap();
+    let w1 = register_worker_for(&mut store, &run_id, &dsp1.id, 40);
+    assert!(w1.owns_terminal);
+    assert!(!w1.retained);
+    assert!(store.pane_has_non_released_worker(40).unwrap());
+
+    store
+        .dispatch_settle(&dsp1.id, DispatchStatus::Succeeded, Some("ok 1".into()), vec![], None)
+        .unwrap();
+
+    let dsp2 = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: task2.id,
+            ..Default::default()
+        })
+        .unwrap();
+    let w2 = store
+        .worker_register_existing_pane(RegisterWorkerInput {
+            run_id: run_id.clone(),
+            dispatch_id: dsp2.id.clone(),
+            parent_pane_id: Some(10),
+            pane_id: 40,
+            tab_id: 2,
+            space_id: "sp-40".into(),
+            worktree_path: "/tmp/wt-40".into(),
+            worktree_name: Some("wt-40".into()),
+            project_id: None,
+            agent: "claude".into(),
+        })
+        .unwrap();
+    assert!(w2.owns_terminal);
+    assert!(!w2.retained);
+    let w2_persisted = store.worker_get_by_dispatch(&dsp2.id).unwrap();
+    assert!(w2_persisted.owns_terminal);
+    assert!(!w2_persisted.retained);
+
+    let w1_after = store.worker_get_by_dispatch(&dsp1.id).unwrap();
+    assert_eq!(w1_after.terminal_state, TerminalState::Released);
+    assert!(!w1_after.owns_terminal);
+    assert!(!w1_after.retained);
+    assert!(w1_after.released_at_ms.is_some());
+
+    // Case 2: Pre-existing user pane (zero prior owned rows) sets owns_terminal=false, retained=true across reuses.
+    let u1 = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: task3.id,
+            ..Default::default()
+        })
+        .unwrap();
+    let uw1 = store
+        .worker_register_existing_pane(RegisterWorkerInput {
+            run_id: run_id.clone(),
+            dispatch_id: u1.id.clone(),
+            parent_pane_id: Some(10),
+            pane_id: 77,
+            tab_id: 3,
+            space_id: "sp-77".into(),
+            worktree_path: "/tmp/wt-77".into(),
+            worktree_name: None,
+            project_id: None,
+            agent: "codex".into(),
+        })
+        .unwrap();
+    assert!(!uw1.owns_terminal);
+    assert!(uw1.retained);
+    let uw1_persisted = store.worker_get_by_dispatch(&u1.id).unwrap();
+    assert!(!uw1_persisted.owns_terminal);
+    assert!(uw1_persisted.retained);
+
+    store
+        .dispatch_settle(&u1.id, DispatchStatus::Succeeded, Some("u1 ok".into()), vec![], None)
+        .unwrap();
+    let u2 = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: task4.id,
+            ..Default::default()
+        })
+        .unwrap();
+    let uw2 = store
+        .worker_register_existing_pane(RegisterWorkerInput {
+            run_id: run_id.clone(),
+            dispatch_id: u2.id.clone(),
+            parent_pane_id: Some(10),
+            pane_id: 77,
+            tab_id: 3,
+            space_id: "sp-77".into(),
+            worktree_path: "/tmp/wt-77".into(),
+            worktree_name: None,
+            project_id: None,
+            agent: "codex".into(),
+        })
+        .unwrap();
+    assert!(!uw2.owns_terminal);
+    assert!(uw2.retained);
+    let uw2_persisted = store.worker_get_by_dispatch(&u2.id).unwrap();
+    assert!(!uw2_persisted.owns_terminal);
+    assert!(uw2_persisted.retained);
+    let uw1_after = store.worker_get_by_dispatch(&u1.id).unwrap();
+    assert_eq!(uw1_after.terminal_state, TerminalState::Released);
+    assert!(!uw1_after.owns_terminal);
+    assert!(!uw1_after.retained);
+    assert!(uw1_after.released_at_ms.is_some());
+
+    // Case 3: Closed/released pane ID reused later (no prior non-released owned row) behaves as unowned user pane.
+    store
+        .dispatch_settle(&dsp2.id, DispatchStatus::Succeeded, Some("ok 2".into()), vec![], None)
+        .unwrap();
+    store.worker_mark_released(&dsp2.id).unwrap();
+    assert!(!store.pane_has_non_released_worker(40).unwrap());
+
+    let recycled_task = store
+        .task_create(CreateTaskInput {
+            run_id: run_id.clone(),
+            title: "Recycled".into(),
+            spec: "Recycled pane".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let d_recycled = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: recycled_task.id,
+            ..Default::default()
+        })
+        .unwrap();
+    let w_recycled = store
+        .worker_register_existing_pane(RegisterWorkerInput {
+            run_id: run_id.clone(),
+            dispatch_id: d_recycled.id.clone(),
+            parent_pane_id: Some(10),
+            pane_id: 40,
+            tab_id: 2,
+            space_id: "sp-40".into(),
+            worktree_path: "/tmp/wt-40".into(),
+            worktree_name: None,
+            project_id: None,
+            agent: "claude".into(),
+        })
+        .unwrap();
+    assert!(!w_recycled.owns_terminal);
+    assert!(w_recycled.retained);
+    let w_recycled_persisted = store.worker_get_by_dispatch(&d_recycled.id).unwrap();
+    assert!(!w_recycled_persisted.owns_terminal);
+    assert!(w_recycled_persisted.retained);
+
+    // pane_has_non_released_worker stays true across run_close until worker_mark_released clears it.
+    store
+        .dispatch_settle(&u2.id, DispatchStatus::Succeeded, Some("u2 ok".into()), vec![], None)
+        .unwrap();
+    store
+        .dispatch_settle(&d_recycled.id, DispatchStatus::Succeeded, Some("rec ok".into()), vec![], None)
+        .unwrap();
+    store.run_close(&run_id).unwrap();
+    assert!(store.pane_has_non_released_worker(40).unwrap());
+    store.worker_mark_released(&d_recycled.id).unwrap();
+    assert!(!store.pane_has_non_released_worker(40).unwrap());
+
+    // Case 4: Stale non-released row on recycled pane disowned by fresh worker_register does not block newer owner release.
+    assert_eq!(
+        store.pane_has_blocking_worker_for_release(41, "  ").unwrap_err().code(),
+        "invalid_params"
+    );
+    assert_eq!(
+        store
+            .pane_has_blocking_worker_for_release(41, "dsp_missing")
+            .unwrap_err()
+            .code(),
+        "worker_not_found"
+    );
+
+    let r_stale = store
+        .run_create(CreateRunInput {
+            objective: "Stale closed run".into(),
+            coordinator_pane_id: Some(12),
+        })
+        .unwrap();
+    let t_stale = store
+        .task_create(CreateTaskInput {
+            run_id: r_stale.id.clone(),
+            title: "Stale".into(),
+            spec: "Stale".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let d_stale = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: t_stale.id,
+            ..Default::default()
+        })
+        .unwrap();
+    register_worker_for(&mut store, &r_stale.id, &d_stale.id, 41);
+    store.run_close(&r_stale.id).unwrap();
+
+    let r_open = store
+        .run_create(CreateRunInput {
+            objective: "Fresh owner run".into(),
+            coordinator_pane_id: Some(13),
+        })
+        .unwrap();
+    let t_owner = store
+        .task_create(CreateTaskInput {
+            run_id: r_open.id.clone(),
+            title: "Owner".into(),
+            spec: "Owner".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let d_owner = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: t_owner.id,
+            ..Default::default()
+        })
+        .unwrap();
+    let w_owner = register_worker_for(&mut store, &r_open.id, &d_owner.id, 41);
+    assert!(w_owner.owns_terminal);
+    assert!(!store.worker_get_by_dispatch(&d_stale.id).unwrap().owns_terminal);
+    assert_eq!(
+        store.worker_get_by_dispatch(&d_stale.id).unwrap().terminal_state,
+        TerminalState::Live
+    );
+    assert!(store.pane_has_blocking_worker_for_release(41, &d_stale.id).unwrap());
+    // Self-check before release ignores own row (w.dispatch_id != ?2) and ignores live worker on pane 39 (w.pane_id = ?1).
+    assert!(!store.pane_has_blocking_worker_for_release(41, &d_owner.id).unwrap());
+
+    store
+        .dispatch_settle(&d_owner.id, DispatchStatus::Succeeded, Some("owner ok".into()), vec![], None)
+        .unwrap();
+    let rel_owner = store.worker_mark_released(&d_owner.id).unwrap();
+    assert!(rel_owner.owns_terminal);
+    assert!(store.pane_has_non_released_worker(41).unwrap());
+    assert!(!store.pane_has_blocking_worker_for_release(41, &d_owner.id).unwrap());
+    // Pane 39 worker still retains owns_terminal=true across fresh registrations on other panes.
+    assert!(store.worker_get_by_dispatch(&dsp39.id).unwrap().owns_terminal);
+
+    // Case 5: Isolate each OR disjunct in pane_has_blocking_worker_for_release independently.
+    // Disjunct 1 alone: newer rowid non-released settled row with owns_terminal=0 in a closed run.
+    let r_d1 = store
+        .run_create(CreateRunInput {
+            objective: "Disjunct 1".into(),
+            coordinator_pane_id: Some(14),
+        })
+        .unwrap();
+    let t42a = store.task_create(CreateTaskInput { run_id: r_d1.id.clone(), title: "42a".into(), spec: "S".into(), deps: vec![] }).unwrap();
+    let t42b = store.task_create(CreateTaskInput { run_id: r_d1.id.clone(), title: "42b".into(), spec: "S".into(), deps: vec![] }).unwrap();
+    let d42a = store.dispatch_create(CreateDispatchInput { task_id: t42a.id, ..Default::default() }).unwrap();
+    register_worker_for(&mut store, &r_d1.id, &d42a.id, 42);
+    store.dispatch_settle(&d42a.id, DispatchStatus::Succeeded, Some("a".into()), vec![], None).unwrap();
+    let d42b = store.dispatch_create(CreateDispatchInput { task_id: t42b.id, ..Default::default() }).unwrap();
+    register_worker_for(&mut store, &r_d1.id, &d42b.id, 42);
+    store.dispatch_settle(&d42b.id, DispatchStatus::Succeeded, Some("b".into()), vec![], None).unwrap();
+    store.run_close(&r_d1.id).unwrap();
+    store.conn().execute("UPDATE workers SET owns_terminal = 0 WHERE dispatch_id = ?1", [&d42b.id]).unwrap();
+    assert!(store.pane_has_blocking_worker_for_release(42, &d42a.id).unwrap());
+
+    // Disjunct 2 alone: active dispatch in open run with rowid < current and owns_terminal=0.
+    let t43a = store.task_create(CreateTaskInput { run_id: r_open.id.clone(), title: "43a".into(), spec: "S".into(), deps: vec![] }).unwrap();
+    let t43b = store.task_create(CreateTaskInput { run_id: r_open.id.clone(), title: "43b".into(), spec: "S".into(), deps: vec![] }).unwrap();
+    let d43a = store.dispatch_create(CreateDispatchInput { task_id: t43a.id, ..Default::default() }).unwrap();
+    register_worker_for(&mut store, &r_open.id, &d43a.id, 43);
+    store.dispatch_settle(&d43a.id, DispatchStatus::Succeeded, Some("a".into()), vec![], None).unwrap();
+    let d43b = store.dispatch_create(CreateDispatchInput { task_id: t43b.id, ..Default::default() }).unwrap();
+    register_worker_for(&mut store, &r_open.id, &d43b.id, 43);
+    store.dispatch_settle(&d43b.id, DispatchStatus::Succeeded, Some("b".into()), vec![], None).unwrap();
+    store.conn().execute("UPDATE dispatches SET status = 'active', settled_at_ms = NULL WHERE id = ?1", [&d43a.id]).unwrap();
+    assert!(store.pane_has_blocking_worker_for_release(43, &d43b.id).unwrap());
+
+    // Disjunct 3 alone: older rowid settled/closed row with owns_terminal=1 and terminal_state != released.
+    let r_d3 = store.run_create(CreateRunInput { objective: "Disjunct 3".into(), coordinator_pane_id: Some(15) }).unwrap();
+    let t44_1 = store.task_create(CreateTaskInput { run_id: r_d3.id.clone(), title: "44_1".into(), spec: "S".into(), deps: vec![] }).unwrap();
+    let t44_2 = store.task_create(CreateTaskInput { run_id: r_d3.id.clone(), title: "44_2".into(), spec: "S".into(), deps: vec![] }).unwrap();
+    let d44_1 = store.dispatch_create(CreateDispatchInput { task_id: t44_1.id, ..Default::default() }).unwrap();
+    register_worker_for(&mut store, &r_d3.id, &d44_1.id, 44);
+    store.dispatch_settle(&d44_1.id, DispatchStatus::Succeeded, Some("1".into()), vec![], None).unwrap();
+    let d44_2 = store.dispatch_create(CreateDispatchInput { task_id: t44_2.id, ..Default::default() }).unwrap();
+    register_worker_for(&mut store, &r_d3.id, &d44_2.id, 44);
+    store.dispatch_settle(&d44_2.id, DispatchStatus::Succeeded, Some("2".into()), vec![], None).unwrap();
+    store.run_close(&r_d3.id).unwrap();
+    store.conn().execute("UPDATE workers SET owns_terminal = 1 WHERE dispatch_id = ?1", [&d44_1.id]).unwrap();
+    assert!(store.pane_has_blocking_worker_for_release(44, &d44_2.id).unwrap());
+}
+
+#[test]
+fn pane_reusability_and_caller_pane_fencing_checks() {
+    let (mut store, run1_id, t1_id) = setup_run_and_task(Some(10));
+    let t2 = store
+        .task_create(CreateTaskInput {
+            run_id: run1_id.clone(),
+            title: "T2".into(),
+            spec: "S2".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let t3 = store
+        .task_create(CreateTaskInput {
+            run_id: run1_id.clone(),
+            title: "T3".into(),
+            spec: "S3".into(),
+            deps: vec![],
+        })
+        .unwrap();
+
+    // Coordinator pane fails with wrong_terminal; unbound pane passes.
+    assert_eq!(
+        store.verify_pane_reusable_for_worker(10).unwrap_err().code(),
+        "wrong_terminal"
+    );
+    store.verify_pane_reusable_for_worker(88).unwrap();
+    store.check_caller_pane_not_fenced(88, None).unwrap();
+
+    // Active worker pane fails with dispatch_active.
+    let d1 = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: t1_id,
+            ..Default::default()
+        })
+        .unwrap();
+    register_worker_for(&mut store, &run1_id, &d1.id, 88);
+    assert_eq!(
+        store.verify_pane_reusable_for_worker(88).unwrap_err().code(),
+        "dispatch_active"
+    );
+
+    // Abandoned unreleased worker pane fails with invalid_transition, and caller-pane check reports consumer_fenced.
+    store
+        .worker_abandon(AbandonWorkerInput {
+            dispatch_id: d1.id.clone(),
+            reason: Some("hung".into()),
+        })
+        .unwrap();
+    assert_eq!(
+        store.verify_pane_reusable_for_worker(88).unwrap_err().code(),
+        "invalid_transition"
+    );
+    assert_eq!(
+        store.check_caller_pane_not_fenced(88, None).unwrap_err().code(),
+        "consumer_fenced"
+    );
+    assert_eq!(
+        store.check_caller_pane_not_fenced(88, Some(&run1_id)).unwrap_err().code(),
+        "consumer_fenced"
+    );
+
+    store.worker_mark_released(&d1.id).unwrap();
+    store.verify_pane_reusable_for_worker(88).unwrap();
+
+    // Normal settled worker is NOT fenced and pane IS reusable.
+    let d2 = store
+        .dispatch_create_at(
+            CreateDispatchInput {
+                task_id: t2.id,
+                lease_ttl_ms: Some(15_000),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+    register_worker_for(&mut store, &run1_id, &d2.id, 89);
+    store
+        .dispatch_settle(&d2.id, DispatchStatus::Succeeded, Some("done".into()), vec![], None)
+        .unwrap();
+    store.verify_pane_reusable_for_worker(89).unwrap();
+    store.check_caller_pane_not_fenced(89, None).unwrap();
+
+    // Lease-expired worker fences caller pane even when settled.
+    let d3 = store
+        .dispatch_create_at(
+            CreateDispatchInput {
+                task_id: t3.id,
+                lease_ttl_ms: Some(15_000),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+    register_worker_for(&mut store, &run1_id, &d3.id, 90);
+    store.expire_dispatch_lease(&d3.id, 16_000).unwrap();
+    assert_eq!(
+        store.verify_pane_reusable_for_worker(90).unwrap_err().code(),
+        "invalid_transition"
+    );
+    assert_eq!(
+        store.check_caller_pane_not_fenced(90, None).unwrap_err().code(),
+        "consumer_fenced"
+    );
+    store.worker_mark_released(&d3.id).unwrap();
+
+    // Cross-run supersession: pane 89 moves to run2, so querying run1 fences pane 89 cleanly.
+    let run2 = store
+        .run_create(CreateRunInput {
+            objective: "Run 2".into(),
+            coordinator_pane_id: Some(11),
+        })
+        .unwrap();
+    let r2_task = store
+        .task_create(CreateTaskInput {
+            run_id: run2.id.clone(),
+            title: "R2".into(),
+            spec: "R2".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let d_r2 = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: r2_task.id,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .worker_register_existing_pane(RegisterWorkerInput {
+            run_id: run2.id.clone(),
+            dispatch_id: d_r2.id.clone(),
+            parent_pane_id: Some(11),
+            pane_id: 89,
+            tab_id: 2,
+            space_id: "sp-89".into(),
+            worktree_path: "/tmp/wt-89".into(),
+            worktree_name: None,
+            project_id: None,
+            agent: "codex".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        store.check_caller_pane_not_fenced(89, Some(&run1_id)).unwrap_err().code(),
+        "consumer_fenced"
+    );
+    store.check_caller_pane_not_fenced(89, Some(&run2.id)).unwrap();
+    store.check_caller_pane_not_fenced(89, None).unwrap();
+
+    // Closing run1 clears implicit None lookup for closed-run fenced workers, while explicit run1 stays fenced.
+    store
+        .dispatch_settle(&d_r2.id, DispatchStatus::Succeeded, Some("r2".into()), vec![], None)
+        .unwrap();
+    store.run_close(&run1_id).unwrap();
+    store.check_caller_pane_not_fenced(90, None).unwrap();
+    assert_eq!(
+        store.check_caller_pane_not_fenced(90, Some(&run1_id)).unwrap_err().code(),
+        "consumer_fenced"
+    );
+
+    // Closed-run unreleased abandoned worker does NOT block verify_pane_reusable_for_worker (`AND r.status = 'open'`).
+    let r_ab_close = store
+        .run_create(CreateRunInput {
+            objective: "Closed abandoned pane".into(),
+            coordinator_pane_id: Some(16),
+        })
+        .unwrap();
+    let t_ab_close = store
+        .task_create(CreateTaskInput {
+            run_id: r_ab_close.id.clone(),
+            title: "Ab close".into(),
+            spec: "S".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let d_ab_close = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: t_ab_close.id,
+            ..Default::default()
+        })
+        .unwrap();
+    register_worker_for(&mut store, &r_ab_close.id, &d_ab_close.id, 91);
+    store
+        .worker_abandon(AbandonWorkerInput {
+            dispatch_id: d_ab_close.id,
+            reason: Some("hung before close".into()),
+        })
+        .unwrap();
+    assert_eq!(
+        store.verify_pane_reusable_for_worker(91).unwrap_err().code(),
+        "invalid_transition"
+    );
+    store.run_close(&r_ab_close.id).unwrap();
+    store.verify_pane_reusable_for_worker(91).unwrap();
+
+    // Multiple workers on same (pane_id, run_id): older abandoned, newer normally settled -> check_caller_pane_not_fenced picks newest (`ORDER BY rowid DESC`).
+    let t92a = store
+        .task_create(CreateTaskInput {
+            run_id: run2.id.clone(),
+            title: "92a".into(),
+            spec: "S".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let t92b = store
+        .task_create(CreateTaskInput {
+            run_id: run2.id.clone(),
+            title: "92b".into(),
+            spec: "S".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let d92a = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: t92a.id,
+            ..Default::default()
+        })
+        .unwrap();
+    register_worker_for(&mut store, &run2.id, &d92a.id, 92);
+    store
+        .worker_abandon(AbandonWorkerInput {
+            dispatch_id: d92a.id.clone(),
+            reason: Some("first abandoned".into()),
+        })
+        .unwrap();
+    store.worker_mark_released(&d92a.id).unwrap();
+
+    let d92b = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: t92b.id,
+            ..Default::default()
+        })
+        .unwrap();
+    register_worker_for(&mut store, &run2.id, &d92b.id, 92);
+    store
+        .dispatch_settle(&d92b.id, DispatchStatus::Succeeded, Some("second ok".into()), vec![], None)
+        .unwrap();
+    store.check_caller_pane_not_fenced(92, Some(&run2.id)).unwrap();
+}
