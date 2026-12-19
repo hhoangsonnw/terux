@@ -506,12 +506,24 @@ fn authenticate(
     Ok(Some(credential.pty_id))
 }
 
+fn authenticate_and_bind_caller(
+    request: &mut ControlRequest,
+    state: &ControlState,
+    host: &dyn AgentHost,
+) -> Result<Option<u32>, ControlResponse> {
+    let bound_pty = authenticate(request, state, host)?;
+    if bound_pty.is_none() {
+        request.caller.pane_id = None;
+    }
+    Ok(bound_pty)
+}
+
 fn route_request(
     mut request: ControlRequest,
     app: &tauri::AppHandle,
     state: &ControlState,
 ) -> ControlResponse {
-    if let Err(response) = authenticate(&request, state, &TauriAgentHost(app)) {
+    if let Err(response) = authenticate_and_bind_caller(&mut request, state, &TauriAgentHost(app)) {
         return response;
     }
 

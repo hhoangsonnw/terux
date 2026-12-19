@@ -2,14 +2,16 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use terax_control_protocol::{
-    METHOD_ORCH_MESSAGE_ASK, METHOD_ORCH_MESSAGE_CHECK, METHOD_ORCH_MESSAGE_REPLY,
-    METHOD_ORCH_MESSAGE_SEND, METHOD_ORCH_RUN_CLOSE, METHOD_ORCH_RUN_CREATE, METHOD_ORCH_RUN_LIST,
-    METHOD_ORCH_RUN_SHOW, METHOD_ORCH_TASK_CREATE, METHOD_ORCH_TASK_LIST, METHOD_ORCH_TASK_UPDATE,
-    METHOD_ORCH_WORKER_DONE,
+    METHOD_ORCH_GATE_CREATE, METHOD_ORCH_GATE_LIST, METHOD_ORCH_GATE_RESOLVE,
+    METHOD_ORCH_GATE_WAIT, METHOD_ORCH_MESSAGE_ASK, METHOD_ORCH_MESSAGE_CHECK,
+    METHOD_ORCH_MESSAGE_REPLY, METHOD_ORCH_MESSAGE_SEND, METHOD_ORCH_RUN_CLOSE,
+    METHOD_ORCH_RUN_CREATE, METHOD_ORCH_RUN_LIST, METHOD_ORCH_RUN_SHOW, METHOD_ORCH_TASK_CREATE,
+    METHOD_ORCH_TASK_LIST, METHOD_ORCH_TASK_UPDATE, METHOD_ORCH_WORKER_DONE,
 };
 use terax_orchestration::{
-    AskQuestionInput, CheckMailboxInput, CreateRunInput, CreateTaskInput, DispatchStatus,
-    MessageType, OrchError, OrchHub, RecipientRole, ReplyMessageInput, RunStatus, SendMessageInput,
+    AskQuestionInput, CheckMailboxInput, CreateGateInput, CreateRunInput, CreateTaskInput,
+    DispatchStatus, GateStage, GateStatus, ListGatesInput, MessageType, OrchError, OrchHub,
+    RecipientRole, ReplyMessageInput, ResolveGateInput, Run, RunStatus, SendMessageInput,
     SenderRole, Store, TaskStatus, UpdateTaskInput, WorkerDoneInput,
 };
 
@@ -114,6 +116,42 @@ struct WorkerDoneParams {
     report_path: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GateCreateParams {
+    run_id: Option<String>,
+    task_id: String,
+    stage: Option<String>,
+    question: String,
+    #[serde(default)]
+    options: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GateListParams {
+    run_id: Option<String>,
+    task_id: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GateResolveParams {
+    gate_id: String,
+    outcome: Option<String>,
+    status: Option<String>,
+    resolution: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GateWaitParams {
+    gate_id: String,
+    wait: Option<bool>,
+    timeout_ms: Option<u64>,
+}
+
 pub(crate) fn parse_params<T: DeserializeOwned>(raw: Value, allow_null: bool) -> Result<T, OrchError> {
     let normalized = if allow_null && raw.is_null() {
         json!({})
@@ -158,15 +196,32 @@ pub(crate) fn resolve_run_id(
     }
 }
 
-fn verify_coordinator_caller(
-    bound_pane_id: Option<u32>,
+pub(crate) fn verify_strict_coordinator_caller(
+    store: &Store,
+    run: &Run,
     caller_pane_id: Option<u32>,
-    run_id: &str,
 ) -> Result<(), OrchError> {
-    if let (Some(bound), Some(caller)) = (bound_pane_id, caller_pane_id) {
-        if bound != caller {
+    if let Some(pane) = caller_pane_id {
+        if run.coordinator_pane_id != Some(pane) {
+            if let Some(worker) = store.worker_active_for_pane(pane)? {
+                return Err(OrchError::WrongTerminal(format!(
+                    "worker pane {pane} (dispatch '{}') cannot perform coordinator mutation on run '{}'",
+                    worker.dispatch_id, run.id
+                )));
+            }
+            if store.worker_has_non_released_in_open_run(pane)? {
+                return Err(OrchError::WrongTerminal(format!(
+                    "worker pane {pane} cannot perform coordinator mutation on run '{}'",
+                    run.id
+                )));
+            }
+        }
+    }
+    if let Some(bound) = run.coordinator_pane_id {
+        if caller_pane_id != Some(bound) {
             return Err(OrchError::WrongTerminal(format!(
-                "run '{run_id}' coordinator belongs to pane {bound}, got {caller}"
+                "run '{}' coordinator belongs to pane {bound}, got {:?}",
+                run.id, caller_pane_id
             )));
         }
     }
@@ -211,7 +266,7 @@ pub(crate) fn dispatch_core(
             let params: RunCloseParams = parse_params(raw_params, false)?;
             let run = hub.write(|store| {
                 let existing = store.run_get(&params.run_id)?;
-                verify_coordinator_caller(existing.coordinator_pane_id, caller_pane_id, &existing.id)?;
+                verify_strict_coordinator_caller(store, &existing, caller_pane_id)?;
                 store.run_close(&existing.id)
             })?;
             let run_id = run.id.clone();
@@ -221,8 +276,10 @@ pub(crate) fn dispatch_core(
             let params: TaskCreateParams = parse_params(raw_params, false)?;
             let task = hub.write(|store| {
                 let run_id = resolve_run_id(store, params.run_id.as_deref(), caller_pane_id)?;
+                let run = store.run_get(&run_id)?;
+                verify_strict_coordinator_caller(store, &run, caller_pane_id)?;
                 store.task_create(CreateTaskInput {
-                    run_id,
+                    run_id: run.id,
                     title: params.title,
                     spec: params.spec,
                     deps: params.deps,
@@ -244,6 +301,9 @@ pub(crate) fn dispatch_core(
             let params: TaskUpdateParams = parse_params(raw_params, false)?;
             let status = TaskStatus::parse(&params.status)?;
             let task = hub.write(|store| {
+                let existing_task = store.task_get(&params.task_id)?;
+                let run = store.run_get(&existing_task.run_id)?;
+                verify_strict_coordinator_caller(store, &run, caller_pane_id)?;
                 store.task_update(UpdateTaskInput {
                     task_id: params.task_id,
                     status,
@@ -259,6 +319,9 @@ pub(crate) fn dispatch_core(
         METHOD_ORCH_MESSAGE_REPLY => {
             let params: MessageReplyParams = parse_params(raw_params, false)?;
             let message = hub.write(|store| {
+                let orig = store.message_get(&params.message_id)?;
+                let run = store.run_get(&orig.run_id)?;
+                verify_strict_coordinator_caller(store, &run, caller_pane_id)?;
                 store.message_reply(ReplyMessageInput {
                     message_id: params.message_id,
                     body: params.body,
@@ -269,6 +332,10 @@ pub(crate) fn dispatch_core(
             Ok((json!({ "message": message }), Some(run_id)))
         }
         METHOD_ORCH_WORKER_DONE => handle_worker_done(hub, raw_params, caller_pane_id),
+        METHOD_ORCH_GATE_CREATE => handle_gate_create(hub, raw_params, caller_pane_id),
+        METHOD_ORCH_GATE_LIST => handle_gate_list(hub, raw_params, caller_pane_id),
+        METHOD_ORCH_GATE_RESOLVE => handle_gate_resolve(hub, raw_params, caller_pane_id),
+        METHOD_ORCH_GATE_WAIT => handle_gate_wait(hub, raw_params),
         other => Err(OrchError::InvalidParams(format!(
             "unsupported orchestration method '{other}'"
         ))),
@@ -306,6 +373,15 @@ fn handle_send(
             },
             None => (SenderRole::Coordinator, None),
         };
+        if sender_role == SenderRole::Coordinator {
+            let run = store.run_get(&run_id)?;
+            verify_strict_coordinator_caller(store, &run, caller_pane_id)?;
+        } else if matches!(msg_type, MessageType::Reply | MessageType::WorkerDone) {
+            return Err(OrchError::WrongTerminal(format!(
+                "worker cannot send '{}' messages via message.send",
+                msg_type.as_str()
+            )));
+        }
         store.message_send(SendMessageInput {
             run_id,
             sender_role,
@@ -381,7 +457,7 @@ fn handle_check(
 
         let run_id = resolve_run_id(store, params.run_id.as_deref(), caller_pane_id)?;
         let run = store.run_get(&run_id)?;
-        verify_coordinator_caller(run.coordinator_pane_id, caller_pane_id, &run.id)?;
+        verify_strict_coordinator_caller(store, &run, caller_pane_id)?;
         Ok((run.id, RecipientRole::Coordinator, None))
     })?;
 
@@ -504,4 +580,109 @@ fn handle_worker_done(
         }),
         Some(run_id),
     ))
+}
+
+fn handle_gate_create(
+    hub: &OrchHub,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+) -> Result<(Value, Option<String>), OrchError> {
+    let params: GateCreateParams = parse_params(raw_params, false)?;
+    let stage = match params.stage.as_deref() {
+        Some(raw) => GateStage::parse(raw)?,
+        None => GateStage::PreDispatch,
+    };
+    let gate = hub.write(|store| {
+        let task = store.task_get(&params.task_id)?;
+        let run = store.run_get(&task.run_id)?;
+        verify_strict_coordinator_caller(store, &run, caller_pane_id)?;
+        store.gate_create(CreateGateInput {
+            run_id: params.run_id,
+            task_id: params.task_id,
+            stage,
+            question: params.question,
+            options: params.options,
+        })
+    })?;
+    let run_id = gate.run_id.clone();
+    Ok((json!({ "gate": gate }), Some(run_id)))
+}
+
+fn handle_gate_list(
+    hub: &OrchHub,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+) -> Result<(Value, Option<String>), OrchError> {
+    let params: GateListParams = parse_params(raw_params, true)?;
+    let status = params.status.as_deref().map(GateStatus::parse).transpose()?;
+    let gates = hub.read(|store| {
+        let run_id = if params.run_id.is_some() {
+            resolve_run_id(store, params.run_id.as_deref(), caller_pane_id)?
+        } else if let Some(ref raw_tid) = params.task_id {
+            store.task_get(raw_tid)?.run_id
+        } else {
+            resolve_default_run_id(store, caller_pane_id)?
+        };
+        store.gate_list(ListGatesInput {
+            run_id,
+            task_id: params.task_id,
+            status,
+        })
+    })?;
+    Ok((json!({ "gates": gates }), None))
+}
+
+fn handle_gate_resolve(
+    hub: &OrchHub,
+    raw_params: Value,
+    caller_pane_id: Option<u32>,
+) -> Result<(Value, Option<String>), OrchError> {
+    let params: GateResolveParams = parse_params(raw_params, false)?;
+    let raw_target = match (params.outcome.as_deref(), params.status.as_deref()) {
+        (Some(o), Some(s)) if o.trim() != s.trim() => {
+            return Err(OrchError::InvalidParams(
+                "conflicting 'outcome' and 'status' parameters".into(),
+            ));
+        }
+        (Some(o), _) => o,
+        (None, Some(s)) => s,
+        (None, None) => "approved",
+    };
+    let status = GateStatus::parse(raw_target)?;
+    if status == GateStatus::Pending {
+        return Err(OrchError::InvalidParams(
+            "gate resolution outcome must be approved, rejected, or cancelled".into(),
+        ));
+    }
+    let resolved = hub.write(|store| {
+        let existing = store.gate_get(&params.gate_id)?;
+        let run = store.run_get(&existing.run_id)?;
+        verify_strict_coordinator_caller(store, &run, caller_pane_id)?;
+        store.gate_resolve(ResolveGateInput {
+            gate_id: existing.id,
+            status,
+            resolution: params.resolution,
+            resolved_by_pane_id: caller_pane_id,
+        })
+    })?;
+    let run_id = resolved.gate.run_id.clone();
+    Ok((
+        json!({
+            "gate": resolved.gate,
+            "task": resolved.task,
+        }),
+        Some(run_id),
+    ))
+}
+
+fn handle_gate_wait(hub: &OrchHub, raw_params: Value) -> Result<(Value, Option<String>), OrchError> {
+    let params: GateWaitParams = parse_params(raw_params, false)?;
+    let result = hub.gate_wait_blocking(
+        &params.gate_id,
+        params.wait.unwrap_or(true),
+        params.timeout_ms.unwrap_or(30_000),
+    )?;
+    let val = serde_json::to_value(result)
+        .map_err(|err| OrchError::Db(format!("serialize gate wait result: {err}")))?;
+    Ok((val, None))
 }

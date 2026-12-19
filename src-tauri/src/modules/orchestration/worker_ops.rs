@@ -10,8 +10,9 @@ use terax_control_protocol::{
     METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START, METHOD_ORCH_WORKER_STOP,
 };
 use terax_orchestration::{
-    CreateDispatchInput, CreateTaskInput, Dispatch, DispatchStatus, MAX_TITLE_BYTES, OrchError,
-    OrchHub, RegisterWorkerInput, Task, TerminalState, Worker,
+    CreateDispatchInput, CreateTaskInput, Dispatch, DispatchStatus, GateStage, GateStatus,
+    ListGatesInput, MAX_TITLE_BYTES, OrchError, OrchHub, RegisterWorkerInput, Task, TerminalState,
+    Worker,
 };
 use terax_state::agents::reducer::AgentState;
 
@@ -26,7 +27,7 @@ use crate::modules::pty::PtyState;
 use crate::modules::workspace::{WorkspaceEnv, WorkspaceRegistry};
 use crate::modules::workspace_state;
 
-use super::handlers::{parse_params, resolve_run_id};
+use super::handlers::{parse_params, resolve_run_id, verify_strict_coordinator_caller};
 use super::launcher::{
     agent_state_label, build_launch_plan, classify_liveness, resolve_agent_binary,
     validate_custom_command,
@@ -518,8 +519,8 @@ pub(crate) fn dispatch_worker(
         METHOD_ORCH_WORKER_LIST => handle_worker_list(hub, host, raw_params, caller_pane_id),
         METHOD_ORCH_WORKER_SHOW => handle_worker_show(hub, host, raw_params),
         METHOD_ORCH_WORKER_READ => handle_worker_read(hub, host, raw_params),
-        METHOD_ORCH_WORKER_STOP => handle_worker_stop(hub, host, raw_params),
-        METHOD_ORCH_WORKER_RELEASE => handle_worker_release(hub, host, raw_params),
+        METHOD_ORCH_WORKER_STOP => handle_worker_stop(hub, host, raw_params, caller_pane_id),
+        METHOD_ORCH_WORKER_RELEASE => handle_worker_release(hub, host, raw_params, caller_pane_id),
         other => Err(OrchError::InvalidParams(format!(
             "unsupported worker method '{other}'"
         ))),
@@ -569,7 +570,7 @@ fn handle_worker_start(
         .unwrap_or(DEFAULT_WAIT_READY_MS)
         .min(MAX_WAIT_READY_MS);
 
-    let (task, dispatch): (Task, Dispatch) = hub.write(|store| {
+    let (task, dispatch, approved_pre_gates): (Task, Dispatch, Vec<(String, String)>) = hub.write(|store| {
         let run_id = resolve_run_id(store, params.run_id.as_deref(), caller_pane_id)?;
         let parent_dispatch_id = match caller_pane_id {
             Some(pane) => match store.worker_active_for_pane(pane)? {
@@ -578,6 +579,14 @@ fn handle_worker_start(
             },
             None => None,
         };
+        if parent_dispatch_id.is_none() {
+            let run = store.run_get(&run_id)?;
+            verify_strict_coordinator_caller(store, &run, caller_pane_id)?;
+        } else if params.task_id.is_some() {
+            return Err(OrchError::WrongTerminal(
+                "active worker terminals cannot dispatch existing tasks with 'taskId'; pass 'spec' for child tasks".into(),
+            ));
+        }
 
         let task = match (&params.spec, &params.task_id) {
             (Some(spec), None) => {
@@ -606,7 +615,17 @@ fn handle_worker_start(
             task_id: task.id.clone(),
             parent_dispatch_id,
         })?;
-        Ok((task, dispatch))
+        let approved_pre_gates = store
+            .gate_list(ListGatesInput {
+                run_id: dispatch.run_id.clone(),
+                task_id: Some(task.id.clone()),
+                status: Some(GateStatus::Approved),
+            })?
+            .into_iter()
+            .filter(|g| g.stage == GateStage::PreDispatch)
+            .map(|g| (g.question, g.resolution.unwrap_or_default()))
+            .collect();
+        Ok((task, dispatch, approved_pre_gates))
     })?;
 
     let mut residual = ResidualTracker {
@@ -692,6 +711,7 @@ fn handle_worker_start(
         parent_pane_id: caller_pane_id,
         task_title: &task.title,
         task_spec: &task.spec,
+        decision_gates: &approved_pre_gates,
     };
     let launch_plan = match build_launch_plan(
         params.agent.as_deref(),
@@ -885,10 +905,23 @@ fn handle_worker_read(
     ))
 }
 
+fn verify_worker_supervisor_caller(
+    store: &terax_orchestration::Store,
+    worker: &Worker,
+    caller_pane_id: Option<u32>,
+) -> Result<(), OrchError> {
+    if caller_pane_id.is_some() && caller_pane_id == worker.parent_pane_id {
+        return Ok(());
+    }
+    let run = store.run_get(&worker.run_id)?;
+    verify_strict_coordinator_caller(store, &run, caller_pane_id)
+}
+
 fn handle_worker_stop(
     hub: &OrchHub,
     host: &dyn WorkerHost,
     raw_params: Value,
+    caller_pane_id: Option<u32>,
 ) -> Result<(Value, Option<String>), OrchError> {
     let params: WorkerStopParams = parse_params(raw_params, false)?;
     let reason = params
@@ -898,22 +931,17 @@ fn handle_worker_stop(
         .filter(|s| !s.is_empty())
         .map_or_else(|| "stopped by coordinator".to_owned(), str::to_owned);
 
-    let (worker, existing_dispatch) = hub.read(|store| {
-        let worker = store.worker_get_by_dispatch(&params.dispatch_id)?;
-        let dispatch = store.dispatch_get(&worker.dispatch_id)?;
-        Ok((worker, dispatch))
-    })?;
-    if existing_dispatch.status != DispatchStatus::Active {
-        return Err(OrchError::AlreadySettled(format!(
-            "dispatch '{}' already settled with status '{}'",
-            existing_dispatch.id,
-            existing_dispatch.status.as_str()
-        )));
-    }
-
-    host.stop_pane(worker.pane_id)?;
-
     let (worker, dispatch, task) = hub.write(|store| {
+        let worker = store.worker_get_by_dispatch(&params.dispatch_id)?;
+        verify_worker_supervisor_caller(store, &worker, caller_pane_id)?;
+        let existing_dispatch = store.dispatch_get(&worker.dispatch_id)?;
+        if existing_dispatch.status != DispatchStatus::Active {
+            return Err(OrchError::AlreadySettled(format!(
+                "dispatch '{}' already settled with status '{}'",
+                existing_dispatch.id,
+                existing_dispatch.status.as_str()
+            )));
+        }
         let (dispatch, task) = store.dispatch_settle(
             &existing_dispatch.id,
             DispatchStatus::Stopped,
@@ -924,6 +952,8 @@ fn handle_worker_stop(
         let worker = store.worker_mark_stopped(&existing_dispatch.id)?;
         Ok((worker, dispatch, task))
     })?;
+
+    host.stop_pane(worker.pane_id)?;
     let run_id = worker.run_id.clone();
     Ok((
         json!({
@@ -939,9 +969,14 @@ fn handle_worker_release(
     hub: &OrchHub,
     host: &dyn WorkerHost,
     raw_params: Value,
+    caller_pane_id: Option<u32>,
 ) -> Result<(Value, Option<String>), OrchError> {
     let params: WorkerDispatchParams = parse_params(raw_params, false)?;
-    let worker = hub.write(|store| store.worker_mark_released(&params.dispatch_id))?;
+    let worker = hub.write(|store| {
+        let existing = store.worker_get_by_dispatch(&params.dispatch_id)?;
+        verify_worker_supervisor_caller(store, &existing, caller_pane_id)?;
+        store.worker_mark_released(&params.dispatch_id)
+    })?;
     host.close_pane_force(worker.pane_id)?;
     let run_id = worker.run_id.clone();
     let closed_pane_id = worker.pane_id;

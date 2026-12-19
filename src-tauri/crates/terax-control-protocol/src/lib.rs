@@ -59,6 +59,10 @@ pub const METHOD_ORCH_WORKER_SHOW: &str = "orch.worker.show";
 pub const METHOD_ORCH_WORKER_READ: &str = "orch.worker.read";
 pub const METHOD_ORCH_WORKER_STOP: &str = "orch.worker.stop";
 pub const METHOD_ORCH_WORKER_RELEASE: &str = "orch.worker.release";
+pub const METHOD_ORCH_GATE_CREATE: &str = "orch.gate.create";
+pub const METHOD_ORCH_GATE_LIST: &str = "orch.gate.list";
+pub const METHOD_ORCH_GATE_RESOLVE: &str = "orch.gate.resolve";
+pub const METHOD_ORCH_GATE_WAIT: &str = "orch.gate.wait";
 pub const SERVER_RESPONSE_ID: &str = "server";
 pub const METHODS: &[&str] = &[
     METHOD_PING,
@@ -112,6 +116,10 @@ pub const METHODS: &[&str] = &[
     METHOD_ORCH_WORKER_READ,
     METHOD_ORCH_WORKER_STOP,
     METHOD_ORCH_WORKER_RELEASE,
+    METHOD_ORCH_GATE_CREATE,
+    METHOD_ORCH_GATE_LIST,
+    METHOD_ORCH_GATE_RESOLVE,
+    METHOD_ORCH_GATE_WAIT,
 ];
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -333,6 +341,10 @@ mod tests {
                 "orch.worker.read",
                 "orch.worker.stop",
                 "orch.worker.release",
+                "orch.gate.create",
+                "orch.gate.list",
+                "orch.gate.resolve",
+                "orch.gate.wait",
             ]
         );
         let unique: std::collections::HashSet<&str> = METHODS.iter().copied().collect();

@@ -14,6 +14,7 @@ pub struct PreambleContext<'a> {
     pub parent_pane_id: Option<u32>,
     pub task_title: &'a str,
     pub task_spec: &'a str,
+    pub decision_gates: &'a [(String, String)],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,10 +45,39 @@ pub fn posix_single_quote(raw: &str) -> String {
     out
 }
 
-fn format_preamble_body(ctx: &PreambleContext<'_>, spec_section: &str) -> String {
+fn format_gates_section(gates: &[(String, String)]) -> String {
+    if gates.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Decision Gates:\n");
+    for (question, resolution) in gates {
+        let q = question
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\n  ");
+        let r = resolution
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\n  ");
+        out.push_str(&format!("- {q} => {r}\n"));
+    }
+    out.push('\n');
+    out
+}
+
+fn format_preamble_body(
+    ctx: &PreambleContext<'_>,
+    spec_section: &str,
+    include_gates: bool,
+) -> String {
     let parent_label = ctx
         .parent_pane_id
         .map_or_else(|| "none".to_owned(), |id| id.to_string());
+    let gates_block = if include_gates {
+        format_gates_section(ctx.decision_gates)
+    } else {
+        String::new()
+    };
     format!(
         "[TERUX ORCHESTRATION WORKER PREAMBLE]\n\
 You are a dispatched worker inside Terux. Authority belongs solely to this assignment:\n\
@@ -69,7 +99,7 @@ Rules:\n\
    (Include --files-modified a,b when files changed.)\n\
 5. Workers launch with full permissions enabled by default. Still, if any terux command fails with runtime_access_denied (Operation not permitted) inside a manually sandboxed shell or --command override, re-run requesting escalated permissions (for example sandbox_permissions=[\"require_escalated\"] in Codex) and do not treat Terux as down.\n\
 \n\
-Task Title: {}\n\
+{gates_block}Task Title: {}\n\
 Task Spec:\n\
 {spec_section}",
         ctx.run_id, ctx.task_id, ctx.dispatch_id, ctx.task_id, ctx.dispatch_id, ctx.task_title
@@ -80,8 +110,8 @@ pub fn render_preamble(
     ctx: &PreambleContext<'_>,
     prompts_dir: Option<&Path>,
 ) -> Result<RenderedPreamble, OrchError> {
-    let full = format_preamble_body(ctx, ctx.task_spec);
-    if full.len() <= MAX_INLINE_PREAMBLE_BYTES {
+    let full = format_preamble_body(ctx, ctx.task_spec, true);
+    if posix_single_quote(&full).len() <= MAX_INLINE_PREAMBLE_BYTES {
         return Ok(RenderedPreamble {
             inline_prompt: full,
             prompt_file: None,
@@ -106,9 +136,18 @@ pub fn render_preamble(
         "Task spec exceeds inline limit; read the complete instructions and spec from {} before acting.",
         path.display()
     );
-    let compact = format_preamble_body(ctx, &pointer);
+    let compact = format_preamble_body(ctx, &pointer, true);
+    let inline_prompt = if posix_single_quote(&compact).len() <= MAX_INLINE_PREAMBLE_BYTES {
+        compact
+    } else {
+        let pointer_with_gates = format!(
+            "Task spec and decision gates exceed inline limit; read the complete instructions, approved decision gates, and spec from {} before acting.",
+            path.display()
+        );
+        format_preamble_body(ctx, &pointer_with_gates, false)
+    };
     Ok(RenderedPreamble {
-        inline_prompt: compact,
+        inline_prompt,
         prompt_file: Some(path),
     })
 }

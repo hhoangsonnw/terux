@@ -1401,6 +1401,209 @@ fn orch_parses_messaging_and_completion_subcommands() {
 }
 
 #[test]
+fn orch_parses_gate_subcommands_and_options() {
+    use terax_control_protocol::{
+        METHOD_ORCH_GATE_CREATE, METHOD_ORCH_GATE_LIST, METHOD_ORCH_GATE_RESOLVE,
+        METHOD_ORCH_GATE_WAIT,
+    };
+
+    let create_csv = parse_args(args(&[
+        "orch",
+        "gate-create",
+        "--run",
+        "run_1",
+        "--task",
+        "task_1",
+        "--question",
+        "Select mode",
+        "--options",
+        " strict , compat ",
+        "--options",
+        "canary",
+    ]))
+    .expect("gate-create csv");
+    assert_eq!(
+        create_csv.action,
+        Action::Request {
+            method: METHOD_ORCH_GATE_CREATE,
+            params: json!({
+                "runId": "run_1",
+                "taskId": "task_1",
+                "stage": "pre_dispatch",
+                "question": "Select mode",
+                "options": ["strict", "compat", "canary"],
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let create_json = parse_args(args(&[
+        "orch",
+        "gate-create",
+        "--task",
+        "task_1",
+        "--stage",
+        "post_completion",
+        "--question",
+        "Deploy?",
+        "--options",
+        r#"["ship", "hold"]"#,
+    ]))
+    .expect("gate-create json");
+    assert_eq!(
+        create_json.action,
+        Action::Request {
+            method: METHOD_ORCH_GATE_CREATE,
+            params: json!({
+                "runId": Value::Null,
+                "taskId": "task_1",
+                "stage": "post_completion",
+                "question": "Deploy?",
+                "options": ["ship", "hold"],
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let create_empty_json = parse_args(args(&[
+        "orch",
+        "gate-create",
+        "--task",
+        "task_1",
+        "--question",
+        "Free-form?",
+        "--options",
+        "[]",
+    ]))
+    .expect("gate-create empty json array");
+    assert_eq!(
+        create_empty_json.action,
+        Action::Request {
+            method: METHOD_ORCH_GATE_CREATE,
+            params: json!({
+                "runId": Value::Null,
+                "taskId": "task_1",
+                "stage": "pre_dispatch",
+                "question": "Free-form?",
+                "options": [],
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let list = parse_args(args(&[
+        "orch",
+        "gate-list",
+        "--run",
+        "run_1",
+        "--task",
+        "task_1",
+        "--status",
+        "pending",
+    ]))
+    .expect("gate-list");
+    assert_eq!(
+        list.action,
+        Action::Request {
+            method: METHOD_ORCH_GATE_LIST,
+            params: json!({
+                "runId": "run_1",
+                "taskId": "task_1",
+                "status": "pending",
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let resolve_default = parse_args(args(&[
+        "orch",
+        "gate-resolve",
+        "--gate",
+        "gate_1",
+        "--resolution",
+        "strict",
+    ]))
+    .expect("gate-resolve default");
+    assert_eq!(
+        resolve_default.action,
+        Action::Request {
+            method: METHOD_ORCH_GATE_RESOLVE,
+            params: json!({
+                "gateId": "gate_1",
+                "outcome": "approved",
+                "resolution": "strict",
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let resolve_status_alias = parse_args(args(&[
+        "orch",
+        "gate-resolve",
+        "--gate",
+        "gate_1",
+        "--status",
+        "cancelled",
+        "--resolution",
+        "waived",
+    ]))
+    .expect("gate-resolve status alias");
+    assert_eq!(
+        resolve_status_alias.action,
+        Action::Request {
+            method: METHOD_ORCH_GATE_RESOLVE,
+            params: json!({
+                "gateId": "gate_1",
+                "outcome": "cancelled",
+                "resolution": "waived",
+            }),
+            timeout_ms: None,
+        }
+    );
+
+    let wait_default = parse_args(args(&["orch", "gate-wait", "--gate", "gate_1"]))
+        .expect("gate-wait default");
+    assert_eq!(
+        wait_default.action,
+        Action::OrchWait(orch::OrchWaitAction::GateWait {
+            gate_id: "gate_1".into(),
+            total_timeout_ms: 30_000,
+        })
+    );
+
+    let wait_custom = parse_args(args(&[
+        "orch",
+        "gate-wait",
+        "--gate",
+        "gate_1",
+        "--timeout-ms",
+        "600000",
+    ]))
+    .expect("gate-wait custom");
+    assert_eq!(
+        wait_custom.action,
+        Action::OrchWait(orch::OrchWaitAction::GateWait {
+            gate_id: "gate_1".into(),
+            total_timeout_ms: 600_000,
+        })
+    );
+
+    let nowait = parse_args(args(&["orch", "gate-wait", "--gate", "gate_1", "--no-wait"]))
+        .expect("gate-wait --no-wait");
+    assert_eq!(
+        nowait.action,
+        Action::Request {
+            method: METHOD_ORCH_GATE_WAIT,
+            params: json!({
+                "gateId": "gate_1",
+                "wait": false,
+            }),
+            timeout_ms: None,
+        }
+    );
+}
+
+#[test]
 fn orch_rejects_invalid_combinations_and_bounds() {
     let cases: Vec<(&[&str], &str)> = vec![
         (&["orch", "nope"], "unsupported_command"),
@@ -1492,6 +1695,116 @@ fn orch_rejects_invalid_combinations_and_bounds() {
         ),
         (&["orch", "worker-read", "--dispatch", "d1", "--lines", "0"], "usage"),
         (&["orch", "worker-read", "--dispatch", "d1", "--lines", "2001"], "usage"),
+        (&["orch", "gate-create", "--task", "t1"], "usage"),
+        (&["orch", "gate-create", "--question", "Q?"], "usage"),
+        (
+            &[
+                "orch",
+                "gate-create",
+                "--task",
+                "t1",
+                "--question",
+                "Q?",
+                "--stage",
+                "mid",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "orch",
+                "gate-create",
+                "--task",
+                "t1",
+                "--question",
+                "Q?",
+                "--options",
+                " , ",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "orch",
+                "gate-create",
+                "--task",
+                "t1",
+                "--question",
+                "Q?",
+                "--options",
+                "[bad",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "orch",
+                "gate-create",
+                "--task",
+                "t1",
+                "--question",
+                "Q?",
+                "--options",
+                r#"["ok", ""]"#,
+            ],
+            "usage",
+        ),
+        (&["orch", "gate-list", "--status", "bogus"], "usage"),
+        (&["orch", "gate-resolve", "--gate", "g1"], "usage"),
+        (&["orch", "gate-resolve", "--resolution", "yes"], "usage"),
+        (
+            &[
+                "orch",
+                "gate-resolve",
+                "--gate",
+                "g1",
+                "--outcome",
+                "pending",
+                "--resolution",
+                "no",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "orch",
+                "gate-resolve",
+                "--gate",
+                "g1",
+                "--outcome",
+                "approved",
+                "--status",
+                "rejected",
+                "--resolution",
+                "conflict",
+            ],
+            "usage",
+        ),
+        (&["orch", "gate-wait"], "usage"),
+        (&["orch", "gate-wait", "--gate", "g1", "--timeout-ms", "0"], "usage"),
+        (
+            &[
+                "orch",
+                "gate-wait",
+                "--gate",
+                "g1",
+                "--timeout-ms",
+                "3600001",
+            ],
+            "usage",
+        ),
+        (
+            &[
+                "orch",
+                "gate-wait",
+                "--gate",
+                "g1",
+                "--no-wait",
+                "--timeout-ms",
+                "1000",
+            ],
+            "usage",
+        ),
     ];
 
     for (argv, expected_code) in cases {
@@ -1733,6 +2046,109 @@ fn orch_wait_stops_at_total_timeout_and_propagates_server_errors() {
 }
 
 #[test]
+fn orch_gate_wait_slices_and_aborts_on_server_error() {
+    use terax_control_protocol::METHOD_ORCH_GATE_WAIT;
+
+    let (addr, server) = spawn_mock_orch_server(vec![
+        Box::new(|req| {
+            assert_eq!(req.method, METHOD_ORCH_GATE_WAIT);
+            assert_eq!(req.params["gateId"], "gate_1");
+            assert_eq!(req.params["wait"], true);
+            assert_eq!(req.params["timeoutMs"], 25);
+            ControlResponse::success(
+                req.id,
+                json!({
+                    "gate": { "id": "gate_1", "status": "pending", "stage": "pre_dispatch" },
+                    "timedOut": true
+                }),
+            )
+        }),
+        Box::new(|req| {
+            assert_eq!(req.method, METHOD_ORCH_GATE_WAIT);
+            assert_eq!(req.params["gateId"], "gate_1");
+            assert_eq!(req.params["wait"], true);
+            ControlResponse::success(
+                req.id,
+                json!({
+                    "gate": {
+                        "id": "gate_1",
+                        "status": "approved",
+                        "stage": "pre_dispatch",
+                        "resolution": "strict"
+                    },
+                    "timedOut": false
+                }),
+            )
+        }),
+    ]);
+
+    let descriptor = mock_descriptor(addr);
+    let action = orch::OrchWaitAction::GateWait {
+        gate_id: "gate_1".into(),
+        total_timeout_ms: 50,
+    };
+    let (_id, method, result) =
+        orch::run_orch_wait(&action, &descriptor, Some(5), 25).expect("sliced gate-wait succeeds");
+    assert_eq!(server.join().unwrap().len(), 2);
+    assert_eq!(method, METHOD_ORCH_GATE_WAIT);
+    assert_eq!(result["gate"]["status"], "approved");
+    assert_eq!(result["gate"]["resolution"], "strict");
+    assert_eq!(result["timedOut"], false);
+
+    let (addr_err, server_err) = spawn_mock_orch_server(vec![Box::new(|req| {
+        ControlResponse::failure(req.id, "run_closed", "run closed while gate pending")
+    })]);
+    let descriptor_err = mock_descriptor(addr_err);
+    let err = orch::run_orch_wait(&action, &descriptor_err, Some(5), 25)
+        .expect_err("run_closed aborts gate-wait immediately");
+    assert_eq!(server_err.join().unwrap().len(), 1);
+    assert_eq!(err.code, "run_closed");
+    assert_eq!(err.exit, EXIT_REQUEST);
+
+    // Multi-slice budget exhaustion returns Ok with timedOut=true and status="pending".
+    let (addr_to, server_to) = spawn_mock_orch_server(vec![
+        Box::new(|req| {
+            ControlResponse::success(
+                req.id,
+                json!({ "gate": { "id": "gate_1", "status": "pending", "stage": "pre_dispatch" }, "timedOut": true }),
+            )
+        }),
+        Box::new(|req| {
+            ControlResponse::success(
+                req.id,
+                json!({ "gate": { "id": "gate_1", "status": "pending", "stage": "pre_dispatch" }, "timedOut": true }),
+            )
+        }),
+    ]);
+    let descriptor_to = mock_descriptor(addr_to);
+    let (_id, _method, timed_res) =
+        orch::run_orch_wait(&action, &descriptor_to, Some(5), 25).expect("timeout returns Ok");
+    assert_eq!(server_to.join().unwrap().len(), 2);
+    assert_eq!(timed_res["timedOut"], true);
+    assert_eq!(timed_res["gate"]["status"], "pending");
+
+    // Rejected and Cancelled gate statuses also terminate wait immediately.
+    for term_status in ["rejected", "cancelled"] {
+        let st = term_status.to_owned();
+        let (addr_term, server_term) = spawn_mock_orch_server(vec![Box::new(move |req| {
+            ControlResponse::success(
+                req.id,
+                json!({
+                    "gate": { "id": "gate_1", "status": st, "stage": "post_completion", "resolution": "done" },
+                    "timedOut": false
+                }),
+            )
+        })]);
+        let desc_term = mock_descriptor(addr_term);
+        let (_id, _method, term_res) =
+            orch::run_orch_wait(&action, &desc_term, Some(5), 25).expect("terminal gate resolves");
+        assert_eq!(server_term.join().unwrap().len(), 1);
+        assert_eq!(term_res["gate"]["status"], term_status);
+        assert_eq!(term_res["timedOut"], false);
+    }
+}
+
+#[test]
 fn orch_help_and_human_output_formatters_work() {
     use terax_control_protocol::*;
 
@@ -1740,9 +2156,23 @@ fn orch_help_and_human_output_formatters_work() {
         &["orch", "--help"][..],
         &["orchestration", "-h"][..],
         &["orch", "worker-start", "--help"][..],
+        &["orch", "gate-create", "--help"][..],
     ] {
         let cfg = parse_args(args(argv)).expect("parse help");
         assert_eq!(cfg.action, Action::Help);
+    }
+
+    let rendered_help = format_help("terux");
+    for usage in [
+        "terux orch gate-create",
+        "terux orch gate-list",
+        "terux orch gate-resolve",
+        "terux orch gate-wait",
+    ] {
+        assert!(
+            rendered_help.contains(usage),
+            "format_help must include {usage}"
+        );
     }
 
     let orch_methods = [
@@ -1764,6 +2194,10 @@ fn orch_help_and_human_output_formatters_work() {
         METHOD_ORCH_MESSAGE_ASK,
         METHOD_ORCH_MESSAGE_REPLY,
         METHOD_ORCH_WORKER_DONE,
+        METHOD_ORCH_GATE_CREATE,
+        METHOD_ORCH_GATE_LIST,
+        METHOD_ORCH_GATE_RESOLVE,
+        METHOD_ORCH_GATE_WAIT,
     ];
     for method in orch_methods {
         assert!(
@@ -1771,7 +2205,167 @@ fn orch_help_and_human_output_formatters_work() {
             "expected formatter coverage for {method}"
         );
     }
-    assert!(!orch::print_orch_result(METHOD_PING, &json!({})));
+    let run_show_out = orch::format_orch_result(
+        METHOD_ORCH_RUN_SHOW,
+        &json!({
+            "run": { "id": "run_1", "status": "open", "objective": "Ship" },
+            "tasks": [{ "id": "task_1", "status": "gate_pending", "title": "Build" }],
+            "dispatches": [],
+            "workers": [],
+            "gates": [{
+                "id": "gate_1",
+                "status": "pending",
+                "stage": "pre_dispatch",
+                "taskId": "task_1",
+                "question": "Mode?"
+            }]
+        }),
+    )
+    .expect("run show rendered");
+    assert!(run_show_out.contains("gates=1"));
+    assert!(run_show_out.contains("gate gate_1  [pending]  stage=pre_dispatch  task=task_1  \"Mode?\""));
+
+    let gate_create_out = orch::format_orch_result(
+        METHOD_ORCH_GATE_CREATE,
+        &json!({
+            "gate": {
+                "id": "gate_1",
+                "status": "pending",
+                "stage": "pre_dispatch",
+                "taskId": "task_1",
+                "question": "Mode?"
+            }
+        }),
+    )
+    .expect("gate create rendered");
+    assert_eq!(
+        gate_create_out,
+        "Created gate gate_1 [pending]  stage=pre_dispatch  task=task_1  \"Mode?\"\n"
+    );
+
+    assert_eq!(
+        orch::format_orch_result(METHOD_ORCH_GATE_LIST, &json!({ "gates": [] })).as_deref(),
+        Some("No gates\n")
+    );
+    let gate_list_out = orch::format_orch_result(
+        METHOD_ORCH_GATE_LIST,
+        &json!({
+            "gates": [{
+                "id": "gate_1",
+                "status": "approved",
+                "stage": "pre_dispatch",
+                "taskId": "task_1",
+                "question": "Mode?"
+            }]
+        }),
+    )
+    .expect("gate list rendered");
+    assert_eq!(
+        gate_list_out,
+        "gate_1  [approved]  stage=pre_dispatch  task=task_1  \"Mode?\"\n"
+    );
+
+    let gate_resolve_out = orch::format_orch_result(
+        METHOD_ORCH_GATE_RESOLVE,
+        &json!({
+            "gate": { "id": "gate_1", "status": "approved", "resolution": "fast" },
+            "task": { "id": "task_1", "status": "ready" }
+        }),
+    )
+    .expect("gate resolve rendered");
+    assert_eq!(
+        gate_resolve_out,
+        "Resolved gate gate_1 -> [approved]  task=task_1 [ready]  resolution=\"fast\"\n"
+    );
+
+    let gate_wait_timeout = orch::format_orch_result(
+        METHOD_ORCH_GATE_WAIT,
+        &json!({
+            "gate": { "id": "gate_1", "status": "pending", "stage": "pre_dispatch" },
+            "timedOut": true
+        }),
+    )
+    .expect("gate wait timed out rendered");
+    assert!(gate_wait_timeout.contains("(timed out)"));
+    let gate_wait_done = orch::format_orch_result(
+        METHOD_ORCH_GATE_WAIT,
+        &json!({
+            "gate": { "id": "gate_1", "status": "approved", "stage": "pre_dispatch", "resolution": "fast" },
+            "timedOut": false
+        }),
+    )
+    .expect("gate wait done rendered");
+    assert!(!gate_wait_done.contains("(timed out)"));
+    assert!(gate_wait_done.contains("Gate gate_1 [approved]"));
+    assert_eq!(orch::format_orch_result(METHOD_PING, &json!({})), None);
+
+    for cmd in ["gate-create", "gate-list", "gate-resolve", "gate-wait"] {
+        assert!(
+            crate::skill::SKILL_CONTENT.contains(cmd),
+            "SKILL.md must document {cmd}"
+        );
+    }
+    assert!(!crate::skill::SKILL_CONTENT.contains('\u{2014}'));
+    assert!(!crate::skill::SKILL_CONTENT.to_ascii_lowercase().contains("orca"));
+}
+
+#[test]
+fn load_endpoint_from_suppresses_pane_id_on_descriptor_fallback() {
+    let descriptor_file = tempfile::NamedTempFile::new().expect("temp descriptor");
+    let token_a = "a".repeat(64);
+    let token_b = "b".repeat(64);
+    let descriptor_json = json!({
+        "protocol": PROTOCOL_VERSION,
+        "address": "127.0.0.1:45556",
+        "token": token_b,
+        "pid": std::process::id(),
+        "app_version": "test"
+    });
+    std::fs::write(
+        descriptor_file.path(),
+        serde_json::to_vec(&descriptor_json).expect("serialize descriptor"),
+    )
+    .expect("write descriptor");
+
+    let (env_desc, env_caller) = load_endpoint_from(
+        Some("127.0.0.1:45555".into()),
+        Some(token_a.clone()),
+        Some("42".into()),
+        Some(descriptor_file.path()),
+    )
+    .expect("env endpoint");
+    assert_eq!(env_desc.address, "127.0.0.1:45555");
+    assert_eq!(env_caller, Some(42));
+
+    let (fallback_desc, fallback_caller) = load_endpoint_from(
+        None,
+        None,
+        Some("42".into()),
+        Some(descriptor_file.path()),
+    )
+    .expect("fallback endpoint");
+    assert_eq!(fallback_desc.address, "127.0.0.1:45556");
+    assert_eq!(fallback_caller, None);
+
+    let err_addr_only = load_endpoint_from(
+        Some("127.0.0.1:45555".into()),
+        None,
+        Some("42".into()),
+        Some(descriptor_file.path()),
+    )
+    .err()
+    .expect("partial env addr must fail");
+    assert_eq!(err_addr_only.code, "invalid_environment");
+
+    let err_token_only = load_endpoint_from(
+        None,
+        Some(token_a),
+        Some("42".into()),
+        Some(descriptor_file.path()),
+    )
+    .err()
+    .expect("partial env token must fail");
+    assert_eq!(err_token_only.code, "invalid_environment");
 }
 
 #[test]

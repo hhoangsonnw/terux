@@ -3,10 +3,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use terax_control_protocol::{
-    CallerContext, ControlDescriptor, ControlRequest, MAX_TIMEOUT_MS, METHOD_ORCH_MESSAGE_ASK,
-    METHOD_ORCH_MESSAGE_CHECK, METHOD_ORCH_MESSAGE_REPLY, METHOD_ORCH_MESSAGE_SEND,
-    METHOD_ORCH_RUN_CLOSE, METHOD_ORCH_RUN_CREATE, METHOD_ORCH_RUN_LIST, METHOD_ORCH_RUN_SHOW,
-    METHOD_ORCH_TASK_CREATE, METHOD_ORCH_TASK_LIST, METHOD_ORCH_TASK_UPDATE,
+    CallerContext, ControlDescriptor, ControlRequest, MAX_TIMEOUT_MS, METHOD_ORCH_GATE_CREATE,
+    METHOD_ORCH_GATE_LIST, METHOD_ORCH_GATE_RESOLVE, METHOD_ORCH_GATE_WAIT,
+    METHOD_ORCH_MESSAGE_ASK, METHOD_ORCH_MESSAGE_CHECK, METHOD_ORCH_MESSAGE_REPLY,
+    METHOD_ORCH_MESSAGE_SEND, METHOD_ORCH_RUN_CLOSE, METHOD_ORCH_RUN_CREATE, METHOD_ORCH_RUN_LIST,
+    METHOD_ORCH_RUN_SHOW, METHOD_ORCH_TASK_CREATE, METHOD_ORCH_TASK_LIST, METHOD_ORCH_TASK_UPDATE,
     METHOD_ORCH_WORKER_DONE, METHOD_ORCH_WORKER_LIST, METHOD_ORCH_WORKER_READ,
     METHOD_ORCH_WORKER_RELEASE, METHOD_ORCH_WORKER_SHOW, METHOD_ORCH_WORKER_START,
     METHOD_ORCH_WORKER_STOP, PROTOCOL_VERSION,
@@ -41,6 +42,10 @@ pub(crate) enum OrchWaitAction {
         resume_message_id: Option<String>,
         total_timeout_ms: u64,
     },
+    GateWait {
+        gate_id: String,
+        total_timeout_ms: u64,
+    },
 }
 
 pub(crate) fn parse_orch(mut args: Vec<OsString>) -> Result<Action, CliError> {
@@ -66,10 +71,14 @@ pub(crate) fn parse_orch(mut args: Vec<OsString>) -> Result<Action, CliError> {
         "ask" => parse_ask(args),
         "reply" => parse_reply(args),
         "worker-done" => parse_worker_done(args),
+        "gate-create" => parse_gate_create(args),
+        "gate-list" => parse_gate_list(args),
+        "gate-resolve" => parse_gate_resolve(args),
+        "gate-wait" => parse_gate_wait(args),
         other => Err(CliError::new(
             "unsupported_command",
             format!(
-                "unsupported orchestration subcommand '{other}'; expected: run-create, run-list, run-show, run-close, task-create, task-list, task-update, worker-start, worker-list, worker-show, worker-read, worker-stop, worker-release, send, check, ask, reply, worker-done"
+                "unsupported orchestration subcommand '{other}'; expected: run-create, run-list, run-show, run-close, task-create, task-list, task-update, worker-start, worker-list, worker-show, worker-read, worker-stop, worker-release, send, check, ask, reply, worker-done, gate-create, gate-list, gate-resolve, gate-wait"
             ),
             EXIT_USAGE,
         )),
@@ -151,6 +160,63 @@ fn validate_outcome(raw: &str) -> Result<(), CliError> {
             "invalid outcome '{other}'; expected 'succeeded' or 'failed'"
         ))),
     }
+}
+
+fn validate_gate_stage(raw: &str) -> Result<(), CliError> {
+    match raw.trim() {
+        "pre_dispatch" | "post_completion" => Ok(()),
+        other => Err(usage_error(format!(
+            "invalid gate stage '{other}'; expected 'pre_dispatch' or 'post_completion'"
+        ))),
+    }
+}
+
+fn validate_gate_status(raw: &str) -> Result<(), CliError> {
+    match raw.trim() {
+        "pending" | "approved" | "rejected" | "cancelled" => Ok(()),
+        other => Err(usage_error(format!(
+            "invalid gate status '{other}'; expected pending, approved, rejected, or cancelled"
+        ))),
+    }
+}
+
+fn validate_gate_outcome(raw: &str) -> Result<(), CliError> {
+    match raw.trim() {
+        "approved" | "rejected" | "cancelled" => Ok(()),
+        other => Err(usage_error(format!(
+            "invalid gate outcome '{other}'; expected approved, rejected, or cancelled"
+        ))),
+    }
+}
+
+fn parse_gate_options(raw: &str, out: &mut Vec<String>) -> Result<(), CliError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let items: Vec<String> = serde_json::from_str(trimmed).map_err(|_| {
+            usage_error(
+                "invalid JSON array for --options; expected JSON string array or comma-separated values",
+            )
+        })?;
+        for item in items {
+            let opt = item.trim();
+            if opt.is_empty() {
+                return Err(usage_error("--options items must not be empty"));
+            }
+            out.push(opt.to_owned());
+        }
+        return Ok(());
+    }
+    let parsed: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if parsed.is_empty() {
+        return Err(usage_error("--options requires at least one non-empty option"));
+    }
+    out.extend(parsed);
+    Ok(())
 }
 
 fn parse_worktree_mode(raw: &str) -> Result<bool, CliError> {
@@ -810,6 +876,174 @@ fn parse_worker_done(args: Vec<OsString>) -> Result<Action, CliError> {
     })
 }
 
+fn parse_gate_create(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut run_id: Option<String> = None;
+    let mut task_id: Option<String> = None;
+    let mut stage: Option<String> = None;
+    let mut question: Option<String> = None;
+    let mut options: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--run") => run_id = Some(take_flag_value(&args, &mut i, "--run")?),
+            Some("--task") => task_id = Some(take_flag_value(&args, &mut i, "--task")?),
+            Some("--stage") => {
+                let raw = take_flag_value(&args, &mut i, "--stage")?;
+                validate_gate_stage(&raw)?;
+                stage = Some(raw.trim().to_owned());
+            }
+            Some("--question") => question = Some(take_flag_value(&args, &mut i, "--question")?),
+            Some("--options") => {
+                let raw = take_flag_value(&args, &mut i, "--options")?;
+                parse_gate_options(&raw, &mut options)?;
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            _ => return Err(reject_extra_arg("gate-create", &args[i])),
+        }
+        i += 1;
+    }
+    let task_id =
+        task_id.ok_or_else(|| usage_error("orch gate-create requires --task <task_id>"))?;
+    let question =
+        question.ok_or_else(|| usage_error("orch gate-create requires --question <text>"))?;
+    Ok(Action::Request {
+        method: METHOD_ORCH_GATE_CREATE,
+        params: json!({
+            "runId": run_id,
+            "taskId": task_id,
+            "stage": stage.unwrap_or_else(|| "pre_dispatch".to_owned()),
+            "question": question,
+            "options": options,
+        }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_gate_list(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut run_id: Option<String> = None;
+    let mut task_id: Option<String> = None;
+    let mut status: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--run") => run_id = Some(take_flag_value(&args, &mut i, "--run")?),
+            Some("--task") => task_id = Some(take_flag_value(&args, &mut i, "--task")?),
+            Some("--status") => {
+                let raw = take_flag_value(&args, &mut i, "--status")?;
+                validate_gate_status(&raw)?;
+                status = Some(raw.trim().to_owned());
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            _ => return Err(reject_extra_arg("gate-list", &args[i])),
+        }
+        i += 1;
+    }
+    Ok(Action::Request {
+        method: METHOD_ORCH_GATE_LIST,
+        params: json!({
+            "runId": run_id,
+            "taskId": task_id,
+            "status": status,
+        }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_gate_resolve(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut gate_id: Option<String> = None;
+    let mut outcome: Option<String> = None;
+    let mut resolution: Option<String> = None;
+    let mut saw_outcome = false;
+    let mut saw_status = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--gate") => gate_id = Some(take_flag_value(&args, &mut i, "--gate")?),
+            Some("--outcome") => {
+                if saw_status {
+                    return Err(usage_error("pass either --outcome or --status, not both"));
+                }
+                let raw = take_flag_value(&args, &mut i, "--outcome")?;
+                validate_gate_outcome(&raw)?;
+                outcome = Some(raw.trim().to_owned());
+                saw_outcome = true;
+            }
+            Some("--status") => {
+                if saw_outcome {
+                    return Err(usage_error("pass either --outcome or --status, not both"));
+                }
+                let raw = take_flag_value(&args, &mut i, "--status")?;
+                validate_gate_outcome(&raw)?;
+                outcome = Some(raw.trim().to_owned());
+                saw_status = true;
+            }
+            Some("--resolution") => {
+                resolution = Some(take_flag_value(&args, &mut i, "--resolution")?);
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            _ => return Err(reject_extra_arg("gate-resolve", &args[i])),
+        }
+        i += 1;
+    }
+    let gate_id =
+        gate_id.ok_or_else(|| usage_error("orch gate-resolve requires --gate <gate_id>"))?;
+    let resolution =
+        resolution.ok_or_else(|| usage_error("orch gate-resolve requires --resolution <text>"))?;
+    Ok(Action::Request {
+        method: METHOD_ORCH_GATE_RESOLVE,
+        params: json!({
+            "gateId": gate_id,
+            "outcome": outcome.unwrap_or_else(|| "approved".to_owned()),
+            "resolution": resolution,
+        }),
+        timeout_ms: None,
+    })
+}
+
+fn parse_gate_wait(args: Vec<OsString>) -> Result<Action, CliError> {
+    let mut gate_id: Option<String> = None;
+    let mut no_wait = false;
+    let mut timeout_ms: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--gate") => gate_id = Some(take_flag_value(&args, &mut i, "--gate")?),
+            Some("--no-wait") => no_wait = true,
+            Some("--timeout-ms") => {
+                timeout_ms = Some(parse_u64_range_flag(
+                    &args,
+                    &mut i,
+                    "--timeout-ms",
+                    1,
+                    MAX_CLI_WAIT_MS,
+                )?);
+            }
+            Some("--help" | "-h") => return Ok(Action::Help),
+            _ => return Err(reject_extra_arg("gate-wait", &args[i])),
+        }
+        i += 1;
+    }
+    let gate_id =
+        gate_id.ok_or_else(|| usage_error("orch gate-wait requires --gate <gate_id>"))?;
+    if no_wait && timeout_ms.is_some() {
+        return Err(usage_error("--timeout-ms cannot be combined with --no-wait"));
+    }
+    if no_wait {
+        return Ok(Action::Request {
+            method: METHOD_ORCH_GATE_WAIT,
+            params: json!({
+                "gateId": gate_id,
+                "wait": false,
+            }),
+            timeout_ms: None,
+        });
+    }
+    Ok(Action::OrchWait(OrchWaitAction::GateWait {
+        gate_id,
+        total_timeout_ms: timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS),
+    }))
+}
+
 pub(crate) fn run_orch_wait(
     action: &OrchWaitAction,
     endpoint: &ControlDescriptor,
@@ -823,6 +1057,9 @@ pub(crate) fn run_orch_wait(
         }
         | OrchWaitAction::Ask {
             total_timeout_ms, ..
+        }
+        | OrchWaitAction::GateWait {
+            total_timeout_ms, ..
         } => (*total_timeout_ms).clamp(1, MAX_CLI_WAIT_MS),
     };
 
@@ -834,7 +1071,7 @@ pub(crate) fn run_orch_wait(
         OrchWaitAction::Ask {
             resume_message_id, ..
         } => resume_message_id.clone(),
-        OrchWaitAction::Check { .. } => None,
+        OrchWaitAction::Check { .. } | OrchWaitAction::GateWait { .. } => None,
     };
 
     loop {
@@ -889,6 +1126,14 @@ pub(crate) fn run_orch_wait(
                     }),
                 )
             }
+            OrchWaitAction::GateWait { gate_id, .. } => (
+                METHOD_ORCH_GATE_WAIT,
+                json!({
+                    "gateId": gate_id,
+                    "wait": true,
+                    "timeoutMs": slice_ms,
+                }),
+            ),
         };
 
         let request = ControlRequest {
@@ -951,6 +1196,20 @@ pub(crate) fn run_orch_wait(
                     return Ok((response.id, method, result));
                 }
             }
+            OrchWaitAction::GateWait { .. } => {
+                let status = result
+                    .get("gate")
+                    .and_then(|g| g.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let timed_out = result
+                    .get("timedOut")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if (!status.is_empty() && status != "pending") || !timed_out {
+                    return Ok((response.id, method, result));
+                }
+            }
         }
 
         let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -965,11 +1224,15 @@ pub(crate) fn run_orch_wait(
     }
 }
 
-pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
+pub(crate) fn format_orch_result(method: &str, result: &Value) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     match method {
         METHOD_ORCH_RUN_CREATE => {
             let run = &result["run"];
-            println!(
+            let _ = writeln!(
+                out,
                 "Created run {} [{}]  objective={:?}",
                 str_field(run, "id"),
                 str_field(run, "status"),
@@ -983,15 +1246,16 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             if runs.is_empty() {
-                println!("No orchestration runs");
-                return true;
+                let _ = writeln!(out, "No orchestration runs");
+                return Some(out);
             }
             for run in runs {
                 let pane = run
                     .get("coordinatorPaneId")
                     .and_then(Value::as_u64)
                     .map_or_else(|| "-".to_owned(), |id| id.to_string());
-                println!(
+                let _ = writeln!(
+                    out,
                     "{}  [{}]  pane={pane}  {:?}",
                     str_field(run, "id"),
                     str_field(run, "status"),
@@ -1016,17 +1280,25 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            println!(
-                "Run {} [{}]  tasks={} dispatches={} workers={}",
+            let gates = result
+                .get("gates")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let _ = writeln!(
+                out,
+                "Run {} [{}]  tasks={} dispatches={} workers={} gates={}",
                 str_field(run, "id"),
                 str_field(run, "status"),
                 tasks.len(),
                 dispatches.len(),
                 workers.len(),
+                gates.len(),
             );
-            println!("Objective: {}", str_field(run, "objective"));
+            let _ = writeln!(out, "Objective: {}", str_field(run, "objective"));
             for task in tasks {
-                println!(
+                let _ = writeln!(
+                    out,
                     "  task {}  [{}]  {:?}",
                     str_field(task, "id"),
                     str_field(task, "status"),
@@ -1035,7 +1307,8 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
             }
             for worker in workers {
                 let pane = worker.get("paneId").and_then(Value::as_u64).unwrap_or(0);
-                println!(
+                let _ = writeln!(
+                    out,
                     "  worker {}  dispatch={}  pane={pane}  agent={}  state={}",
                     str_field(worker, "id"),
                     str_field(worker, "dispatchId"),
@@ -1043,10 +1316,22 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                     str_field(worker, "terminalState"),
                 );
             }
+            for gate in gates {
+                let _ = writeln!(
+                    out,
+                    "  gate {}  [{}]  stage={}  task={}  {:?}",
+                    str_field(gate, "id"),
+                    str_field(gate, "status"),
+                    str_field(gate, "stage"),
+                    str_field(gate, "taskId"),
+                    str_field(gate, "question"),
+                );
+            }
         }
         METHOD_ORCH_RUN_CLOSE => {
             let run = &result["run"];
-            println!(
+            let _ = writeln!(
+                out,
                 "Closed run {} [{}]",
                 str_field(run, "id"),
                 str_field(run, "status"),
@@ -1054,7 +1339,8 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
         }
         METHOD_ORCH_TASK_CREATE => {
             let task = &result["task"];
-            println!(
+            let _ = writeln!(
+                out,
                 "Created task {} in run {} [{}]  {:?}",
                 str_field(task, "id"),
                 str_field(task, "runId"),
@@ -1069,8 +1355,8 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             if tasks.is_empty() {
-                println!("No tasks");
-                return true;
+                let _ = writeln!(out, "No tasks");
+                return Some(out);
             }
             for task in tasks {
                 let deps = task
@@ -1084,7 +1370,8 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                     })
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "-".to_owned());
-                println!(
+                let _ = writeln!(
+                    out,
                     "{}  [{}]  deps={deps}  {:?}",
                     str_field(task, "id"),
                     str_field(task, "status"),
@@ -1094,7 +1381,8 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
         }
         METHOD_ORCH_TASK_UPDATE => {
             let task = &result["task"];
-            println!(
+            let _ = writeln!(
+                out,
                 "Updated task {} -> [{}]",
                 str_field(task, "id"),
                 str_field(task, "status"),
@@ -1106,7 +1394,8 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
             let task = &result["task"];
             let pane = result.get("paneId").and_then(Value::as_u64).unwrap_or(0);
             let pty = result.get("ptyId").and_then(Value::as_u64).unwrap_or(0);
-            println!(
+            let _ = writeln!(
+                out,
                 "Started worker {}  dispatch={}  task={}  agent={}  space={}  pane={pane}  pty={pty}",
                 str_field(worker, "id"),
                 str_field(dispatch, "id"),
@@ -1115,7 +1404,7 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                 str_field(result, "spaceId"),
             );
             if let Some(prompt_file) = result.get("promptFile").and_then(Value::as_str) {
-                println!("Prompt file: {prompt_file}");
+                let _ = writeln!(out, "Prompt file: {prompt_file}");
             }
         }
         METHOD_ORCH_WORKER_LIST => {
@@ -1125,15 +1414,16 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             if workers.is_empty() {
-                println!("No workers");
-                return true;
+                let _ = writeln!(out, "No workers");
+                return Some(out);
             }
             for entry in workers {
                 let worker = &entry["worker"];
                 let dispatch = &entry["dispatch"];
                 let liveness = &entry["liveness"];
                 let pane = worker.get("paneId").and_then(Value::as_u64).unwrap_or(0);
-                println!(
+                let _ = writeln!(
+                    out,
                     "{}  dispatch={}  pane={pane}  agent={}  dsp={}  live={} ({})  task={:?}",
                     str_field(worker, "id"),
                     str_field(worker, "dispatchId"),
@@ -1151,7 +1441,8 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
             let task = &result["task"];
             let liveness = &result["liveness"];
             let pane = worker.get("paneId").and_then(Value::as_u64).unwrap_or(0);
-            println!(
+            let _ = writeln!(
+                out,
                 "Worker {}  dispatch={} [{}]  task={} [{}]  pane={pane}  live={} ({})",
                 str_field(worker, "id"),
                 str_field(dispatch, "id"),
@@ -1166,16 +1457,17 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
             let text = str_field(result, "text");
             if !text.is_empty() {
                 if text.ends_with('\n') {
-                    print!("{text}");
+                    out.push_str(text);
                 } else {
-                    println!("{text}");
+                    let _ = writeln!(out, "{text}");
                 }
             }
         }
         METHOD_ORCH_WORKER_STOP => {
             let worker = &result["worker"];
             let dispatch = &result["dispatch"];
-            println!(
+            let _ = writeln!(
+                out,
                 "Stopped worker {} (dispatch={} [{}])",
                 str_field(worker, "id"),
                 str_field(dispatch, "id"),
@@ -1188,14 +1480,16 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                 .get("closedPaneId")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            println!(
+            let _ = writeln!(
+                out,
                 "Released worker {} (closed pane {pane}, worktree retained)",
                 str_field(worker, "id"),
             );
         }
         METHOD_ORCH_MESSAGE_SEND | METHOD_ORCH_MESSAGE_REPLY => {
             let msg = &result["message"];
-            println!(
+            let _ = writeln!(
+                out,
                 "Sent {} {} ({} -> {})",
                 str_field(msg, "msgType"),
                 str_field(msg, "id"),
@@ -1215,23 +1509,24 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                 .unwrap_or(false);
             if messages.is_empty() {
                 if timed_out {
-                    println!("No messages (timed out)");
+                    let _ = writeln!(out, "No messages (timed out)");
                 } else {
-                    println!("No unread messages");
+                    let _ = writeln!(out, "No unread messages");
                 }
-                return true;
+                return Some(out);
             }
             let delivery_id = result
                 .get("deliveryId")
                 .and_then(Value::as_str)
                 .unwrap_or("-");
-            println!("Delivery {delivery_id} ({} message(s)):", messages.len());
+            let _ = writeln!(out, "Delivery {delivery_id} ({} message(s)):", messages.len());
             for msg in messages {
                 let from_dsp = msg
                     .get("senderDispatchId")
                     .and_then(Value::as_str)
                     .map_or_else(|| str_field(msg, "senderRole").to_owned(), |d| format!("worker:{d}"));
-                println!(
+                let _ = writeln!(
+                    out,
                     "  [{}] {} from {from_dsp}: {}",
                     str_field(msg, "msgType"),
                     str_field(msg, "id"),
@@ -1244,13 +1539,15 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
             let msg_id = str_field(result, "messageId");
             if status == "answered" {
                 let reply = &result["reply"];
-                println!(
+                let _ = writeln!(
+                    out,
                     "Answered ({msg_id}) by {}: {}",
                     str_field(reply, "senderRole"),
                     str_field(reply, "body"),
                 );
             } else {
-                println!(
+                let _ = writeln!(
+                    out,
                     "Pending reply for {msg_id}; resume with: terux orch ask --resume {msg_id} --json"
                 );
             }
@@ -1258,7 +1555,8 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
         METHOD_ORCH_WORKER_DONE => {
             let dispatch = &result["dispatch"];
             let task = &result["task"];
-            println!(
+            let _ = writeln!(
+                out,
                 "Settled dispatch {} -> [{}]  task={} [{}]",
                 str_field(dispatch, "id"),
                 str_field(dispatch, "status"),
@@ -1266,7 +1564,78 @@ pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
                 str_field(task, "status"),
             );
         }
-        _ => return false,
+        METHOD_ORCH_GATE_CREATE => {
+            let gate = &result["gate"];
+            let _ = writeln!(
+                out,
+                "Created gate {} [{}]  stage={}  task={}  {:?}",
+                str_field(gate, "id"),
+                str_field(gate, "status"),
+                str_field(gate, "stage"),
+                str_field(gate, "taskId"),
+                str_field(gate, "question"),
+            );
+        }
+        METHOD_ORCH_GATE_LIST => {
+            let gates = result
+                .get("gates")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if gates.is_empty() {
+                let _ = writeln!(out, "No gates");
+                return Some(out);
+            }
+            for gate in gates {
+                let _ = writeln!(
+                    out,
+                    "{}  [{}]  stage={}  task={}  {:?}",
+                    str_field(gate, "id"),
+                    str_field(gate, "status"),
+                    str_field(gate, "stage"),
+                    str_field(gate, "taskId"),
+                    str_field(gate, "question"),
+                );
+            }
+        }
+        METHOD_ORCH_GATE_RESOLVE => {
+            let gate = &result["gate"];
+            let task = &result["task"];
+            let _ = writeln!(
+                out,
+                "Resolved gate {} -> [{}]  task={} [{}]  resolution={:?}",
+                str_field(gate, "id"),
+                str_field(gate, "status"),
+                str_field(task, "id"),
+                str_field(task, "status"),
+                str_field(gate, "resolution"),
+            );
+        }
+        METHOD_ORCH_GATE_WAIT => {
+            let gate = &result["gate"];
+            let timed_out = result
+                .get("timedOut")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let suffix = if timed_out { "  (timed out)" } else { "" };
+            let _ = writeln!(
+                out,
+                "Gate {} [{}]  stage={}  resolution={:?}{suffix}",
+                str_field(gate, "id"),
+                str_field(gate, "status"),
+                str_field(gate, "stage"),
+                str_field(gate, "resolution"),
+            );
+        }
+        _ => return None,
     }
+    Some(out)
+}
+
+pub(crate) fn print_orch_result(method: &str, result: &Value) -> bool {
+    let Some(rendered) = format_orch_result(method, result) else {
+        return false;
+    };
+    print!("{rendered}");
     true
 }

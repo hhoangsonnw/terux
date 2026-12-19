@@ -161,10 +161,7 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
             params,
             timeout_ms,
         } => {
-            let endpoint = load_endpoint()?;
-            let caller = env::var("TERAX_PANE_ID")
-                .ok()
-                .and_then(|value| value.parse::<u32>().ok());
+            let (endpoint, caller) = load_endpoint()?;
             let req_id = request_id();
             let request = ControlRequest {
                 protocol: PROTOCOL_VERSION,
@@ -195,10 +192,7 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
             Ok(())
         }
         Action::OrchWait(wait_action) => {
-            let endpoint = load_endpoint()?;
-            let caller = env::var("TERAX_PANE_ID")
-                .ok()
-                .and_then(|value| value.parse::<u32>().ok());
+            let (endpoint, caller) = load_endpoint()?;
             let (id, method, result) = orch::run_orch_wait(
                 &wait_action,
                 &endpoint,
@@ -1579,10 +1573,23 @@ pub(crate) fn usage_error(message: impl Into<String>) -> CliError {
     CliError::new("usage", message, EXIT_USAGE)
 }
 
-fn load_endpoint() -> Result<ControlDescriptor, CliError> {
-    let env_address = env::var("TERAX_CONTROL_ADDR").ok();
-    let env_token = env::var("TERAX_CONTROL_TOKEN").ok();
-    let (descriptor, require_live_process) = match (env_address, env_token) {
+fn load_endpoint() -> Result<(ControlDescriptor, Option<u32>), CliError> {
+    let fallback_path = dirs::cache_dir().map(|dir| dir.join("terax").join("control.json"));
+    load_endpoint_from(
+        env::var("TERAX_CONTROL_ADDR").ok(),
+        env::var("TERAX_CONTROL_TOKEN").ok(),
+        env::var("TERAX_PANE_ID").ok(),
+        fallback_path.as_deref(),
+    )
+}
+
+fn load_endpoint_from(
+    env_address: Option<String>,
+    env_token: Option<String>,
+    env_pane_id: Option<String>,
+    fallback_path: Option<&std::path::Path>,
+) -> Result<(ControlDescriptor, Option<u32>), CliError> {
+    let (descriptor, require_live_process, from_pane_env) = match (env_address, env_token) {
         (Some(address), Some(token)) => (
             ControlDescriptor {
                 protocol: PROTOCOL_VERSION,
@@ -1592,18 +1599,17 @@ fn load_endpoint() -> Result<ControlDescriptor, CliError> {
                 app_version: String::new(),
             },
             false,
+            true,
         ),
         (None, None) => {
-            let path = dirs::cache_dir()
-                .map(|dir| dir.join("terax").join("control.json"))
-                .ok_or_else(|| {
-                    CliError::new(
-                        "app_unavailable",
-                        "could not locate the user cache directory",
-                        EXIT_UNAVAILABLE,
-                    )
-                })?;
-            let bytes = std::fs::read(&path).map_err(|error| {
+            let path = fallback_path.ok_or_else(|| {
+                CliError::new(
+                    "app_unavailable",
+                    "could not locate the user cache directory",
+                    EXIT_UNAVAILABLE,
+                )
+            })?;
+            let bytes = std::fs::read(path).map_err(|error| {
                 if is_sandbox_permission_error(&error) {
                     classify_socket_error("read control descriptor", error)
                 } else {
@@ -1621,7 +1627,7 @@ fn load_endpoint() -> Result<ControlDescriptor, CliError> {
                     EXIT_PROTOCOL,
                 )
             })?;
-            (descriptor, true)
+            (descriptor, true, false)
         }
         _ => {
             return Err(CliError::new(
@@ -1631,7 +1637,12 @@ fn load_endpoint() -> Result<ControlDescriptor, CliError> {
             ));
         }
     };
-    validate_endpoint(descriptor, require_live_process)
+    let caller = if from_pane_env {
+        env_pane_id.and_then(|value| value.parse::<u32>().ok())
+    } else {
+        None
+    };
+    Ok((validate_endpoint(descriptor, require_live_process)?, caller))
 }
 
 fn validate_endpoint(
@@ -2309,8 +2320,8 @@ fn print_result(id: &str, method: &str, result: Value, as_json: bool) {
     }
 }
 
-fn print_help(bin: &str) {
-    println!(
+fn format_help(bin: &str) -> String {
+    format!(
         "Terux command line interface\n\n\
 Usage:\n\
   {bin} <file> [--line <n>] [--no-focus] [--json]\n\
@@ -2361,6 +2372,10 @@ Usage:\n\
   {bin} orch ask (--body <text> | --resume <message_id>) [--timeout-ms <n>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]\n\
   {bin} orch reply --id <message_id> --body <text> [--json]\n\
   {bin} orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome <succeeded|failed> --summary <text> [--files-modified <a,b>] [--report-path <path>] [--json]\n\
+  {bin} orch gate-create --task <task_id> --question <text> [--stage <pre_dispatch|post_completion>] [--options <csv|json>] [--run <run_id>] [--json]\n\
+  {bin} orch gate-list [--run <run_id>] [--task <task_id>] [--status <status>] [--json]\n\
+  {bin} orch gate-resolve --gate <gate_id> --resolution <text> [--outcome <approved|rejected|cancelled>] [--json]\n\
+  {bin} orch gate-wait --gate <gate_id> [--no-wait] [--timeout-ms <n>] [--json]\n\
   {bin} skill show [--json]\n\
   {bin} skill status [--agent <name>]... [--json]\n\
   {bin} skill install [--agent <name>]... [--all] [--dir <path>] [--dry-run] [--force] [--json]\n\
@@ -2371,7 +2386,11 @@ Usage:\n\
   {bin} hook <agent> <event>   (agent hook entry point; reads JSON on stdin)\n\
   {bin} --version\n\n\
 The app must be running. Commands launched in a Terux pane target that pane's space."
-    );
+    )
+}
+
+fn print_help(bin: &str) {
+    println!("{}", format_help(bin));
 }
 
 #[cfg(test)]

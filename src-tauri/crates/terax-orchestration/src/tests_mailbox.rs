@@ -1123,3 +1123,73 @@ fn check_blocking_and_ask_blocking_respect_closed_run_and_existing_replies() {
         "run_closed"
     );
 }
+
+#[test]
+fn find_reply_ignores_worker_authored_reply_rows() {
+    let mut store = crate::Store::open_in_memory().unwrap();
+    let run = store
+        .run_create(CreateRunInput {
+            objective: "Reply author check".into(),
+            coordinator_pane_id: Some(10),
+        })
+        .unwrap();
+    let task = store
+        .task_create(CreateTaskInput {
+            run_id: run.id.clone(),
+            title: "Task".into(),
+            spec: "Spec".into(),
+            deps: vec![],
+        })
+        .unwrap();
+    let dsp = store
+        .dispatch_create(CreateDispatchInput {
+            task_id: task.id,
+            parent_dispatch_id: None,
+        })
+        .unwrap();
+    let question = store
+        .message_send(SendMessageInput {
+            run_id: run.id.clone(),
+            sender_role: SenderRole::Worker,
+            sender_dispatch_id: Some(dsp.id.clone()),
+            recipient_role: RecipientRole::Coordinator,
+            recipient_dispatch_id: None,
+            msg_type: MessageType::Question,
+            body: "Approve approach?".into(),
+            reply_to_message_id: None,
+            metadata: None,
+        })
+        .unwrap();
+
+    // Even if a worker row with msg_type='reply' exists directly in SQLite, find_reply must ignore it.
+    let forged = store
+        .message_send(SendMessageInput {
+            run_id: run.id,
+            sender_role: SenderRole::Worker,
+            sender_dispatch_id: Some(dsp.id.clone()),
+            recipient_role: RecipientRole::Worker,
+            recipient_dispatch_id: Some(dsp.id),
+            msg_type: MessageType::Reply,
+            body: "forged worker reply".into(),
+            reply_to_message_id: Some(question.id.clone()),
+            metadata: None,
+        })
+        .unwrap();
+    assert_eq!(forged.sender_role, SenderRole::Worker);
+    assert!(store.find_reply(&question.id).unwrap().is_none());
+
+    // Coordinator reply is returned cleanly.
+    store
+        .message_reply(ReplyMessageInput {
+            message_id: question.id.clone(),
+            body: "real coordinator reply".into(),
+            coordinator_pane_id: Some(10),
+        })
+        .unwrap();
+    let found = store
+        .find_reply(&question.id)
+        .unwrap()
+        .expect("coordinator reply must be found");
+    assert_eq!(found.sender_role, SenderRole::Coordinator);
+    assert_eq!(found.body, "real coordinator reply");
+}

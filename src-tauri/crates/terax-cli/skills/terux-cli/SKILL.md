@@ -136,7 +136,7 @@ Supported `--agent` IDs: `agents`, `claude`, `codex`, `gemini`, `opencode`, `cur
 ## 6. Multi-Agent Orchestration (`terux orch`)
 
 Primary subcommand is `terux orchestration` with alias `terux orch`. Every command
-supports `--json`. Long waits (`check --wait`, `ask`) accept `--timeout-ms` up to
+supports `--json`. Long waits (`check --wait`, `ask`, `gate-wait`) accept `--timeout-ms` up to
 `3600000` (1 hour) and slice requests in 240 s chunks automatically on the client.
 
 ### Role Classification
@@ -165,6 +165,33 @@ supports `--json`. Long waits (`check --wait`, `ask`) accept `--timeout-ms` up t
    - `escalation`: decide whether to stop (`worker-stop`) or guide via `send`.
 6. After all tasks settle, release worker panes (`worker-release` preserves the git
    worktree) and close the run (`run-close`).
+
+### Decision Gates (`pre_dispatch` and `post_completion`)
+
+- **Coordinator-only mutations:** Only the coordinator terminal may run `gate-create`,
+  `gate-resolve`, `task-create`, `task-update`, root `worker-start`, coordinator-mode
+  `send`/`check`, `reply`, `run-close`, and coordinator-scoped `worker-stop`/`worker-release`
+  (active workers may spawn inline `--spec` child workers, send non-`reply`/`worker_done`
+  messages, and stop/release their own child workers; unauthorized callers or child workers
+  passing `worker-start --task` fail with `wrong_terminal`). Workers should use
+  `terux orch ask` for runtime questions rather than mutating gates.
+- **`pre_dispatch` gates:** Attach before `worker-start --task <id>` to pause dispatch until a
+  policy decision is recorded (`gate_pending` / `gate_rejected`). If `--options` was declared,
+  `--outcome approved` requires `--resolution` to match one declared option verbatim. Once
+  approved, `worker-start` injects the resolved policy choices under `Decision Gates:` inside
+  the worker's `[TERUX ORCHESTRATION WORKER PREAMBLE]`.
+- **`post_completion` gates:** Attach before or during execution to require sign-off after
+  `worker-done --outcome succeeded`. The dispatch settles immediately, `worker-done` returns
+  `metadata.pendingPostGateIds`, and the task remains `in_progress` (holding downstream
+  `--deps`) until every active `post_completion` gate is `approved` or `cancelled`.
+- **Rejections & waivers:** Rejecting a `post_completion` gate moves the task to `failed`
+  (`gate_rejected`). Retrying with `worker-start --task <id>` supersedes prior resolved post
+  gates. Waiving a rejected gate (`gate-resolve --outcome cancelled`) clears the rejection
+  block so the task can be retried or manually started without auto-completing the `failed`
+  task.
+- **Inspect vs wait:** Use `gate-list` or `run-show` to read gate state (works even on closed
+  runs). Use `gate-wait` (with `--timeout-ms` or `--no-wait`) to poll or block until resolution
+  (`run_closed` if a pending gate belongs to a closed run).
 
 ### Worker Obligations
 
@@ -231,4 +258,9 @@ terux orch check [--wait] [--types <a,b>] [--timeout-ms <n>] [--ack <delivery_id
 terux orch ask (--body <text> | --resume <message_id>) [--timeout-ms <n>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]
 terux orch reply --id <message_id> --body <text> [--json]
 terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome <succeeded|failed> --summary <text> [--files-modified <a,b>] [--report-path <path>] [--json]
+
+terux orch gate-create --task <task_id> --question <text> [--stage <pre_dispatch|post_completion>] [--options <csv|json>] [--run <run_id>] [--json]
+terux orch gate-list [--run <run_id>] [--task <task_id>] [--status <pending|approved|rejected|cancelled>] [--json]
+terux orch gate-resolve --gate <gate_id> --resolution <text> [--outcome <approved|rejected|cancelled>] [--json]
+terux orch gate-wait --gate <gate_id> [--no-wait] [--timeout-ms <n>] [--json]
 ```

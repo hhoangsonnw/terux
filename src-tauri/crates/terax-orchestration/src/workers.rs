@@ -189,13 +189,34 @@ impl Store {
                         w.created_at_ms, w.released_at_ms
                  FROM workers w
                  JOIN dispatches d ON d.id = w.dispatch_id
-                 WHERE w.pane_id = ?1 AND d.status = 'active'
+                 JOIN runs r ON r.id = w.run_id
+                 WHERE w.pane_id = ?1
+                   AND d.status = 'active'
+                   AND r.status = 'open'
                  ORDER BY w.created_at_ms DESC, w.rowid DESC
                  LIMIT 1",
                 [i64::from(pane_id)],
                 row_to_worker,
             )
             .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn worker_has_non_released_in_open_run(&self, pane_id: u32) -> Result<bool> {
+        self.conn()
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM workers w
+                     JOIN runs r ON r.id = w.run_id
+                     WHERE w.pane_id = ?1
+                       AND w.terminal_state != 'released'
+                       AND r.status = 'open'
+                 )",
+                [i64::from(pane_id)],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
             .map_err(Into::into)
     }
 

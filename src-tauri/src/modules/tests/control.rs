@@ -288,6 +288,42 @@ mod hook_end_to_end {
     }
 
     #[test]
+    fn desktop_credentials_strip_unverified_caller_pane_id() {
+        let server = serve();
+        let mut desktop_req = ControlRequest {
+            protocol: PROTOCOL_VERSION,
+            id: "desktop-spoof".into(),
+            token: TOKEN.into(),
+            method: terax_control_protocol::METHOD_ORCH_GATE_RESOLVE.into(),
+            params: json!({}),
+            caller: terax_control_protocol::CallerContext { pane_id: Some(3) },
+            timeout_ms: None,
+        };
+        assert_eq!(
+            authenticate_and_bind_caller(&mut desktop_req, &server.state, server.host.as_ref())
+                .unwrap(),
+            None
+        );
+        assert_eq!(desktop_req.caller.pane_id, None);
+
+        let mut pane_req = ControlRequest {
+            protocol: PROTOCOL_VERSION,
+            id: "pane-real".into(),
+            token: server.token.clone(),
+            method: terax_control_protocol::METHOD_ORCH_GATE_RESOLVE.into(),
+            params: json!({}),
+            caller: terax_control_protocol::CallerContext { pane_id: Some(3) },
+            timeout_ms: None,
+        };
+        assert_eq!(
+            authenticate_and_bind_caller(&mut pane_req, &server.state, server.host.as_ref())
+                .unwrap(),
+            Some(9)
+        );
+        assert_eq!(pane_req.caller.pane_id, Some(3));
+    }
+
+    #[test]
     fn pane_credentials_bind_generation_caller_methods_and_recent_request_ids() {
         let server = serve();
         let mut request = ControlRequest {
@@ -404,6 +440,10 @@ mod hook_end_to_end {
             terax_control_protocol::METHOD_ORCH_WORKER_READ,
             terax_control_protocol::METHOD_ORCH_WORKER_STOP,
             terax_control_protocol::METHOD_ORCH_WORKER_RELEASE,
+            terax_control_protocol::METHOD_ORCH_GATE_CREATE,
+            terax_control_protocol::METHOD_ORCH_GATE_LIST,
+            terax_control_protocol::METHOD_ORCH_GATE_RESOLVE,
+            terax_control_protocol::METHOD_ORCH_GATE_WAIT,
         ] {
             request.method = method.into();
             assert!(authenticate(&request, &server.state, server.host.as_ref()).is_ok());

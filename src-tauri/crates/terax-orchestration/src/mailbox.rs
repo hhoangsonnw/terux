@@ -499,7 +499,9 @@ impl Store {
                         recipient_dispatch_id, msg_type, body, reply_to_message_id,
                         metadata_json, created_at_ms
                  FROM messages
-                 WHERE reply_to_message_id = ?1 AND msg_type = 'reply'
+                 WHERE reply_to_message_id = ?1
+                   AND msg_type = 'reply'
+                   AND sender_role = 'coordinator'
                  ORDER BY seq ASC
                  LIMIT 1",
                 [trimmed],
@@ -507,6 +509,10 @@ impl Store {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    pub fn message_get(&self, message_id: &str) -> Result<Message> {
+        get_message_by_id_in_conn(self.conn(), message_id)
     }
 
     pub fn message_reply(&mut self, input: ReplyMessageInput) -> Result<Message> {
