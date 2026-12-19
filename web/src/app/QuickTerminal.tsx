@@ -52,7 +52,7 @@ export function QuickTerminal(props: { initialCwd?: string }) {
     let unlisten: (() => void) | undefined;
     let active = true;
     if (isTauri()) {
-      void listen("terux:quick-terminal-shown", () => {
+      void listen("tetra:quick-terminal-shown", () => {
         if (!active) return;
         setFocused(true);
         requestAnimationFrame(() => handle?.focus());

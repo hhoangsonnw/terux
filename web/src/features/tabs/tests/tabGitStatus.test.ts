@@ -47,14 +47,14 @@ describe("tabGitStatus", () => {
   });
 
   it("builds normalized absolute path map from repoRoot and relative files", () => {
-    const map = buildTabGitStatus("/repos/terux/", [
+    const map = buildTabGitStatus("/repos/tetra/", [
       changedFile("src\\main.rs", " ", "M"),
       changedFile("README.md", "A", " ", { staged: true, unstaged: false }),
       changedFile("notes.md", "?", "?", { untracked: true }),
     ]);
 
-    expect(map.get("/repos/terux/src/main.rs")).toBe("M");
-    expect(map.get("/repos/terux/README.md")).toBe("A");
-    expect(map.get("/repos/terux/notes.md")).toBe("U");
+    expect(map.get("/repos/tetra/src/main.rs")).toBe("M");
+    expect(map.get("/repos/tetra/README.md")).toBe("A");
+    expect(map.get("/repos/tetra/notes.md")).toBe("U");
   });
 });

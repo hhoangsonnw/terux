@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, State, Url, Webview};
 
-const ADBLOCK_LIST_ID: &str = "terux-adblock-v1";
+const ADBLOCK_LIST_ID: &str = "tetra-adblock-v1";
 
 const AD_DOMAINS: &[&str] = &[
     "doubleclick.net",
@@ -68,14 +68,14 @@ const GENERAL_COSMETIC_SELECTOR: &str = "ins.adsbygoogle, iframe[id^=\"google_ad
 const YOUTUBE_COSMETIC_SELECTOR: &str = "ytd-ad-slot-renderer, ytd-promoted-sparkles-web-renderer, ytd-promoted-sparkles-text-search-renderer, ytd-promoted-video-renderer, ytd-compact-promoted-video-renderer, ytd-display-ad-renderer, ytd-banner-promo-renderer, ytd-statement-banner-renderer, ytd-in-feed-ad-layout-renderer, ytd-video-masthead-ad-v3-renderer, ytd-primetime-promo-renderer, #player-ads, #masthead-ad, .ytp-ad-overlay-container, .ytp-ad-message-container, .ytp-ad-text-overlay, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)";
 
 /// Lightweight `document_start` script: exits immediately on non-YouTube origins or
-/// when paused via `sessionStorage.__terux_ab = "0"`.
-pub const YOUTUBE_ADBLOCK_SCRIPT: &str = r#"/*terux-yt-adblock*/
+/// when paused via `sessionStorage.__tetra_ab = "0"`.
+pub const YOUTUBE_ADBLOCK_SCRIPT: &str = r#"/*tetra-yt-adblock*/
 (function(){
-  if (window.__teruxYtAbInstalled) return;
-  window.__teruxYtAbInstalled = true;
+  if (window.__tetraYtAbInstalled) return;
+  window.__tetraYtAbInstalled = true;
   if (!/(^|\.)youtube\.com$|^youtu\.be$/i.test(location.hostname)) return;
   try {
-    if (window.sessionStorage && window.sessionStorage.getItem("__terux_ab") === "0") return;
+    if (window.sessionStorage && window.sessionStorage.getItem("__tetra_ab") === "0") return;
   } catch (_) {}
 
   var PRUNE_KEYS = ["adPlacements", "playerAds", "adSlots", "adBreakHeartbeatParams"];
@@ -469,12 +469,12 @@ pub fn status_for_config(cfg: &AdblockConfig, url: Option<&str>) -> BrowserAdblo
     }
 }
 
-/// Update `sessionStorage.__terux_ab` for YouTube runtime script gating on one sub-tab.
+/// Update `sessionStorage.__tetra_ab` for YouTube runtime script gating on one sub-tab.
 pub fn sync_page_flag_for_subtab(app: &AppHandle, key: super::SubTabKey, active: bool) {
     let script = if active {
-        "try{if(window.sessionStorage)window.sessionStorage.removeItem('__terux_ab');}catch(_){}"
+        "try{if(window.sessionStorage)window.sessionStorage.removeItem('__tetra_ab');}catch(_){}"
     } else {
-        "try{if(window.sessionStorage)window.sessionStorage.setItem('__terux_ab','0');}catch(_){}"
+        "try{if(window.sessionStorage)window.sessionStorage.setItem('__tetra_ab','0');}catch(_){}"
     };
     super::platform::eval_js_fire_and_forget(app, key, script);
 }
@@ -678,7 +678,7 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         assert!(YOUTUBE_ADBLOCK_SCRIPT.contains("youtube\\.com"));
-        assert!(YOUTUBE_ADBLOCK_SCRIPT.contains("__terux_ab"));
+        assert!(YOUTUBE_ADBLOCK_SCRIPT.contains("__tetra_ab"));
         assert!(YOUTUBE_ADBLOCK_SCRIPT.contains("adPlacements"));
         assert!(YOUTUBE_ADBLOCK_SCRIPT.contains("MutationObserver"));
     }

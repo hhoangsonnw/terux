@@ -758,7 +758,7 @@ fn arms_on_agy_cursor_agent_and_expanded_ai_clis() {
         ("agy -i \"fix auth\"", "agy"),
         ("/Users/hoangson/.local/bin/agy --prompt-interactive hi", "agy"),
         ("antigravity", "agy"),
-        ("export TERUX_ORCH_RUN_ID='r1'; agy -i 'work'", "agy"),
+        ("export TETRA_ORCH_RUN_ID='r1'; agy -i 'work'", "agy"),
         ("agent", "cursor"),
         ("agent \"fix bug\"", "cursor"),
         ("/Users/hoangson/.local/bin/agent --plan", "cursor"),

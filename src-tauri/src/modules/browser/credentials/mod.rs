@@ -377,7 +377,7 @@ pub async fn browser_confirm_save_login(
         action_url: pending.action_url,
         username: pending.username,
         password: pending.password,
-        source_browser: "Terux Browser".to_string(),
+        source_browser: "Tetra Browser".to_string(),
     };
     let saved = store::upsert_logins(webview.app_handle(), &state.lock, vec![item]).await?;
     Ok(saved > 0)

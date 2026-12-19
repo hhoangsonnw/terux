@@ -868,7 +868,7 @@ fn suggest_client(state: &BrowserHistoryState) -> Result<reqwest::Client, String
         .get_or_init(|| {
             let _ = rustls::crypto::ring::default_provider().install_default();
             reqwest::Client::builder()
-                .user_agent("Terux/0.9")
+                .user_agent("Tetra/0.9")
                 .connect_timeout(REMOTE_TIMEOUT)
                 .timeout(REMOTE_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())

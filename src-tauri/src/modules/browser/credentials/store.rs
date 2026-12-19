@@ -13,9 +13,9 @@ use tokio::sync::Mutex;
 
 use crate::modules::secrets;
 
-pub const BROWSER_LOGINS_SERVICE: &str = "terux-browser-logins";
+pub const BROWSER_LOGINS_SERVICE: &str = "tetra-browser-logins";
 
-/// Metadata for a login saved in Terux's browser store. Passwords live solely in
+/// Metadata for a login saved in Tetra's browser store. Passwords live solely in
 /// the OS keychain (via `crate::modules::secrets`) under `id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]

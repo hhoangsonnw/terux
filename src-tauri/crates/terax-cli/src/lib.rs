@@ -96,12 +96,12 @@ fn invoked_name() -> String {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
         })
-        .unwrap_or_else(|| "terux".to_string());
+        .unwrap_or_else(|| "tetra".to_string());
     let stem = raw.strip_suffix(".exe").unwrap_or(&raw);
     if stem.starts_with("terax") {
         "terax".to_string()
     } else {
-        "terux".to_string()
+        "tetra".to_string()
     }
 }
 
@@ -1834,7 +1834,7 @@ fn classify_socket_error(context: &str, error: std::io::Error) -> CliError {
         return CliError::new(
             "runtime_access_denied",
             format!(
-                "command sandbox blocked localhost access to the Terux control socket ({context}: {error}); re-run this terux command with escalated tool permissions (for example sandbox_permissions=[\"require_escalated\"] in Codex) and do not restart Terux"
+                "command sandbox blocked localhost access to the Tetra control socket ({context}: {error}); re-run this tetra command with escalated tool permissions (for example sandbox_permissions=[\"require_escalated\"] in Codex) and do not restart Tetra"
             ),
             EXIT_UNAVAILABLE,
         );
@@ -1872,7 +1872,7 @@ fn print_result(id: &str, method: &str, result: Value, as_json: bool) {
         METHOD_PING => {
             let version = str_field(&result, "app_version");
             let version = if version.is_empty() { "unknown" } else { version };
-            println!("Terux {version} is running");
+            println!("Tetra {version} is running");
         }
         METHOD_CAPABILITIES => {
             if let Some(methods) = result.get("methods").and_then(Value::as_array) {
@@ -1899,9 +1899,9 @@ fn print_result(id: &str, method: &str, result: Value, as_json: bool) {
         METHOD_OPEN => {
             let path = str_field(&result, "path");
             if let Some(line) = result.get("line").and_then(Value::as_u64) {
-                println!("Opened {path}:{line} in Terux");
+                println!("Opened {path}:{line} in Tetra");
             } else {
-                println!("Opened {path} in Terux");
+                println!("Opened {path} in Tetra");
             }
         }
         METHOD_PROJECT_LIST => {
@@ -2322,7 +2322,7 @@ fn print_result(id: &str, method: &str, result: Value, as_json: bool) {
 
 fn format_help(bin: &str) -> String {
     format!(
-        "Terux command line interface\n\n\
+        "Tetra command line interface\n\n\
 Usage:\n\
   {bin} <file> [--line <n>] [--no-focus] [--json]\n\
   {bin} open <file> [--line <n>] [--no-focus] [--json]\n\
@@ -2388,7 +2388,7 @@ Usage:\n\
   {bin} identify [--json]\n\
   {bin} hook <agent> <event>   (agent hook entry point; reads JSON on stdin)\n\
   {bin} --version\n\n\
-The app must be running. Commands launched in a Terux pane target that pane's space."
+The app must be running. Commands launched in a Tetra pane target that pane's space."
     )
 }
 

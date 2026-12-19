@@ -695,7 +695,7 @@ fn launcher_builds_verified_cli_templates_and_spills_large_preambles() {
             .unwrap();
         assert_eq!(plan.agent_label, label);
         assert!(plan.prompt_file.is_none());
-        assert!(plan.shell_command.starts_with("export TERUX_ORCH_RUN_ID='run_1' "));
+        assert!(plan.shell_command.starts_with("export TETRA_ORCH_RUN_ID='run_1' "));
         assert!(plan.shell_command.contains(snippet));
     }
 
@@ -958,7 +958,7 @@ fn worker_lifecycle_start_list_show_read_stop_release_and_refusals() {
     assert!(
         host.sent_commands.lock().unwrap()[0]
             .1
-            .contains(&format!("TERUX_ORCH_DISPATCH_ID='{dispatch_id}'"))
+            .contains(&format!("TETRA_ORCH_DISPATCH_ID='{dispatch_id}'"))
     );
 
     // List, show, read
@@ -2943,11 +2943,11 @@ fn worker_start_pane_reuse_idle_and_done_tui_panes() {
 
     // Verify single-line safe PTY prompt + prompt file contents.
     let sent = host.sent_commands.lock().unwrap().last().unwrap().1.clone();
-    assert!(sent.starts_with("[TERUX ORCHESTRATION WORKER PREAMBLE] "));
+    assert!(sent.starts_with("[TETRA ORCHESTRATION WORKER PREAMBLE] "));
     assert!(!sent.contains('\n'));
     assert!(!sent.contains('\r'));
     assert!(!sent.contains('\0'));
-    assert!(!sent.contains("export TERUX_ORCH_"));
+    assert!(!sent.contains("export TETRA_ORCH_"));
     assert!(!sent.contains("/slash-command-attempt"));
     assert!(sent.contains(&format!("Dispatch ID={dsp2_id}")));
     let prompt_file = PathBuf::from(w2["promptFile"].as_str().unwrap());
@@ -3036,7 +3036,7 @@ fn worker_start_pane_reuse_idle_and_done_tui_panes() {
         &["sp-main".to_owned()]
     );
     let sent4 = host.sent_commands.lock().unwrap().last().unwrap().1.clone();
-    assert!(sent4.starts_with("[TERUX ORCHESTRATION WORKER PREAMBLE] "));
+    assert!(sent4.starts_with("[TETRA ORCHESTRATION WORKER PREAMBLE] "));
     assert!(!sent4.contains(['\n', '\r', '\0']));
     assert!(sent4.contains(&format!("Dispatch ID={d4_id}")));
     let prompt4 = PathBuf::from(w4["promptFile"].as_str().unwrap());
@@ -3100,7 +3100,7 @@ fn worker_start_pane_reuse_shell_panes_leases_and_retry_of() {
     assert_eq!(w1["launchMode"], "shell");
     assert!(w1["dispatch"]["leaseTtlMs"].is_null());
     let cmd1 = host.sent_commands.lock().unwrap().last().unwrap().1.clone();
-    assert!(cmd1.contains("export TERUX_ORCH_RUN_ID="));
+    assert!(cmd1.contains("export TETRA_ORCH_RUN_ID="));
     assert!(cmd1.contains("SHELL_REUSE_1"));
 
     let t1_id = w1["task"]["id"].as_str().unwrap().to_owned();
@@ -3177,7 +3177,7 @@ fn worker_start_pane_reuse_shell_panes_leases_and_retry_of() {
     assert_eq!(w2["dispatch"]["retryOfDispatchId"], dsp1_id);
     assert_eq!(w2["dispatch"]["leaseTtlMs"], DEFAULT_LEASE_TTL_MS);
     let cmd2 = host.sent_commands.lock().unwrap().last().unwrap().1.clone();
-    assert!(cmd2.contains("TERUX_ORCH_DISPATCH_ID="));
+    assert!(cmd2.contains("TETRA_ORCH_DISPATCH_ID="));
     assert!(cmd2.contains("codex --no-daemon"));
 
     // 3. Auto-link attempt 3 omitting retryOf with custom valid leaseMs=15_000.
@@ -3436,7 +3436,7 @@ fn worker_start_pane_reuse_rejections_leak_zero_tasks() {
         "invalid_transition"
     );
 
-    // Non-orchestration Terux-detected TUI (e.g. aider) also refuses mismatched reuse (DEFECT-01) with zero PTY writes.
+    // Non-orchestration Tetra-detected TUI (e.g. aider) also refuses mismatched reuse (DEFECT-01) with zero PTY writes.
     let cmds_before_aider = host.sent_commands.lock().unwrap().len();
     host.set_pane_probe(
         72,
@@ -4210,7 +4210,7 @@ fn handler_worker_heartbeat_retain_abandon_and_fencing_flow() {
     assert!(
         rendered
             .inline_prompt
-            .contains(&format!("terux orch heartbeat --dispatch {dsp1_id} --phase"))
+            .contains(&format!("tetra orch heartbeat --dispatch {dsp1_id} --phase"))
     );
 
     // Inferred active worker heartbeat updates phase and returns changed = None (no UI churn).

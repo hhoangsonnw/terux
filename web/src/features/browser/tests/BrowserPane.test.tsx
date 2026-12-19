@@ -554,7 +554,7 @@ describe("BrowserPane", () => {
       expect(mocks.browserReload).toHaveBeenCalledWith(42, 1),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /Saved in Terux/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Saved in Tetra/ }));
     const fillBtn = await screen.findByRole("button", { name: "Fill" });
     fireEvent.click(fillBtn);
     await vi.waitFor(() =>
@@ -787,7 +787,7 @@ describe("BrowserPane", () => {
         origin: "https://app.example.com",
         actionUrl: "https://app.example.com/login",
         username: "alice@example.com",
-        sourceBrowser: "Terux Browser",
+        sourceBrowser: "Tetra Browser",
         updatedAt: 1_700_000_000,
       },
     ]);

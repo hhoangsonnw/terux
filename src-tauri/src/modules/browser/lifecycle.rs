@@ -29,9 +29,9 @@ pub fn resolve_reaper_poll_interval(idle_after: Duration) -> Duration {
     }
 }
 
-/// Read runtime idle sleep timeout, honoring `TERUX_BROWSER_IDLE_SLEEP_SECS` if valid.
+/// Read runtime idle sleep timeout, honoring `TETRA_BROWSER_IDLE_SLEEP_SECS` if valid.
 pub fn configured_idle_sleep_after() -> Duration {
-    let parsed = std::env::var("TERUX_BROWSER_IDLE_SLEEP_SECS")
+    let parsed = std::env::var("TETRA_BROWSER_IDLE_SLEEP_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok());
     resolve_idle_sleep_after(parsed)

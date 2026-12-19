@@ -39,7 +39,7 @@ import {
   Show,
 } from "solid-js";
 
-const LIVE_SUGGEST_KEY = "terux:browser:live-suggest";
+const LIVE_SUGGEST_KEY = "tetra:browser:live-suggest";
 const LOCAL_DEBOUNCE_MS = 35;
 const REMOTE_DEBOUNCE_MS = 180;
 

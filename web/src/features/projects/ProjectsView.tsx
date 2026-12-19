@@ -144,7 +144,7 @@ function ProjectMenuItems(props: {
         class="rounded-xl px-2.5 py-1.5 text-xs"
         onSelect={props.onRemove}
       >
-        Remove from Terux
+        Remove from Tetra
       </MenuItem>
     </>
   );

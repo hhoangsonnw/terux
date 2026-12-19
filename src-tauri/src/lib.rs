@@ -576,6 +576,7 @@ pub fn run() {
     ];
 
     let context = app_context();
+    migrate_legacy_profile_dir(&context.config().identifier);
     let secrets_state = secrets::SecretsState::new(&context.config().identifier);
     let builder = tauri::Builder::default();
     #[cfg(feature = "native-vt")]
@@ -902,9 +903,71 @@ pub fn run() {
         });
 }
 
+fn legacy_profile_identifier(identifier: &str) -> Option<&'static str> {
+    match identifier {
+        "app.tetra.desktop" => Some("app.terux.desktop"),
+        "app.tetra.dev" => Some("app.terux.dev"),
+        _ => None,
+    }
+}
+
+fn migrate_profile_dirs_in(base: &std::path::Path, identifier: &str) {
+    let Some(legacy_id) = legacy_profile_identifier(identifier) else {
+        return;
+    };
+    let target = base.join(identifier);
+    let legacy = base.join(legacy_id);
+    if target.exists() || !legacy.is_dir() {
+        return;
+    }
+    if let Err(error) = std::fs::create_dir_all(&target) {
+        log::warn!("could not create migrated profile dir: {error}");
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700));
+    }
+    let Ok(entries) = std::fs::read_dir(&legacy) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let src = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let dst = target.join(name);
+        if let Err(error) = std::fs::copy(&src, &dst) {
+            log::warn!("could not migrate {name} into Tetra profile: {error}");
+        }
+    }
+}
+
+fn migrate_legacy_profile_dir(identifier: &str) {
+    let Some(data_dir) = dirs::data_dir() else {
+        return;
+    };
+    migrate_profile_dirs_in(&data_dir, identifier);
+    if let Some(local_dir) = dirs::data_local_dir() {
+        if local_dir != data_dir {
+            migrate_profile_dirs_in(&local_dir, identifier);
+        }
+    }
+}
+
 #[cfg(test)]
 mod launch_target_tests {
-    use super::{LaunchEntry, LaunchTarget, resolve_launch_target, settings_always_on_top};
+    use super::{
+        LaunchEntry, LaunchTarget, migrate_profile_dirs_in, resolve_launch_target,
+        settings_always_on_top,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -955,5 +1018,28 @@ mod launch_target_tests {
     fn settings_float_only_outside_macos() {
         assert!(!settings_always_on_top(true));
         assert!(settings_always_on_top(false));
+    }
+
+    #[test]
+    fn migrates_legacy_terux_profile_once_without_clobbering_existing_tetra_dir() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let legacy = tmp.path().join("app.terux.desktop");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("projects.json"), "{\"projects\":[]}").unwrap();
+        std::fs::write(legacy.join("terax-settings.json"), "{}").unwrap();
+        std::fs::write(legacy.join("orchestration.sqlite3-wal"), "ignore").unwrap();
+
+        migrate_profile_dirs_in(tmp.path(), "app.tetra.desktop");
+
+        let migrated = tmp.path().join("app.tetra.desktop");
+        assert!(migrated.join("projects.json").is_file());
+        assert!(migrated.join("terax-settings.json").is_file());
+        assert!(!migrated.join("orchestration.sqlite3-wal").exists());
+        assert!(legacy.join("projects.json").is_file());
+
+        // Subsequent runs never overwrite an existing Tetra directory.
+        std::fs::write(legacy.join("new.json"), "{}").unwrap();
+        migrate_profile_dirs_in(tmp.path(), "app.tetra.desktop");
+        assert!(!migrated.join("new.json").exists());
     }
 }

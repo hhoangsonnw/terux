@@ -112,7 +112,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 pub fn handle_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
     if is_new_window(event.id()) {
         if let Err(error) = crate::modules::quick_terminal::spawn_new_window(None) {
-            log::error!("could not open new Terux window: {error}");
+            log::error!("could not open new Tetra window: {error}");
         }
         return;
     }

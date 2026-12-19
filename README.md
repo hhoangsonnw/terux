@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="public/logo.png" width="144" height="144" alt="Terux" />
-  <h1>Terux</h1>
+  <img src="public/logo.png" width="144" height="144" alt="Tetra" />
+  <h1>Tetra</h1>
 
   <p><strong>Rust-accelerated, open-source AI-native terminal IDE.</strong></p>
   <p>Built on Tauri 2, Rust, <code>#![no_std]</code> WebAssembly, and Solid 2. Forked from <a href="https://github.com/crynta/terax-ai">Terax</a> (Apache-2.0).</p>
@@ -15,9 +15,9 @@
 
 ---
 
-Terux is a lightweight, terminal-first AI development environment with no telemetry and no account required. It combines a native `libghostty-vt` terminal (WebGPU default with WebGL fallback), `portable-pty` shells, a CodeMirror 6 editor with LSP support, Git source control with commit graph, a file explorer, an embedded web preview, and BYOK/local AI agents.
+Tetra is a lightweight, terminal-first AI development environment with no telemetry and no account required. It combines a native `libghostty-vt` terminal (WebGPU default with WebGL fallback), `portable-pty` shells, a CodeMirror 6 editor with LSP support, Git source control with commit graph, a file explorer, an embedded web preview, and BYOK/local AI agents.
 
-Building on [Terax](https://github.com/crynta/terax-ai), Terux moves six performance-critical subsystems out of JavaScript and JSON IPC into native Rust crates and `#![no_std]` WebAssembly, adds header-bar native file/folder pickers and drag-and-drop opening, and packages cleanly as a standalone desktop app (`app.terux.desktop`).
+Building on [Terax](https://github.com/crynta/terax-ai), Tetra moves six performance-critical subsystems out of JavaScript and JSON IPC into native Rust crates and `#![no_std]` WebAssembly, adds header-bar native file/folder pickers and drag-and-drop opening, and packages cleanly as a standalone desktop app (`app.tetra.desktop`).
 
 ## Screenshots
 
@@ -43,7 +43,7 @@ Building on [Terax](https://github.com/crynta/terax-ai), Terux moves six perform
 - **Workspace, file explorer, and web preview:** Catppuccin icon theme, fuzzy file search, ripgrep content search, native OS folder/file picker buttons and drag-and-drop opening in the header bar, filesystem watching, and auto-detected local dev server previews.
 - **BYOK and local AI agents:** OpenAI, Anthropic, Gemini, Groq, xAI, Cerebras, OpenRouter, DeepSeek, Mistral, plus local runtimes (Ollama, LM Studio, MLX). Keys stay in the OS keychain (`keyring`), with plan mode, custom agents, `TERAX.md` project memory, voice input, and custom themes.
 
-## What Terux Accelerates in Rust
+## What Tetra Accelerates in Rust
 
 Every migrated subsystem keeps behavioral parity with the original TypeScript implementation and includes an instant runtime fallback toggle.
 
@@ -60,7 +60,7 @@ Every migrated subsystem keeps behavioral parity with the original TypeScript im
 
 Measured sequentially on **Apple M1 Pro** (`macOS 27.0.1`), **rustc 1.100.1** (`20ddd0171`), and **Node v26.10.0**.
 
-| Migrated Hot Path | Legacy JS Baseline | Terux Rust / WASM | Measured Gain |
+| Migrated Hot Path | Legacy JS Baseline | Tetra Rust / WASM | Measured Gain |
 | --- | --- | --- | --- |
 | Block search JS main-thread decode (`10,000x160`) | `33.9370 ms` | `0.0006 ms` (`6.42 MB` -> `94 B` JSON) | **60,749x faster decode**, **68,300x smaller IPC** |
 | Frame metadata JS decode (`search_2048_spans`) | `0.3758 ms` (`139,448 B` JSON) | `0.0203 ms` (`19,410 B` TMD v1) | **18.53x faster decode**, **7.2x smaller payload** |
@@ -93,7 +93,7 @@ Measured sequentially on **Apple M1 Pro** (`macOS 27.0.1`), **rustc 1.100.1** (`
 
 ### Rust Markdown Preview and Sanitizer (`terax-markdown`)
 
-| Document Fixture | Legacy JS Main-Thread (`unified`) | Terux Rust Backend (`parse + json`) | JS Main-Thread `JSON.parse` (HAST) | Main-Thread Speedup |
+| Document Fixture | Legacy JS Main-Thread (`unified`) | Tetra Rust Backend (`parse + json`) | JS Main-Thread `JSON.parse` (HAST) | Main-Thread Speedup |
 | --- | --- | --- | --- | --- |
 | `small (~2 KB)` (`1,628 B`) | `3.2740 ms` (`305.44 Hz`) | `0.170 ms` (`0.142 + 0.028 ms`, `10.9 MB/s`) | `0.0710 ms` (`14,093.25 Hz`) | **46.14x** |
 | `medium (~50 KB)` (`35,170 B`) | `71.6498 ms` (`13.96 Hz`) | `1.444 ms` (`0.789 + 0.655 ms`, `42.5 MB/s`) | `1.7460 ms` (`572.74 Hz`) | **41.04x** |
@@ -109,7 +109,7 @@ Measured sequentially on **Apple M1 Pro** (`macOS 27.0.1`), **rustc 1.100.1** (`
 
 ### LSP Router (`terax-lsp-codec`) and Explorer Icons (`terax-state`)
 
-| Pipeline | Baseline | Terux Rust | Result |
+| Pipeline | Baseline | Tetra Rust | Result |
 | --- | --- | --- | --- |
 | LSP burst framing (`2,000` frames, `1.16 MiB`) | `1.344 ms` (`865.0 MiB/s`) legacy framer | `0.194 ms` (`6,005.9 MiB/s`) `memmem` decoder | **6.94x faster framing** |
 | LSP burst with `LspRouter` (`2,000` frames) | `2,000` frames / `1,144.9 KiB` forwarded | `110` frames / `172.8 KiB` forwarded (`1,850` dropped, `40` native replies) | **6.6x smaller IPC traffic** |
@@ -151,8 +151,8 @@ pnpm exec vitest bench --root web src/core/file-icons/tests/FileIcons.bench.ts -
 ### Build and Run
 
 ```bash
-git clone https://github.com/hhoangsonnw/terux.git
-cd terux
+git clone https://github.com/hhoangsonnw/tetra.git
+cd tetra
 python3 scripts/provision-native-vt.py
 pnpm install
 pnpm tauri dev
@@ -161,7 +161,7 @@ pnpm tauri dev
 ### Package for Distribution
 
 ```bash
-pnpm package:terux      # macOS Terux.app and Terux_*.dmg bundles
+pnpm package:tetra      # macOS Tetra.app and Tetra_*.dmg bundles
 pnpm tauri build        # production bundle for current OS
 ```
 
@@ -193,4 +193,4 @@ pnpm test && pnpm build && pnpm size
 
 ## License and Attribution
 
-Terux (`app.terux.desktop`) is licensed under the [Apache License 2.0](LICENSE) and builds upon [crynta/terax-ai](https://github.com/crynta/terax-ai). Third-party terminal licenses are bundled under `packages/ghostty-core/` and `web/src/features/terminal/ghostty/webgl/`.
+Tetra (`app.tetra.desktop`) is licensed under the [Apache License 2.0](LICENSE) and builds upon [crynta/terax-ai](https://github.com/crynta/terax-ai). Third-party terminal licenses are bundled under `packages/ghostty-core/` and `web/src/features/terminal/ghostty/webgl/`.

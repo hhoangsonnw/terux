@@ -98,7 +98,7 @@ fn store_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 fn default_clone_dir() -> Result<String, String> {
     dirs::home_dir()
-        .map(|home| to_canon(home.join("Terux").join("Projects")))
+        .map(|home| to_canon(home.join("Tetra").join("Projects")))
         .ok_or_else(|| "could not resolve home directory".to_owned())
 }
 

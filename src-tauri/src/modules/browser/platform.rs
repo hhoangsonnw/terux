@@ -121,11 +121,11 @@ mod imp {
         clamp_zoom, map_browser_shortcut,
     };
 
-    const LOGIN_HANDLER_NAME: &str = "teruxLoginSubmit";
-    const LOGIN_CAPTURE_SCRIPT: &str = r#"/*terux-login-capture*/
+    const LOGIN_HANDLER_NAME: &str = "tetraLoginSubmit";
+    const LOGIN_CAPTURE_SCRIPT: &str = r#"/*tetra-login-capture*/
 (function(){
-  if (window.__teruxLoginCaptureInstalled) return;
-  window.__teruxLoginCaptureInstalled = true;
+  if (window.__tetraLoginCaptureInstalled) return;
+  window.__tetraLoginCaptureInstalled = true;
   var lastSig = "";
   var lastAt = 0;
 
@@ -185,7 +185,7 @@ mod imp {
       lastAt = now;
       var handler = window.webkit
         && window.webkit.messageHandlers
-        && window.webkit.messageHandlers.teruxLoginSubmit;
+        && window.webkit.messageHandlers.tetraLoginSubmit;
       if (handler && typeof handler.postMessage === "function") {
         handler.postMessage(JSON.stringify({
           origin: origin,
@@ -272,11 +272,11 @@ mod imp {
     define_class!(
         #[unsafe(super(NSObject))]
         #[ivars = DownloadIvars]
-        struct TeruxDownloadDelegate;
+        struct TetraDownloadDelegate;
 
-        unsafe impl NSObjectProtocol for TeruxDownloadDelegate {}
+        unsafe impl NSObjectProtocol for TetraDownloadDelegate {}
 
-        impl TeruxDownloadDelegate {
+        impl TetraDownloadDelegate {
             #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
             fn decide_destination(
                 &self,
@@ -354,7 +354,7 @@ mod imp {
         }
     );
 
-    impl TeruxDownloadDelegate {
+    impl TetraDownloadDelegate {
         fn new(key: SubTabKey) -> Retained<Self> {
             DOWNLOAD_PROTOCOL_ONCE.call_once(|| unsafe {
                 if let Some(proto) = AnyProtocol::get(c"WKDownloadDelegate") {
@@ -397,11 +397,11 @@ mod imp {
     define_class!(
         #[unsafe(super(NSObject))]
         #[ivars = ObserverIvars]
-        struct TeruxBrowserObserver;
+        struct TetraBrowserObserver;
 
-        unsafe impl NSObjectProtocol for TeruxBrowserObserver {}
+        unsafe impl NSObjectProtocol for TetraBrowserObserver {}
 
-        impl TeruxBrowserObserver {
+        impl TetraBrowserObserver {
             #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
             fn observe_value_for_key_path(
                 &self,
@@ -629,7 +629,7 @@ mod imp {
         }
     );
 
-    impl TeruxBrowserObserver {
+    impl TetraBrowserObserver {
         fn new(wk: &AnyObject, key: SubTabKey) -> Retained<Self> {
             NAV_PROTOCOL_ONCE.call_once(|| unsafe {
                 if let Some(proto) = AnyProtocol::get(c"WKNavigationDelegate") {
@@ -681,11 +681,11 @@ mod imp {
     define_class!(
         #[unsafe(super(NSObject))]
         #[ivars = ()]
-        struct TeruxBrowserUIDelegate;
+        struct TetraBrowserUIDelegate;
 
-        unsafe impl NSObjectProtocol for TeruxBrowserUIDelegate {}
+        unsafe impl NSObjectProtocol for TetraBrowserUIDelegate {}
 
-        impl TeruxBrowserUIDelegate {
+        impl TetraBrowserUIDelegate {
             #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
             fn run_alert(
                 &self,
@@ -824,7 +824,7 @@ mod imp {
         }
     );
 
-    impl TeruxBrowserUIDelegate {
+    impl TetraBrowserUIDelegate {
         fn new() -> Retained<Self> {
             UI_PROTOCOL_ONCE.call_once(|| unsafe {
                 if let Some(proto) = AnyProtocol::get(c"WKUIDelegate") {
@@ -839,8 +839,8 @@ mod imp {
 
     struct NativeWebviewRecord {
         webview: Retained<AnyObject>,
-        _ui_delegate: Retained<TeruxBrowserUIDelegate>,
-        observer: Retained<TeruxBrowserObserver>,
+        _ui_delegate: Retained<TetraBrowserUIDelegate>,
+        observer: Retained<TetraBrowserObserver>,
         media_suspended: Cell<bool>,
         last_rect: Cell<Option<(i32, i32, i32, i32)>>,
         last_hidden: Cell<Option<bool>>,
@@ -851,7 +851,7 @@ mod imp {
             RefCell::new(HashMap::new());
         static SLEEPING_STATES: RefCell<HashMap<SubTabKey, Retained<AnyObject>>> =
             RefCell::new(HashMap::new());
-        static ACTIVE_DOWNLOADS: RefCell<HashMap<usize, Retained<TeruxDownloadDelegate>>> =
+        static ACTIVE_DOWNLOADS: RefCell<HashMap<usize, Retained<TetraDownloadDelegate>>> =
             RefCell::new(HashMap::new());
         static COMPILED_ADBLOCK_CACHE: RefCell<Option<(String, u64, Retained<AnyObject>)>> =
             const { RefCell::new(None) };
@@ -889,7 +889,7 @@ mod imp {
             return;
         }
         let _ = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
-            let del = TeruxDownloadDelegate::new(key);
+            let del = TetraDownloadDelegate::new(key);
             let _: () = msg_send![download, setDelegate: &*del];
             ACTIVE_DOWNLOADS.with(|m| {
                 m.borrow_mut().insert(download as usize, del);
@@ -909,13 +909,13 @@ mod imp {
     unsafe fn browser_wk_class() -> Option<&'static AnyClass> {
         let addr_opt = *BROWSER_WK_CLASS.get_or_init(|| {
             let super_cls = AnyClass::get(c"WKWebView")?;
-            if let Some(existing) = AnyClass::get(c"TeruxBrowserWebView") {
+            if let Some(existing) = AnyClass::get(c"TetraBrowserWebView") {
                 return Some(existing as *const AnyClass as usize);
             }
             let cls_ptr = unsafe {
                 ffi::objc_allocateClassPair(
                     super_cls as *const AnyClass,
-                    c"TeruxBrowserWebView".as_ptr(),
+                    c"TetraBrowserWebView".as_ptr(),
                     0,
                 )
             };
@@ -1069,9 +1069,9 @@ mod imp {
             let _: () = unsafe { msg_send![&*wk, setPageZoom: clamped_zoom] };
         }
 
-        let ui_delegate = TeruxBrowserUIDelegate::new();
+        let ui_delegate = TetraBrowserUIDelegate::new();
         let _: () = unsafe { msg_send![&*wk, setUIDelegate: &*ui_delegate] };
-        let observer = TeruxBrowserObserver::new(&wk, key);
+        let observer = TetraBrowserObserver::new(&wk, key);
         let _: () = unsafe { msg_send![&*wk, setNavigationDelegate: &*observer] };
 
         unsafe {
@@ -1626,11 +1626,11 @@ mod imp {
     define_class!(
         #[unsafe(super(NSObject))]
         #[ivars = ()]
-        struct TeruxBrowserLoginMessageHandler;
+        struct TetraBrowserLoginMessageHandler;
 
-        unsafe impl NSObjectProtocol for TeruxBrowserLoginMessageHandler {}
+        unsafe impl NSObjectProtocol for TetraBrowserLoginMessageHandler {}
 
-        impl TeruxBrowserLoginMessageHandler {
+        impl TetraBrowserLoginMessageHandler {
             #[unsafe(method(userContentController:didReceiveScriptMessage:))]
             fn did_receive_script_message(&self, _ucc: *mut AnyObject, message: *mut AnyObject) {
                 if message.is_null() {
@@ -1678,7 +1678,7 @@ mod imp {
         }
     );
 
-    impl TeruxBrowserLoginMessageHandler {
+    impl TetraBrowserLoginMessageHandler {
         fn new() -> Retained<Self> {
             LOGIN_PROTOCOL_ONCE.call_once(|| unsafe {
                 if let Some(proto) = AnyProtocol::get(c"WKScriptMessageHandler") {
@@ -1756,7 +1756,7 @@ mod imp {
             return;
         }
 
-        let handler = TeruxBrowserLoginMessageHandler::new();
+        let handler = TetraBrowserLoginMessageHandler::new();
         let _: () = unsafe {
             msg_send![
                 &*ucc_ref,

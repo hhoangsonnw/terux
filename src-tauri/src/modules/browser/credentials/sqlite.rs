@@ -10,7 +10,7 @@ pub fn copy_db_to_temp(db_path: &Path) -> Result<(TempDir, PathBuf), String> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| "invalid sqlite database path".to_owned())?;
     let dir = tempfile::Builder::new()
-        .prefix("terux-cred-db.")
+        .prefix("tetra-cred-db.")
         .tempdir()
         .map_err(|e| format!("failed creating temp db directory: {e}"))?;
     let copy_path = dir.path().join(file_name);

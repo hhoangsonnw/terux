@@ -33,7 +33,7 @@ vi.mock("@/features/terminal/TerminalPane", () => ({
     onCwd?: (leafId: number, cwd: string) => void;
     onExit?: (leafId: number, code: number) => void;
   }) => {
-    queueMicrotask(() => props.onCwd?.(1, "/projects/terux"));
+    queueMicrotask(() => props.onCwd?.(1, "/projects/tetra"));
     return (
       <div data-testid="mock-quick-pane">{props.initialCwd ?? "default"}</div>
     );
@@ -51,10 +51,10 @@ describe("QuickTerminal", () => {
     render(() => <QuickTerminal initialCwd="/projects" />);
 
     expect(screen.getByText("Quick Terminal")).toBeTruthy();
-    expect(await screen.findByText("/projects/terux")).toBeTruthy();
+    expect(await screen.findByText("/projects/tetra")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "New Window" }));
-    expect(commands.windowNew).toHaveBeenCalledWith("/projects/terux");
+    expect(commands.windowNew).toHaveBeenCalledWith("/projects/tetra");
 
     fireEvent.click(screen.getByRole("button", { name: "Hide" }));
     expect(hideWindow).toHaveBeenCalledTimes(1);

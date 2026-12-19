@@ -28,7 +28,7 @@ function describe(plan: ClosePlan, tabs: readonly TabTitle[]) {
 
   if (target === "window") {
     return {
-      title: "Quit Terux?",
+      title: "Quit Tetra?",
       action: "Quit Anyway",
       message:
         dirty && busy
@@ -37,7 +37,7 @@ function describe(plan: ClosePlan, tabs: readonly TabTitle[]) {
             ? `${unsaved}. Quitting will discard them.`
             : busy
               ? "A process is still running in a terminal. Quitting will terminate it."
-              : "This will close the Terux window.",
+              : "This will close the Tetra window.",
     };
   }
   if (target === "space") {

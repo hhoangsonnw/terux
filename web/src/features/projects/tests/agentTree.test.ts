@@ -510,7 +510,7 @@ describe("agentTree", () => {
 
     expect(
       cleanSessionPreview(
-        "[TERUX ORCHESTRATION WORKER PREAMBLE]\nTask Title: Build icons\nTask Spec:\nx",
+        "[TETRA ORCHESTRATION WORKER PREAMBLE]\nTask Title: Build icons\nTask Spec:\nx",
       ),
     ).toBe("Build icons");
     expect(cleanSessionPreview("✳   Using\n  interview   **P4** ")).toBe(

@@ -161,11 +161,11 @@ pub fn is_navigation_allowed(url: &tauri::Url, artifact_read_root: Option<&Path>
     }
 }
 
-/// Deterministic UUID identifier isolating Terux browser storage per app bundle ID.
+/// Deterministic UUID identifier isolating Tetra browser storage per app bundle ID.
 pub fn browser_data_store_id(app_identifier: &str) -> [u8; 16] {
     let mut hasher = Sha256::new();
     hasher.update(app_identifier.as_bytes());
-    hasher.update(b":terux-browser-profile-v1");
+    hasher.update(b":tetra-browser-profile-v1");
     let digest = hasher.finalize();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
@@ -187,7 +187,7 @@ pub fn default_favicon_url(url: &tauri::Url) -> Option<String> {
 
 /// Returns true when a popup/new-window request should open as an attached WKWebView
 /// popup window preserving `window.opener` and `postMessage` (e.g. OAuth/checkout),
-/// rather than being redirected to a standalone Terux tab.
+/// rather than being redirected to a standalone Tetra tab.
 pub fn should_allow_popup(url: &tauri::Url, has_size: bool) -> bool {
     if url.as_str() == "about:blank" {
         return true;
@@ -429,9 +429,9 @@ mod tests {
 
     #[test]
     fn data_store_ids_and_favicons_are_deterministic_and_isolated() {
-        let prod = browser_data_store_id("app.terux.desktop");
-        let dev = browser_data_store_id("app.terux.dev");
-        assert_eq!(prod, browser_data_store_id("app.terux.desktop"));
+        let prod = browser_data_store_id("app.tetra.desktop");
+        let dev = browser_data_store_id("app.tetra.dev");
+        assert_eq!(prod, browser_data_store_id("app.tetra.desktop"));
         assert_ne!(prod, dev);
         assert_eq!(prod[6] >> 4, 4);
         assert_eq!(prod[8] >> 6, 2);

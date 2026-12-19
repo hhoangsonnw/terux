@@ -18,7 +18,7 @@ if set -q TERAX_CLI; and test -x "$TERAX_CLI"
     function terax
         command "$TERAX_CLI" $argv
     end
-    function terux
+    function tetra
         command "$TERAX_CLI" $argv
     end
 end

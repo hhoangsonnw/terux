@@ -226,18 +226,18 @@ it("groups spaces by project and renders project group headers", async () => {
   vi.mocked(commands.projectList).mockResolvedValueOnce({
     projects: [
       {
-        id: "p-terux",
-        name: "Terux",
-        root: "/repos/terux",
+        id: "p-tetra",
+        name: "Tetra",
+        root: "/repos/tetra",
         addedAt: 1,
         exists: true,
       },
     ],
-    cloneDir: "/Users/dev/Terux/Projects",
+    cloneDir: "/Users/dev/Tetra/Projects",
   });
   const groupedSpaces: SpaceMeta_Serialize[] = [
     space("loose", "Scratch"),
-    { ...space("wt-1", "feat-auth"), projectId: "p-terux" },
+    { ...space("wt-1", "feat-auth"), projectId: "p-tetra" },
   ];
   render(() => (
     <SpaceSwitcher
@@ -250,7 +250,7 @@ it("groups spaces by project and renders project group headers", async () => {
   ));
   flush();
   const dialog = within(await screen.findByRole("dialog"));
-  expect(await dialog.findByText("Terux")).toBeTruthy();
+  expect(await dialog.findByText("Tetra")).toBeTruthy();
   expect(dialog.getByRole("button", { name: "Scratch" })).toBeTruthy();
   expect(dialog.getByRole("button", { name: "feat-auth" })).toBeTruthy();
 });

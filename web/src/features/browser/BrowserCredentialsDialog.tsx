@@ -426,7 +426,7 @@ export function BrowserCredentialsDialog(props: {
               class="h-7 px-2.5 text-xs"
               onClick={() => setTab("saved")}
             >
-              Saved in Terux ({savedLogins().length})
+              Saved in Tetra ({savedLogins().length})
             </Button>
           </div>
           <div class="flex items-center gap-1.5">
@@ -760,7 +760,7 @@ export function BrowserCredentialsDialog(props: {
                   when={orderedSavedLogins().length > 0}
                   fallback={
                     <div class="p-6 text-center text-xs text-muted-foreground">
-                      No saved logins in Terux yet. Switch to Import from System
+                      No saved logins in Tetra yet. Switch to Import from System
                       or use Import CSV...
                     </div>
                   }

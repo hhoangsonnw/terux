@@ -39,7 +39,7 @@ pub fn spawn_new_window(cwd: Option<&str>) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| format!("failed to launch new Terux window: {error}"))?;
+            .map_err(|error| format!("failed to launch new Tetra window: {error}"))?;
         return Ok(());
     }
 
@@ -51,7 +51,7 @@ pub fn spawn_new_window(cwd: Option<&str>) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("failed to spawn new Terux window: {error}"))?;
+        .map_err(|error| format!("failed to spawn new Tetra window: {error}"))?;
     Ok(())
 }
 
@@ -108,7 +108,7 @@ pub fn toggle_quick_terminal<R: Runtime>(
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        let _ = window.emit("terux:quick-terminal-shown", ());
+        let _ = window.emit("tetra:quick-terminal-shown", ());
         return Ok(true);
     }
 
@@ -144,7 +144,7 @@ pub fn toggle_quick_terminal<R: Runtime>(
     position_quick_window(app, &window);
     let _ = window.show();
     let _ = window.set_focus();
-    let _ = window.emit("terux:quick-terminal-shown", ());
+    let _ = window.emit("tetra:quick-terminal-shown", ());
     Ok(true)
 }
 
@@ -244,7 +244,7 @@ pub mod macos_hotkey {
             event_kind: 5, // kEventHotKeyPressed
         };
         let hotkey_id = EventHotKeyID {
-            signature: u32::from_be_bytes(*b"TRUX"),
+            signature: u32::from_be_bytes(*b"TTRA"),
             id: 1,
         };
         const KVK_ANSI_GRAVE: u32 = 0x32;
@@ -301,8 +301,8 @@ mod tests {
     #[test]
     fn resolve_mac_app_bundle_recognizes_bundle_and_ignores_dev_binaries() {
         assert_eq!(
-            resolve_mac_app_bundle(Path::new("/Applications/Terux.app/Contents/MacOS/terax")),
-            Some(PathBuf::from("/Applications/Terux.app"))
+            resolve_mac_app_bundle(Path::new("/Applications/Tetra.app/Contents/MacOS/terax")),
+            Some(PathBuf::from("/Applications/Tetra.app"))
         );
         assert_eq!(
             resolve_mac_app_bundle(Path::new("/Users/dev/Terrust/src-tauri/target/debug/terax")),

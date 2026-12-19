@@ -1614,7 +1614,7 @@ fn resolve_screenshot_path(
         ScreenshotFormat::Jpeg => "jpg",
     };
     let Some(raw) = out else {
-        let dir = std::env::temp_dir().join("terux-screenshots");
+        let dir = std::env::temp_dir().join("tetra-screenshots");
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -2168,19 +2168,19 @@ mod tests {
     #[test]
     fn resolves_projects_by_id_root_or_unique_name() {
         let projects = vec![
-            sample_project("proj-1", "terux", "/tmp/a/terux"),
-            sample_project("proj-2", "terux", "/tmp/b/terux"),
+            sample_project("proj-1", "tetra", "/tmp/a/tetra"),
+            sample_project("proj-2", "tetra", "/tmp/b/tetra"),
             sample_project("proj-3", "orca", "/tmp/c/orca"),
         ];
 
         assert_eq!(resolve_project(&projects, "proj-2").unwrap().id, "proj-2");
         assert_eq!(
-            resolve_project(&projects, "/tmp/a/terux").unwrap().id,
+            resolve_project(&projects, "/tmp/a/tetra").unwrap().id,
             "proj-1"
         );
         assert_eq!(resolve_project(&projects, "ORCA").unwrap().id, "proj-3");
 
-        let ambig = resolve_project(&projects, "terux").expect_err("ambiguous name");
+        let ambig = resolve_project(&projects, "tetra").expect_err("ambiguous name");
         assert_eq!(ambig.code, "ambiguous_project");
 
         let missing = resolve_project(&projects, "nope").expect_err("missing project");
@@ -2429,7 +2429,7 @@ mod tests {
         let (default_path, created) =
             resolve_screenshot_path(None, (7, 2), ScreenshotFormat::Png, &registry).unwrap();
         assert!(created);
-        assert!(default_path.starts_with(std::env::temp_dir().join("terux-screenshots")));
+        assert!(default_path.starts_with(std::env::temp_dir().join("tetra-screenshots")));
         assert!(default_path.to_string_lossy().ends_with(".png"));
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -2445,7 +2445,7 @@ mod tests {
         assert_eq!(resolved.file_name().unwrap(), "shot.jpg");
 
         let denied = resolve_screenshot_path(
-            Some("/etc/terux-forbidden.png"),
+            Some("/etc/tetra-forbidden.png"),
             (7, 2),
             ScreenshotFormat::Png,
             &registry,

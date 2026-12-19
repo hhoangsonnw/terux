@@ -1738,7 +1738,7 @@ pub(crate) fn format_orch_result(method: &str, result: &Value) -> Option<String>
             } else {
                 let _ = writeln!(
                     out,
-                    "Pending reply for {msg_id}; resume with: terux orch ask --resume {msg_id} --json"
+                    "Pending reply for {msg_id}; resume with: tetra orch ask --resume {msg_id} --json"
                 );
             }
         }

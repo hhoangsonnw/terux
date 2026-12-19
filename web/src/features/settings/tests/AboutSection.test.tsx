@@ -25,7 +25,7 @@ vi.mock("@/core/commands", () => ({
 }));
 vi.mock("@tauri-apps/api/app", () => ({
   getVersion: async () => "0.9.0",
-  getName: async () => "Terux",
+  getName: async () => "Tetra",
 }));
 vi.mock("@tauri-apps/plugin-os", () => ({
   platform: state.platform,

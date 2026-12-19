@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-pub const SKILL_NAME: &str = "terux-cli";
-pub const SKILL_CONTENT: &str = include_str!("../skills/terux-cli/SKILL.md");
+pub const SKILL_NAME: &str = "tetra-cli";
+pub const SKILL_CONTENT: &str = include_str!("../skills/tetra-cli/SKILL.md");
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -25,49 +25,49 @@ const TARGETS: &[SkillTargetSpec] = &[
         label: "Shared Agent Skills",
         detect_dir: ".agents",
         alt_detect_dir: None,
-        skill_rel_path: ".agents/skills/terux-cli/SKILL.md",
+        skill_rel_path: ".agents/skills/tetra-cli/SKILL.md",
     },
     SkillTargetSpec {
         agent: "claude",
         label: "Claude Code",
         detect_dir: ".claude",
         alt_detect_dir: None,
-        skill_rel_path: ".claude/skills/terux-cli/SKILL.md",
+        skill_rel_path: ".claude/skills/tetra-cli/SKILL.md",
     },
     SkillTargetSpec {
         agent: "codex",
         label: "OpenAI Codex",
         detect_dir: ".codex",
         alt_detect_dir: None,
-        skill_rel_path: ".codex/skills/terux-cli/SKILL.md",
+        skill_rel_path: ".codex/skills/tetra-cli/SKILL.md",
     },
     SkillTargetSpec {
         agent: "gemini",
         label: "Gemini CLI",
         detect_dir: ".gemini",
         alt_detect_dir: None,
-        skill_rel_path: ".gemini/skills/terux-cli/SKILL.md",
+        skill_rel_path: ".gemini/skills/tetra-cli/SKILL.md",
     },
     SkillTargetSpec {
         agent: "opencode",
         label: "OpenCode",
         detect_dir: ".config/opencode",
         alt_detect_dir: Some(".opencode"),
-        skill_rel_path: ".config/opencode/skills/terux-cli/SKILL.md",
+        skill_rel_path: ".config/opencode/skills/tetra-cli/SKILL.md",
     },
     SkillTargetSpec {
         agent: "cursor",
         label: "Cursor",
         detect_dir: ".cursor",
         alt_detect_dir: None,
-        skill_rel_path: ".cursor/skills/terux-cli/SKILL.md",
+        skill_rel_path: ".cursor/skills/tetra-cli/SKILL.md",
     },
     SkillTargetSpec {
         agent: "qwen",
         label: "Qwen CLI",
         detect_dir: ".qwen",
         alt_detect_dir: None,
-        skill_rel_path: ".qwen/skills/terux-cli/SKILL.md",
+        skill_rel_path: ".qwen/skills/tetra-cli/SKILL.md",
     },
 ];
 
@@ -496,13 +496,13 @@ mod tests {
 
     #[test]
     fn embedded_skill_has_valid_frontmatter_no_orca_and_no_em_dashes() {
-        assert!(SKILL_CONTENT.starts_with("---\nname: terux-cli\n"));
+        assert!(SKILL_CONTENT.starts_with("---\nname: tetra-cli\n"));
         assert!(is_managed_skill_content(SKILL_CONTENT));
-        assert!(!is_managed_skill_content("name: terux-cli"));
+        assert!(!is_managed_skill_content("name: tetra-cli"));
         assert!(!is_managed_skill_content("---\nname: other-skill\n---\n"));
         assert!(!SKILL_CONTENT.contains('\u{2014}'));
         assert!(!SKILL_CONTENT.to_ascii_lowercase().contains("orca"));
-        assert_eq!(SKILL_NAME, "terux-cli");
+        assert_eq!(SKILL_NAME, "tetra-cli");
     }
 
     #[test]
@@ -540,7 +540,7 @@ mod tests {
     fn install_dry_run_and_idempotent_install_update_and_conflict_guards() {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join(".claude")).unwrap();
-        let claude_skill = tmp.path().join(".claude/skills/terux-cli/SKILL.md");
+        let claude_skill = tmp.path().join(".claude/skills/tetra-cli/SKILL.md");
 
         // Dry run does not write
         let dry = run_skill_command_with_home(
@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(second["results"][0]["action"], "unchanged");
 
         // Outdated managed file updates cleanly
-        fs::write(&claude_skill, "---\nname: terux-cli\n---\nold\n").unwrap();
+        fs::write(&claude_skill, "---\nname: tetra-cli\n---\nold\n").unwrap();
         let updated = run_skill_command_with_home(
             &SkillCommand::Install {
                 agents: vec!["claude".into()],
@@ -642,7 +642,7 @@ mod tests {
     #[test]
     fn install_and_uninstall_preserve_symlinks_without_force() {
         let tmp = tempfile::tempdir().unwrap();
-        let link_dir = tmp.path().join(".codex/skills/terux-cli");
+        let link_dir = tmp.path().join(".codex/skills/tetra-cli");
         fs::create_dir_all(&link_dir).unwrap();
         let target_file = tmp.path().join("external.md");
         fs::write(&target_file, "external").unwrap();
@@ -682,7 +682,7 @@ mod tests {
     fn custom_dir_install_and_uninstall_prunes_empty_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let custom = tmp.path().join("custom-skills");
-        let skill_dir = custom.join("terux-cli");
+        let skill_dir = custom.join("tetra-cli");
         let skill_file = skill_dir.join("SKILL.md");
 
         let inst = run_skill_command_with_home(

@@ -982,7 +982,7 @@ fn prepare_cli_launcher(descriptor: &Path, cli_path: &Path) -> Result<PathBuf, S
 
     for name in [
         if cfg!(windows) { "terax.exe" } else { "terax" },
-        if cfg!(windows) { "terux.exe" } else { "terux" },
+        if cfg!(windows) { "tetra.exe" } else { "tetra" },
     ] {
         link_launcher(cli_path, &bin_dir.join(name))?;
     }
@@ -992,7 +992,7 @@ fn prepare_cli_launcher(descriptor: &Path, cli_path: &Path) -> Result<PathBuf, S
 fn remove_launcher_dir(bin_dir: &Path) {
     for name in [
         if cfg!(windows) { "terax.exe" } else { "terax" },
-        if cfg!(windows) { "terux.exe" } else { "terux" },
+        if cfg!(windows) { "tetra.exe" } else { "tetra" },
     ] {
         let _ = std::fs::remove_file(bin_dir.join(name));
     }

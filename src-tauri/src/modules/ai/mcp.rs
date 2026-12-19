@@ -191,7 +191,7 @@ impl StdioClient {
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let reader_pending = Arc::clone(&pending);
         thread::Builder::new()
-            .name("terux-mcp-stdio".into())
+            .name("tetra-mcp-stdio".into())
             .spawn(move || read_stdio_loop(stdout, reader_pending))
             .map_err(|error| {
                 let _ = child.kill();
@@ -611,7 +611,7 @@ async fn connect_and_discover(
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": {},
         "clientInfo": {
-            "name": "terux",
+            "name": "tetra",
             "version": env!("CARGO_PKG_VERSION"),
         }
     });

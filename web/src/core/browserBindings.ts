@@ -155,7 +155,7 @@ export type ImportCredentialsResult = {
 };
 
 /**
- *  Metadata for a login saved in Terux's browser store. Passwords live solely in
+ *  Metadata for a login saved in Tetra's browser store. Passwords live solely in
  *  the OS keychain (via `crate::modules::secrets`) under `id`.
  */
 export type SavedBrowserLogin = {

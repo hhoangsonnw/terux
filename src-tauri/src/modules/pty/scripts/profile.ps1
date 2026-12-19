@@ -14,7 +14,7 @@ if ($env:TERAX_CLI -and (Test-Path -LiteralPath $env:TERAX_CLI -PathType Leaf)) 
     function global:terax {
         & $env:TERAX_CLI @args
     }
-    function global:terux {
+    function global:tetra {
         & $env:TERAX_CLI @args
     }
 }

@@ -174,7 +174,7 @@ const delta = (text: string) => ({
 
 it("renders streaming deltas once and follows content until the reader scrolls up", async () => {
   const view = fixture();
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   view.setHistory([user]);
   view.publish([step, delta("Hello ")]);
   await view.findByText("Explain this");
@@ -204,7 +204,7 @@ it("renders streaming deltas once and follows content until the reader scrolls u
 
 it("responds to the active approval and renders the returned tool result", async () => {
   const view = fixture();
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   const event = { type: "approval", value: { id: "approval", call: tool } };
   view.setHistory([user]);
   view.publish([step, event], {
@@ -239,7 +239,7 @@ it("responds to the active approval and renders the returned tool result", async
 
 it("recovers from an evicted prefix using the native checkpoint and approval identity", async () => {
   const view = fixture();
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   const pending = { id: "approval", toolCallId: "call" };
   view.setHistory([
     user,
@@ -277,7 +277,7 @@ it("recovers from an evicted prefix using the native checkpoint and approval ide
 
 it("loads migrated history and changes settings from the model picker", async () => {
   const view = fixture();
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   fireEvent.click(view.getByRole("button", { name: "Switch session" }));
   flush();
   fireEvent.click(await screen.findByRole("button", { name: "Earlier chat" }));
@@ -315,7 +315,7 @@ it("shows a saved legacy model but only offers current models for new turns", as
       recentModelIds: ["grok-build-0.1"],
     } as Settings_Serialize,
   });
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   const trigger = view.getByRole("button", { name: "Model" });
   expect(trigger.textContent).toContain("Grok Build 0.1");
   fireEvent.click(trigger);
@@ -368,7 +368,7 @@ it("filters models by provider, searches with keyboard selection, and persists f
       },
     ],
   });
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   const trigger = view.getByRole("button", { name: "Model" });
   fireEvent.click(trigger);
   const search = await screen.findByRole("searchbox", {
@@ -414,7 +414,7 @@ it("filters models by provider, searches with keyboard selection, and persists f
 
 it("switches sessions while native work continues and restores its pending approval", async () => {
   const view = fixture();
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   fireEvent.input(view.getByRole("textbox", { name: "Message" }), {
     target: { value: "Start a turn" },
   });
@@ -443,7 +443,7 @@ it("switches sessions while native work continues and restores its pending appro
 
 it("persists a new session before mounting its history", async () => {
   const view = fixture();
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   fireEvent.click(view.getByRole("button", { name: "Switch session" }));
   fireEvent.click(await screen.findByRole("button", { name: "New session" }));
   await waitFor(() => {
@@ -524,7 +524,7 @@ it("restores a draft after a preparation error before the user message was saved
   const view = fixture({
     aiStartTurn: vi.fn().mockRejectedValue("Provider credentials unavailable"),
   });
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   const input = view.getByRole("textbox", {
     name: "Message",
   }) as HTMLTextAreaElement;
@@ -552,7 +552,7 @@ it("retries a saved failed user turn by ID without resending the old message", a
 
 it("shows native usage and a priced session", async () => {
   const view = fixture({ models: () => [{ id: "gpt-5.6", name: "GPT 5.6" }] });
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   fireEvent.click(view.getByRole("button", { name: "Model" }));
   fireEvent.click(await screen.findByRole("button", { name: "GPT 5.6" }));
   fireEvent.input(view.getByRole("textbox", { name: "Message" }), {
@@ -600,7 +600,7 @@ it("shows native usage and a priced session", async () => {
 it("offers the terminal action for a settled shell fence when a terminal is available", async () => {
   const run = vi.fn();
   const view = fixture({}, run);
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   const code = "echo hello";
   view.setHistory([
     user,
@@ -634,7 +634,7 @@ it("lets users configure a keyless provider or manage agent profiles", async () 
     undefined,
     { onOpenSettings, providerAvailable: () => false },
   );
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   fireEvent.click(view.getByRole("button", { name: "Model" }));
   fireEvent.keyDown(
     await screen.findByRole("searchbox", { name: "Search models" }),
@@ -659,7 +659,7 @@ it("keeps a turn observable when hidden and brings its background approval forwa
     onApprovalPending,
     onAgentStatus,
   });
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   fireEvent.input(view.getByRole("textbox", { name: "Message" }), {
     target: { value: "Start a turn" },
   });
@@ -688,7 +688,7 @@ it("submits from the external composer controls and refocuses the message", asyn
   document.body.append(host);
   try {
     const view = fixture({}, undefined, { controlsHost: host });
-    await view.findByText("Ask Terux anything");
+    await view.findByText("Ask Tetra anything");
     const input = view.getByRole("textbox", { name: "Message" });
     fireEvent.input(input, { target: { value: "Send from the status bar" } });
     flush();
@@ -706,7 +706,7 @@ it("submits from the external composer controls and refocuses the message", asyn
 
 it("opens the slash and file pickers from the caret and removes an escaped file query", async () => {
   const view = fixture();
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   const input = view.getByRole("textbox", {
     name: "Message",
   }) as HTMLTextAreaElement;
@@ -731,7 +731,7 @@ it("opens the slash and file pickers from the caret and removes an escaped file 
 
 it("opens the file picker directly and sends a selected text file as an attachment", async () => {
   const view = fixture();
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   const hidden =
     view.container.querySelector<HTMLInputElement>("input[type=file]");
   if (!hidden) throw new Error("Missing file input");
@@ -768,7 +768,7 @@ it("caps the multiline composer height and refocuses when a turn ends", async ()
       }),
   );
   const view = fixture({ aiStartTurn: start });
-  await view.findByText("Ask Terux anything");
+  await view.findByText("Ask Tetra anything");
   const input = view.getByRole("textbox", { name: "Message" });
   Object.defineProperty(input, "scrollHeight", { value: 240 });
   fireEvent.input(input, { target: { value: "First line\nSecond line" } });

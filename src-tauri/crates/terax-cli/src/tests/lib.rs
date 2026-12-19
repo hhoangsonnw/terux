@@ -100,7 +100,7 @@ fn parses_project_worktree_and_space_subcommands() {
         "worktree",
         "create",
         "--project",
-        "terux",
+        "tetra",
         "--name",
         "feat-p3",
         "--base",
@@ -113,7 +113,7 @@ fn parses_project_worktree_and_space_subcommands() {
         Action::Request {
             method: METHOD_WORKTREE_CREATE,
             params: json!({
-                "project": "terux",
+                "project": "tetra",
                 "name": "feat-p3",
                 "base": "origin/main",
                 "open": true,
@@ -122,13 +122,13 @@ fn parses_project_worktree_and_space_subcommands() {
         }
     );
 
-    let wt_open = parse_args(args(&["worktree", "open", "feat-p3", "--project", "terux"]))
+    let wt_open = parse_args(args(&["worktree", "open", "feat-p3", "--project", "tetra"]))
         .expect("worktree open");
     assert_eq!(
         wt_open.action,
         Action::Request {
             method: METHOD_WORKTREE_OPEN,
-            params: json!({ "target": "feat-p3", "project": "terux" }),
+            params: json!({ "target": "feat-p3", "project": "tetra" }),
             timeout_ms: None,
         }
     );
@@ -172,7 +172,7 @@ fn parses_project_worktree_and_space_subcommands() {
 #[test]
 fn rejects_missing_flags_and_reserved_subcommand_groups() {
     let missing_name =
-        parse_args(args(&["worktree", "create", "--project", "terux"])).expect_err("missing name");
+        parse_args(args(&["worktree", "create", "--project", "tetra"])).expect_err("missing name");
     assert_eq!(missing_name.code, "usage");
     assert_eq!(missing_name.exit, EXIT_USAGE);
 
@@ -393,7 +393,7 @@ fn parses_browser_subcommands_and_timeout_headroom() {
         }
     );
 
-    let typed = parse_args(args(&["browser", "type", "#search", "terux", "--enter"]))
+    let typed = parse_args(args(&["browser", "type", "#search", "tetra", "--enter"]))
         .expect("browser type");
     assert_eq!(
         typed.action,
@@ -401,7 +401,7 @@ fn parses_browser_subcommands_and_timeout_headroom() {
             method: METHOD_BROWSER_TYPE,
             params: json!({
                 "target": "#search",
-                "text": "terux",
+                "text": "tetra",
                 "enter": true,
                 "tabId": null,
                 "subTabId": null,
@@ -912,7 +912,7 @@ fn loopback_send_request_round_trips_timeout_and_structured_result() {
         assert_eq!(req.timeout_ms, Some(15_000));
         let resp = ControlResponse::success(
             req.id,
-            json!({ "projects": [{ "id": "p1", "name": "terux" }], "cloneDir": "/tmp" }),
+            json!({ "projects": [{ "id": "p1", "name": "tetra" }], "cloneDir": "/tmp" }),
         );
         let mut bytes = serde_json::to_vec(&resp).expect("encode");
         bytes.push(b'\n');
@@ -1079,7 +1079,7 @@ fn orch_parses_worker_lifecycle_subcommands_and_timeouts() {
         "--worktree",
         "new:feat-parser",
         "--project",
-        "terux",
+        "tetra",
         "--base",
         "main",
         "--agent",
@@ -1099,7 +1099,7 @@ fn orch_parses_worker_lifecycle_subcommands_and_timeouts() {
                 "taskId": Value::Null,
                 "title": "Parser",
                 "worktree": "new:feat-parser",
-                "project": "terux",
+                "project": "tetra",
                 "base": "main",
                 "spaceId": Value::Null,
                 "agent": "claude",
@@ -2165,18 +2165,18 @@ fn orch_help_and_human_output_formatters_work() {
         assert_eq!(cfg.action, Action::Help);
     }
 
-    let rendered_help = format_help("terux");
+    let rendered_help = format_help("tetra");
     for usage in [
         "--pane <pane_id>",
         "--retry-of <dispatch_id>",
         "--lease-ms <0|10000..3600000>",
-        "terux orch heartbeat",
-        "terux orch worker-retain",
-        "terux orch worker-abandon",
-        "terux orch gate-create",
-        "terux orch gate-list",
-        "terux orch gate-resolve",
-        "terux orch gate-wait",
+        "tetra orch heartbeat",
+        "tetra orch worker-retain",
+        "tetra orch worker-abandon",
+        "tetra orch gate-create",
+        "tetra orch gate-list",
+        "tetra orch gate-resolve",
+        "tetra orch gate-wait",
     ] {
         assert!(
             rendered_help.contains(usage),
@@ -2548,7 +2548,7 @@ fn orch_parses_leases_reuse_heartbeat_retain_abandon_and_round_trips() {
         (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "0"], "--pane"),
         (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "bad"], "--pane"),
         (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "12", "--worktree", "new:feat"], "--pane cannot be combined with --worktree new:"),
-        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "12", "--project", "terux"], "--pane cannot be combined with --project or --base"),
+        (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "12", "--project", "tetra"], "--pane cannot be combined with --project or --base"),
         (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--pane", "12", "--base", "main"], "--pane cannot be combined with --project or --base"),
         (&["orch", "worker-start", "--spec", "S", "--agent", "claude", "--retry-of", "dsp_1"], "--retry-of requires --task"),
         (&["orch", "worker-start", "--task", "t1", "--agent", "claude", "--retry-of", "   "], "--retry-of requires a valid dispatch id"),

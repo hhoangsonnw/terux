@@ -95,32 +95,32 @@ fn format_preamble_body_with_notice(
         String::new()
     };
     let reused_notice = if reused_terminal {
-        "\n- Reused Terminal Notice: This assignment was dispatched into an existing terminal session. Ignore any older TERUX_ORCH_RUN_ID, TERUX_ORCH_TASK_ID, or TERUX_ORCH_DISPATCH_ID shell environment variables or prior task instructions in scrollback; use ONLY the Run ID, Task ID, and Dispatch ID above."
+        "\n- Reused Terminal Notice: This assignment was dispatched into an existing terminal session. Ignore any older TETRA_ORCH_RUN_ID, TETRA_ORCH_TASK_ID, or TETRA_ORCH_DISPATCH_ID shell environment variables or prior task instructions in scrollback; use ONLY the Run ID, Task ID, and Dispatch ID above."
     } else {
         ""
     };
     format!(
-        "[TERUX ORCHESTRATION WORKER PREAMBLE]\n\
-You are a dispatched worker inside Terux. Authority belongs solely to this assignment:\n\
+        "[TETRA ORCHESTRATION WORKER PREAMBLE]\n\
+You are a dispatched worker inside Tetra. Authority belongs solely to this assignment:\n\
 - Run ID: {}\n\
 - Task ID: {}\n\
 - Dispatch ID: {}\n\
 - Parent Pane: {parent_label}\n\
-- Binary: terux (already on PATH inside this Terux terminal; fallback: \"$TERAX_CLI\"){reused_notice}\n\
+- Binary: tetra (already on PATH inside this Tetra terminal; fallback: \"$TERAX_CLI\"){reused_notice}\n\
 \n\
 Rules:\n\
 1. Work strictly within the Task specification below.\n\
 2. When you need coordinator input, run:\n\
-   terux orch ask --body \"<question>\" --json\n\
-   (If status==\"pending\", resume with: terux orch ask --resume <message_id> --json)\n\
+   tetra orch ask --body \"<question>\" --json\n\
+   (If status==\"pending\", resume with: tetra orch ask --resume <message_id> --json)\n\
 3. Before finishing, check for coordinator follow-ups:\n\
-   terux orch check --json\n\
+   tetra orch check --json\n\
 4. Report completion exactly once by running:\n\
-   terux orch worker-done --task {} --dispatch {} --outcome succeeded|failed --summary \"<3-sentence summary>\" --json\n\
+   tetra orch worker-done --task {} --dispatch {} --outcome succeeded|failed --summary \"<3-sentence summary>\" --json\n\
    (Include --files-modified a,b when files changed.)\n\
-5. Workers launch with full permissions enabled by default. Still, if any terux command fails with runtime_access_denied (Operation not permitted) inside a manually sandboxed shell or --command override, re-run requesting escalated permissions (for example sandbox_permissions=[\"require_escalated\"] in Codex) and do not treat Terux as down.\n\
+5. Workers launch with full permissions enabled by default. Still, if any tetra command fails with runtime_access_denied (Operation not permitted) inside a manually sandboxed shell or --command override, re-run requesting escalated permissions (for example sandbox_permissions=[\"require_escalated\"] in Codex) and do not treat Tetra as down.\n\
 6. During long silent phases without terminal output, send a heartbeat via:\n\
-   terux orch heartbeat --dispatch {} --phase \"<phase>\" --json\n\
+   tetra orch heartbeat --dispatch {} --phase \"<phase>\" --json\n\
 \n\
 {gates_block}Task Title: {}\n\
 Task Spec:\n\
@@ -333,7 +333,7 @@ pub fn build_tui_reuse_plan(
     }
 
     let tui_prompt = format!(
-        "[TERUX ORCHESTRATION WORKER PREAMBLE] Reused-terminal assignment: Run ID={}, Task ID={}, Dispatch ID={}. Ignore any older TERUX_ORCH_* env vars or prior tasks in this session. Read the complete assignment and task spec from {} before acting, and when finished report once via: terux orch worker-done --task {} --dispatch {} --outcome succeeded|failed --summary \"<3-sentence summary>\" --json",
+        "[TETRA ORCHESTRATION WORKER PREAMBLE] Reused-terminal assignment: Run ID={}, Task ID={}, Dispatch ID={}. Ignore any older TETRA_ORCH_* env vars or prior tasks in this session. Read the complete assignment and task spec from {} before acting, and when finished report once via: tetra orch worker-done --task {} --dispatch {} --outcome succeeded|failed --summary \"<3-sentence summary>\" --json",
         ctx.run_id,
         ctx.task_id,
         ctx.dispatch_id,
@@ -362,7 +362,7 @@ pub fn build_launch_plan(
     binary_exists: impl Fn(&str) -> bool,
 ) -> Result<LaunchPlan, OrchError> {
     let env_prefix = format!(
-        "export TERUX_ORCH_RUN_ID={} TERUX_ORCH_TASK_ID={} TERUX_ORCH_DISPATCH_ID={}; ",
+        "export TETRA_ORCH_RUN_ID={} TETRA_ORCH_TASK_ID={} TETRA_ORCH_DISPATCH_ID={}; ",
         posix_single_quote(ctx.run_id),
         posix_single_quote(ctx.task_id),
         posix_single_quote(ctx.dispatch_id),

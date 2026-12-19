@@ -1,4 +1,4 @@
-//! Inject imported browser cookies into Terux's isolated macOS `WKWebsiteDataStore`,
+//! Inject imported browser cookies into Tetra's isolated macOS `WKWebsiteDataStore`,
 //! auto-heal malformed host-only/`.accounts` cookie collisions, and clear site data.
 
 use std::collections::HashSet;
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::modules::browser::policy::browser_data_store_id;
 
 /// Cookie payload normalized from a system browser database for injection into
-/// Terux's embedded browser `WKHTTPCookieStore`.
+/// Tetra's embedded browser `WKHTTPCookieStore`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedCookie {

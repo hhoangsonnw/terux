@@ -16,7 +16,7 @@
     "build": "tsc -p web && vite build web",
     "preview": "vite preview web",
     "tauri": "tauri",
-    "package:terux": "pnpm tauri build --bundles app,dmg",
+    "package:tetra": "pnpm tauri build --bundles app,dmg",
     "test": "vitest run --root web",
     "test:watch": "vitest --root web",
     "test:terminal-scaling": "node scripts/terminal-visual/scaling.mjs",

@@ -22,7 +22,7 @@ const PLATFORM_LABEL: Record<string, string> = {
 
 export function AboutSection() {
   const [version, setVersion] = createSignal("");
-  const [name, setName] = createSignal("Terux");
+  const [name, setName] = createSignal("Tetra");
   const [build, setBuild] = createSignal("");
   const topic = useTopic("updater") as { value?: UpdaterSnapshot_Serialize };
   const form = useSettings();
@@ -103,7 +103,7 @@ export function AboutSection() {
         </dd>
 
         <dt class="text-muted-foreground">Bundle ID</dt>
-        <dd class="font-mono text-[11.5px]">app.terux.desktop</dd>
+        <dd class="font-mono text-[11.5px]">app.tetra.desktop</dd>
 
         <dt class="text-muted-foreground">License</dt>
         <dd>Apache 2.0</dd>

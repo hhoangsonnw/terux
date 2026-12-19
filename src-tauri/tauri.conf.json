@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Terux",
+  "productName": "Tetra",
   "version": "0.9.0",
-  "identifier": "app.terux.desktop",
+  "identifier": "app.tetra.desktop",
   "build": {
     "beforeDevCommand": "pnpm build:cli:dev && pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -15,7 +15,7 @@
     "macOSPrivateApi": true,
     "windows": [
       {
-        "title": "Terux",
+        "title": "Tetra",
         "width": 800,
         "height": 600,
         "minWidth": 420,
@@ -47,9 +47,9 @@
     },
     "targets": "all",
     "createUpdaterArtifacts": false,
-    "copyright": "Copyright 2026 Terux (based on Terax by Crynta)",
+    "copyright": "Copyright 2026 Tetra (based on Terax by Crynta)",
     "license": "Apache-2.0",
-    "publisher": "Terux",
+    "publisher": "Tetra",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -95,10 +95,10 @@
     },
     "category": "DeveloperTool",
     "shortDescription": "Rust-accelerated AI-native terminal emulator",
-    "longDescription": "Terux is a Rust-accelerated fork of Terax, an open-source AI-native terminal emulator with multi-tab, file explorer, code editor, web preview, voice input, and AI agents.",
+    "longDescription": "Tetra is a Rust-accelerated fork of Terax, an open-source AI-native terminal emulator with multi-tab, file explorer, code editor, web preview, voice input, and AI agents.",
     "fileAssociations": [
       {
-        "name": "Terux Document",
+        "name": "Tetra Document",
         "role": "Editor",
         "mimeType": "text/plain",
         "ext": [

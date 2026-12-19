@@ -92,7 +92,7 @@ impl fmt::Display for OrchError {
             | Self::Db(msg) => f.write_str(msg),
             Self::SchemaTooNew { found, supported } => write!(
                 f,
-                "orchestration database schema version {found} is newer than supported version {supported}; upgrade Terux"
+                "orchestration database schema version {found} is newer than supported version {supported}; upgrade Tetra"
             ),
             Self::DepthExceeded { max } => {
                 write!(f, "worker nesting depth exceeds maximum of {max}")

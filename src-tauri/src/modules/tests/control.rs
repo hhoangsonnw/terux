@@ -162,13 +162,13 @@ fn launcher_exposes_the_public_command() {
 
     let bin_dir = prepare_cli_launcher(&descriptor, &cli).expect("prepare launcher");
     let terax_launcher = bin_dir.join(if cfg!(windows) { "terax.exe" } else { "terax" });
-    let terux_launcher = bin_dir.join(if cfg!(windows) { "terux.exe" } else { "terux" });
+    let tetra_launcher = bin_dir.join(if cfg!(windows) { "tetra.exe" } else { "tetra" });
     assert_eq!(std::fs::read(&terax_launcher).expect("read terax"), b"cli");
-    assert_eq!(std::fs::read(&terux_launcher).expect("read terux"), b"cli");
+    assert_eq!(std::fs::read(&tetra_launcher).expect("read tetra"), b"cli");
 
     remove_launcher_dir(&bin_dir);
     assert!(!terax_launcher.exists());
-    assert!(!terux_launcher.exists());
+    assert!(!tetra_launcher.exists());
 }
 
 #[test]

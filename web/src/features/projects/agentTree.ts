@@ -274,7 +274,7 @@ export function cleanSessionPreview(
   let text = raw.trim();
   if (!text) return null;
 
-  if (text.startsWith("[TERUX ORCHESTRATION WORKER PREAMBLE]")) {
+  if (text.startsWith("[TETRA ORCHESTRATION WORKER PREAMBLE]")) {
     const titleMatch = text.match(/^Task Title:\s*(.+)$/m);
     if (!titleMatch?.[1]) return null;
     text = titleMatch[1].trim();

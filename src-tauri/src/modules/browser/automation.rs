@@ -8,12 +8,12 @@ pub const MAX_EVAL_SCRIPT_BYTES: usize = 32 * 1024;
 pub const MAX_EVAL_RESULT_BYTES: usize = 256 * 1024;
 
 const RESOLVE_TARGET_JS: &str = r#"
-function __teruxResolveTarget(target) {
+function __tetraResolveTarget(target) {
   if (typeof target !== 'string' || !target.length) {
     throw new Error('target selector or element ref is required');
   }
   if (target.slice(0, 2) === '@e') {
-    var refs = window.__teruxRefs;
+    var refs = window.__tetraRefs;
     var el = refs && refs[target];
     if (!el || !el.isConnected) {
       throw new Error("element ref '" + target + "' is stale or unknown; run browser snapshot first");
@@ -47,7 +47,7 @@ pub fn build_snapshot_script(max_elements: usize, max_text_bytes: usize) -> Stri
   try {{
     var MAX_ELS = {max_elements};
     var MAX_TEXT = {max_text_bytes};
-    window.__teruxRefs = Object.create(null);
+    window.__tetraRefs = Object.create(null);
     var selector = [
       'a[href]',
       'button',
@@ -121,7 +121,7 @@ pub fn build_snapshot_script(max_elements: usize, max_text_bytes: usize) -> Stri
       if (!isVisible(el)) continue;
       var idx = elements.length + 1;
       var refName = '@e' + idx;
-      window.__teruxRefs[refName] = el;
+      window.__tetraRefs[refName] = el;
       var tag = (el.tagName || '').toLowerCase();
       var inputType = typeof el.type === 'string' ? el.type.toLowerCase() : '';
       var isPassword = tag === 'input' && inputType === 'password';
@@ -195,7 +195,7 @@ pub fn build_click_script(target: &str) -> Result<String, String> {
   try {{
     {RESOLVE_TARGET_JS}
     var target = {target_js};
-    var el = __teruxResolveTarget(target);
+    var el = __tetraResolveTarget(target);
     if (typeof el.scrollIntoView === 'function') {{
       el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
     }}
@@ -237,7 +237,7 @@ pub fn build_click_script(target: &str) -> Result<String, String> {
 }
 
 const SET_NATIVE_VALUE_JS: &str = r#"
-function __teruxSetValue(el, nextValue) {
+function __tetraSetValue(el, nextValue) {
   var tag = (el.tagName || '').toUpperCase();
   if (tag === 'INPUT' || tag === 'TEXTAREA') {
     var proto = tag === 'TEXTAREA'
@@ -274,7 +274,7 @@ pub fn build_fill_script(target: &str, value: &str) -> Result<String, String> {
     {SET_NATIVE_VALUE_JS}
     var target = {target_js};
     var val = {value_js};
-    var el = __teruxResolveTarget(target);
+    var el = __tetraResolveTarget(target);
     if (el.disabled) {{
       throw new Error('target element is disabled');
     }}
@@ -284,7 +284,7 @@ pub fn build_fill_script(target: &str, value: &str) -> Result<String, String> {
     if (typeof el.focus === 'function') {{
       el.focus();
     }}
-    __teruxSetValue(el, val);
+    __tetraSetValue(el, val);
     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
     return JSON.stringify({{
@@ -322,7 +322,7 @@ pub fn build_type_script(target: &str, text: &str, enter: bool) -> Result<String
     var target = {target_js};
     var txt = {text_js};
     var sendEnter = {enter_lit};
-    var el = __teruxResolveTarget(target);
+    var el = __tetraResolveTarget(target);
     if (el.disabled) {{
       throw new Error('target element is disabled');
     }}
@@ -334,7 +334,7 @@ pub fn build_type_script(target: &str, text: &str, enter: bool) -> Result<String
     }}
     if (txt.length > 0) {{
       var current = el.isContentEditable ? (el.textContent || '') : (typeof el.value === 'string' ? el.value : '');
-      __teruxSetValue(el, current + txt);
+      __tetraSetValue(el, current + txt);
       el.dispatchEvent(new KeyboardEvent('keydown', {{ key: txt.slice(-1), bubbles: true, cancelable: true }}));
       el.dispatchEvent(new Event('input', {{ bubbles: true }}));
       el.dispatchEvent(new KeyboardEvent('keyup', {{ key: txt.slice(-1), bubbles: true, cancelable: true }}));
@@ -377,7 +377,7 @@ pub fn build_select_script(target: &str, value: &str) -> Result<String, String> 
     {RESOLVE_TARGET_JS}
     var target = {target_js};
     var wanted = {value_js};
-    var el = __teruxResolveTarget(target);
+    var el = __tetraResolveTarget(target);
     if ((el.tagName || '').toUpperCase() !== 'SELECT') {{
       throw new Error('target element is not a <select>');
     }}
@@ -453,7 +453,7 @@ pub fn build_scroll_script(
         } else {
             let dest_js = js_str(dest)?;
             format!(
-                "var el = __teruxResolveTarget({dest_js}); el.scrollIntoView({{ behavior: 'auto', block: 'center', inline: 'nearest' }});"
+                "var el = __tetraResolveTarget({dest_js}); el.scrollIntoView({{ behavior: 'auto', block: 'center', inline: 'nearest' }});"
             )
         }
     } else if has_abs {
@@ -630,7 +630,7 @@ mod tests {
         let script = build_snapshot_script(9_999, 999_999);
         assert!(script.contains(&format!("MAX_ELS = {MAX_ELEMENTS_LIMIT}")));
         assert!(script.contains(&format!("MAX_TEXT = {MAX_TEXT_BYTES_LIMIT}")));
-        assert!(script.contains("__teruxRefs = Object.create(null)"));
+        assert!(script.contains("__tetraRefs = Object.create(null)"));
         assert!(script.contains("[password]"));
     }
 
@@ -642,7 +642,7 @@ mod tests {
 
         let fill = build_fill_script("#email", "a\"b\nc").unwrap();
         assert!(fill.contains(r#"var val = "a\"b\nc";"#));
-        assert!(fill.contains("__teruxSetValue(el, val)"));
+        assert!(fill.contains("__tetraSetValue(el, val)"));
 
         let typed = build_type_script("input[name='q']", "rust\n", true).unwrap();
         assert!(typed.contains("sendEnter = true"));

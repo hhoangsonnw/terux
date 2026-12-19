@@ -27,7 +27,7 @@ _terax_zshrc_setup() {
     terax() {
       command "$TERAX_CLI" "$@"
     }
-    terux() {
+    tetra() {
       command "$TERAX_CLI" "$@"
     }
   fi

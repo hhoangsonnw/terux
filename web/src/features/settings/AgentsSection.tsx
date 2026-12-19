@@ -617,7 +617,7 @@ function AgentEditorDialog(props: {
             onInput={(e) =>
               setDraft({ ...draft(), instructions: e.currentTarget.value })
             }
-            placeholder="Persona & rules. Appended to Terux's core system prompt."
+            placeholder="Persona & rules. Appended to Tetra's core system prompt."
             class="min-h-40 resize-y text-[12px] leading-relaxed"
           />
         </div>

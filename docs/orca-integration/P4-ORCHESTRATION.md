@@ -10,9 +10,9 @@ Supersedes no existing decisions; implements Decisions 9, 10, and 17 in `DECISIO
 ### In Scope (v1)
 
 1. **Pure Rust domain & persistence crate:** `src-tauri/crates/terax-orchestration` (`rusqlite` `0.44` with `bundled`, `serde`, `serde_json`, `getrandom`). Zero dependency on Tauri.
-2. **Durable single-writer SQLite store:** Opened lazily on first orchestration request at `<app_data_dir>/orchestration.sqlite3`, configured with `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, `PRAGMA user_version = 1`. Held behind a single `Mutex` inside Terux; zero idle memory or background timers when unused.
+2. **Durable single-writer SQLite store:** Opened lazily on first orchestration request at `<app_data_dir>/orchestration.sqlite3`, configured with `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, `PRAGMA user_version = 1`. Held behind a single `Mutex` inside Tetra; zero idle memory or background timers when unused.
 3. **Orchestration domain:** Runs, acyclic Tasks (`depends_on`), Dispatches (single active attempt per Task), Workers (worktree or Space + PTY + agent launch), Mailbox (`send`, FIFO `check` with replay until `--ack`, blocking `ask`/`reply`, and `worker-done` settlement).
-4. **Control protocol & CLI:** 18 new `orch.*` methods on the local control socket (`capabilities` count grows 33 -> 45 in 4E -> 51 in 4F), exposed under `terux orchestration` (alias `terux orch`) and documented in `terux-cli/SKILL.md` Section 6.
+4. **Control protocol & CLI:** 18 new `orch.*` methods on the local control socket (`capabilities` count grows 33 -> 45 in 4E -> 51 in 4F), exposed under `tetra orchestration` (alias `tetra orch`) and documented in `tetra-cli/SKILL.md` Section 6.
 5. **Sidebar agent tree (Decision 17):** Lazy-loaded inside `web/src/features/projects/ProjectsView.tsx` so main startup JS adds `0 kB`. Renders live AI sessions per worktree (`Running`, `Asking`, `Finished`, `Exited`, `Failed`), nested in-session hook subagents (`session.subagents`), and nested P4 child workers (`parentPaneId`, depth <= 3). Clicking any row focuses its Space, tab, and pane.
 
 ### Deferred to v2 (Out of Scope)
@@ -43,7 +43,7 @@ All entity IDs use `<prefix>_<16 lowercase hex chars>` backed by 8 bytes from `g
 
 ### Caller Identity Rules
 
-- Control requests carry the authenticated `caller.pane_id` injected by Terux (`TERAX_PANE_ID`).
+- Control requests carry the authenticated `caller.pane_id` injected by Tetra (`TERAX_PANE_ID`).
 - **Coordinator binding:** `run-create` binds `runs.coordinator_pane_id = caller.pane_id` (requires a caller pane unless explicitly created without one by an internal harness, where `coordinator_pane_id` may be `NULL` in tests). Coordinator-scoped `check` and `reply` check coordinator identity when bound.
 - **Dispatched worker authority:** `orch.worker.done`, worker-role `orch.message.ask`, and worker-role `orch.message.check` verify that `caller.pane_id` matches the active worker's `workers.pane_id` for the named `dispatchId` (or resolves caller's single active Dispatch from `caller.pane_id`). Calls from any other terminal fail with `wrong_terminal`.
 
@@ -234,7 +234,7 @@ Same-run invariant on `task_deps`: `task_create` validates in Rust inside the wr
    - `live -> stopped` (when `worker-stop` terminates the PTY or PTY exits)
    - `live -> released` (via `worker-release`, only if associated Dispatch is already settled; else `dispatch_not_settled`)
    - `stopped -> released` (via `worker-release`, only if associated Dispatch is already settled)
-   - **Worktree retention rule:** `worker-release` closes the Terux terminal pane and keeps the git worktree and branch intact on disk so user or worker commits are never destroyed.
+   - **Worktree retention rule:** `worker-release` closes the Tetra terminal pane and keeps the git worktree and branch intact on disk so user or worker commits are never destroyed.
 
 ### Mailbox Delivery Semantics
 
@@ -287,33 +287,33 @@ Total methods in `capabilities`: 33 (end of P3) + 12 (Part 4E) + 6 (Part 4F) = *
 
 ---
 
-## 6. CLI Command Surface (`terux orchestration` / `terux orch`)
+## 6. CLI Command Surface (`tetra orchestration` / `tetra orch`)
 
-Primary subcommand is `terux orchestration` with alias `terux orch`. Every command supports `--json`.
+Primary subcommand is `tetra orchestration` with alias `tetra orch`. Every command supports `--json`.
 Client-side wait slicing (Decision 5): `check --wait` and `ask` loop 240,000 ms server slices up to `--timeout-ms` (`<= 3,600,000` ms), preserving `resumeMessageId` on `ask` across slices so no duplicate question is ever sent.
 
 ```text
-terux orch run-create --objective <text> [--json]
-terux orch run-list [--status <open|closed>] [--json]
-terux orch run-show [--run <run_id>] [--json]
-terux orch run-close --run <run_id> [--json]
+tetra orch run-create --objective <text> [--json]
+tetra orch run-list [--status <open|closed>] [--json]
+tetra orch run-show [--run <run_id>] [--json]
+tetra orch run-close --run <run_id> [--json]
 
-terux orch task-create --title <title> --spec <text> [--deps <id,id>] [--run <run_id>] [--json]
-terux orch task-list [--run <run_id>] [--status <status>] [--json]
-terux orch task-update --task <task_id> --status <status> [--note <text>] [--json]
+tetra orch task-create --title <title> --spec <text> [--deps <id,id>] [--run <run_id>] [--json]
+tetra orch task-list [--run <run_id>] [--status <status>] [--json]
+tetra orch task-update --task <task_id> --status <status> [--note <text>] [--json]
 
-terux orch worker-start (--spec <text> | --task <task_id>) [--worktree <new:<name>|current>] [--space <space_id>] (--agent <name> | --command <cmd>) [--run <run_id>] [--json]
-terux orch worker-list [--run <run_id>] [--json]
-terux orch worker-show --dispatch <dispatch_id> [--json]
-terux orch worker-read --dispatch <dispatch_id> [--lines <n>] [--json]
-terux orch worker-stop --dispatch <dispatch_id> [--reason <text>] [--json]
-terux orch worker-release --dispatch <dispatch_id> [--json]
+tetra orch worker-start (--spec <text> | --task <task_id>) [--worktree <new:<name>|current>] [--space <space_id>] (--agent <name> | --command <cmd>) [--run <run_id>] [--json]
+tetra orch worker-list [--run <run_id>] [--json]
+tetra orch worker-show --dispatch <dispatch_id> [--json]
+tetra orch worker-read --dispatch <dispatch_id> [--lines <n>] [--json]
+tetra orch worker-stop --dispatch <dispatch_id> [--reason <text>] [--json]
+tetra orch worker-release --dispatch <dispatch_id> [--json]
 
-terux orch send --to <coordinator|dispatch_id> --type <type> --body <text> [--run <run_id>] [--json]
-terux orch check [--wait] [--types <a,b>] [--timeout-ms <n>] [--ack <delivery_id>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]
-terux orch ask --body <text> [--timeout-ms <n>] [--resume <message_id>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]
-terux orch reply --id <message_id> --body <text> [--json]
-terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome <succeeded|failed> --summary <text> [--files-modified <a,b>] [--report-path <path>] [--json]
+tetra orch send --to <coordinator|dispatch_id> --type <type> --body <text> [--run <run_id>] [--json]
+tetra orch check [--wait] [--types <a,b>] [--timeout-ms <n>] [--ack <delivery_id>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]
+tetra orch ask --body <text> [--timeout-ms <n>] [--resume <message_id>] [--run <run_id>] [--dispatch <dispatch_id>] [--json]
+tetra orch reply --id <message_id> --body <text> [--json]
+tetra orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome <succeeded|failed> --summary <text> [--files-modified <a,b>] [--report-path <path>] [--json]
 ```
 
 ---
@@ -323,7 +323,7 @@ terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome <succ
 | Code | When Returned | Caller Guidance |
 |---|---|---|
 | `invalid_params` | Missing required fields, length bounds exceeded, invalid status/type/outcome | Fix arguments and retry |
-| `schema_too_new` | SQLite `PRAGMA user_version > 1` | Upgrade Terux; refuse downgrade |
+| `schema_too_new` | SQLite `PRAGMA user_version > 1` | Upgrade Tetra; refuse downgrade |
 | `run_not_found` | `run_id` does not exist or caller pane has no bound open run | Pass explicit `--run <run_id>` or create run |
 | `run_closed` | Write attempted against a `closed` run | Start a new run |
 | `task_not_found` | `task_id` missing in target run | Check `task-list` |
@@ -337,7 +337,7 @@ terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome <succ
 | `worker_not_found` | No worker record for `dispatch_id` | Check `worker-list` |
 | `message_not_found` | `reply --id` or `ask --resume` references unknown `message_id` | Verify ID from `check` / prior `ask` |
 | `delivery_not_found` | `check --ack` references unknown or already-acked/mismatched delivery | Run `check` without `--ack` to inspect inbox |
-| `wrong_terminal` | `worker-done` / worker `ask` / worker `check` called from wrong `caller.pane_id` | Run from inside the worker's own Terux pane |
+| `wrong_terminal` | `worker-done` / worker `ask` / worker `check` called from wrong `caller.pane_id` | Run from inside the worker's own Tetra pane |
 | `depth_exceeded` | Nested `worker-start` exceeds `MAX_WORKER_DEPTH = 3` | Execute locally or report back to parent |
 | `too_many_waiters` | More than `8` concurrent blocking waits on the control server | Retry after backoff; avoid busy parallel polling |
 | `unsupported_agent` | `--agent` CLI is missing or lacks verified prompt template (and no `--command`) | Install CLI or supply `--command "<cmd>"` |
@@ -351,30 +351,30 @@ terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome <succ
 ### Agent Launch & Quoting Contract
 
 - Exact per-CLI non-flag vs flag prompt arguments for `claude`, `codex`, `gemini`, `opencode`, `qwen`, and `cursor-agent` are verified from each binary's `--help` output in Part 4F Step 1 and encoded as a typed table in Rust. Unsupported or unverified CLIs fail with `unsupported_agent` unless `--command <cmd>` is specified.
-- `--command <cmd>` runs a custom command (e.g. a deterministic shell test worker) inside the created pane after exporting `TERUX_ORCH_RUN_ID`, `TERUX_ORCH_TASK_ID`, and `TERUX_ORCH_DISPATCH_ID`.
+- `--command <cmd>` runs a custom command (e.g. a deterministic shell test worker) inside the created pane after exporting `TETRA_ORCH_RUN_ID`, `TETRA_ORCH_TASK_ID`, and `TETRA_ORCH_DISPATCH_ID`.
 - POSIX single-quote escaping replaces `'` with `'\''` for `zsh` and `bash`. `fish` shell is explicitly unsupported in v1 (documented in user guide and Part 4F tests).
-- If the rendered preamble exceeds `24,576` bytes, Terux writes the full prompt to `<app_data_dir>/orchestration/prompts/<dispatch_id>.md` and passes a concise pointer command instructing the agent to read that file first.
+- If the rendered preamble exceeds `24,576` bytes, Tetra writes the full prompt to `<app_data_dir>/orchestration/prompts/<dispatch_id>.md` and passes a concise pointer command instructing the agent to read that file first.
 
 ### Worker Preamble Template
 
 ```text
-[TERUX ORCHESTRATION WORKER PREAMBLE]
-You are a dispatched worker inside Terux. Authority belongs solely to this assignment:
+[TETRA ORCHESTRATION WORKER PREAMBLE]
+You are a dispatched worker inside Tetra. Authority belongs solely to this assignment:
 - Run ID: <run_id>
 - Task ID: <task_id>
 - Dispatch ID: <dispatch_id>
 - Parent Pane: <parent_pane_id>
-- Binary: terux (already on PATH inside this Terux terminal)
+- Binary: tetra (already on PATH inside this Tetra terminal)
 
 Rules:
 1. Work strictly within the Task specification below.
 2. When you need coordinator input, run:
-   terux orch ask --body "<question>" --json
-   (If status=="pending", resume with: terux orch ask --resume <message_id> --json)
+   tetra orch ask --body "<question>" --json
+   (If status=="pending", resume with: tetra orch ask --resume <message_id> --json)
 3. Before finishing, check for coordinator follow-ups:
-   terux orch check --json
+   tetra orch check --json
 4. Report completion exactly once by running:
-   terux orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome succeeded|failed --summary "<3-sentence summary>" --json
+   tetra orch worker-done --task <task_id> --dispatch <dispatch_id> --outcome succeeded|failed --summary "<3-sentence summary>" --json
    (Include --files-modified a,b when files changed.)
 
 Task Title: <task_title>

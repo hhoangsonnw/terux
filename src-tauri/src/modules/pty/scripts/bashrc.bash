@@ -35,7 +35,7 @@ if [ -z "${__TERAX_HOOKS_LOADED-}" ]; then
     terax() {
       command "$TERAX_CLI" "$@"
     }
-    terux() {
+    tetra() {
       command "$TERAX_CLI" "$@"
     }
   fi

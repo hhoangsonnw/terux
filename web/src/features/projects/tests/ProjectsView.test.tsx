@@ -73,14 +73,14 @@ vi.mock("@/features/terminal/terminalAgents", async () => {
 
 const sampleProject: ProjectView = {
   id: "p-1234",
-  name: "terux",
-  root: "/repos/terux",
+  name: "tetra",
+  root: "/repos/tetra",
   addedAt: 1000,
   exists: true,
 };
 
 const mainWorktree: WorktreeEntry_Serialize = {
-  path: "/repos/terux",
+  path: "/repos/tetra",
   branch: "main",
   head: "aaa",
   detached: false,
@@ -110,7 +110,7 @@ const featWorktree: WorktreeEntry_Serialize = {
 const activeTask: TaskRecord_Serialize = {
   id: "task-x",
   name: "feat-x",
-  root: "/repos/terux",
+  root: "/repos/tetra",
   path: "/worktrees/feat-x",
   branch: "task/feat-x",
   status: "active",
@@ -156,15 +156,15 @@ describe("ProjectsView", () => {
       .spyOn(commands, "projectList")
       .mockResolvedValueOnce({
         projects: [],
-        cloneDir: "/Users/dev/Terux/Projects",
+        cloneDir: "/Users/dev/Tetra/Projects",
       })
       .mockResolvedValueOnce({
         projects: [sampleProject],
-        cloneDir: "/Users/dev/Terux/Projects",
+        cloneDir: "/Users/dev/Tetra/Projects",
       });
     const fsPickPaths = vi
       .spyOn(commands, "fsPickPaths")
-      .mockResolvedValue(["/repos/terux"]);
+      .mockResolvedValue(["/repos/tetra"]);
     const projectAddLocal = vi
       .spyOn(projectsCommands, "projectAddLocal")
       .mockResolvedValue(sampleProject);
@@ -187,10 +187,10 @@ describe("ProjectsView", () => {
 
     await vi.waitFor(() => {
       expect(fsPickPaths).toHaveBeenCalledWith("folder", null);
-      expect(projectAddLocal).toHaveBeenCalledWith("/repos/terux");
+      expect(projectAddLocal).toHaveBeenCalledWith("/repos/tetra");
       expect(projectList).toHaveBeenCalledTimes(2);
     });
-    expect(await ui.findByText("terux")).toBeTruthy();
+    expect(await ui.findByText("tetra")).toBeTruthy();
   });
 
   it("shows stats on expanded rows, creates/switches spaces, and force-archives blocked tasks", async () => {
@@ -200,7 +200,7 @@ describe("ProjectsView", () => {
     );
     vi.spyOn(commands, "projectList").mockResolvedValue({
       projects: [sampleProject],
-      cloneDir: "/Users/dev/Terux/Projects",
+      cloneDir: "/Users/dev/Tetra/Projects",
     });
     vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([
       mainWorktree,
@@ -208,7 +208,7 @@ describe("ProjectsView", () => {
     ]);
     vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([activeTask]);
     vi.spyOn(projectsCommands, "projectWorktreeStats").mockResolvedValue([
-      { path: "/repos/terux", files: 2, added: 5, removed: 1, error: null },
+      { path: "/repos/tetra", files: 2, added: 5, removed: 1, error: null },
       {
         path: "/worktrees/feat-x",
         files: 0,
@@ -296,7 +296,7 @@ describe("ProjectsView", () => {
       expect(workspaceAction).toHaveBeenCalledWith({
         kind: "createSpace",
         name: "main",
-        root: "/repos/terux",
+        root: "/repos/tetra",
         env: { kind: "local" },
         projectId: "p-1234",
       });
@@ -320,14 +320,14 @@ describe("ProjectsView", () => {
     await vi.waitFor(() => {
       expect(archiveSpy).toHaveBeenNthCalledWith(
         1,
-        "/repos/terux",
+        "/repos/tetra",
         "task-x",
         false,
         null,
       );
       expect(archiveSpy).toHaveBeenNthCalledWith(
         2,
-        "/repos/terux",
+        "/repos/tetra",
         "task-x",
         true,
         null,
@@ -343,7 +343,7 @@ describe("ProjectsView", () => {
     );
     vi.spyOn(commands, "projectList").mockResolvedValue({
       projects: [sampleProject],
-      cloneDir: "/Users/dev/Terux/Projects",
+      cloneDir: "/Users/dev/Tetra/Projects",
     });
     vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([
       mainWorktree,
@@ -397,7 +397,7 @@ describe("ProjectsView", () => {
           waitingReason: null,
           sessionId: "sess-1",
           transcriptPath: null,
-          cwd: "/repos/terux",
+          cwd: "/repos/tetra",
           lastMessage: null,
           lastPrompt: null,
           currentTool: null,
@@ -453,7 +453,7 @@ describe("ProjectsView", () => {
     };
 
     const spaces = [
-      makeSpace("sp-main", "/repos/terux"),
+      makeSpace("sp-main", "/repos/tetra"),
       makeSpace("sp-child", "/worktrees/feat-x"),
     ];
 
@@ -507,7 +507,7 @@ describe("ProjectsView", () => {
     );
     vi.spyOn(commands, "projectList").mockResolvedValue({
       projects: [sampleProject],
-      cloneDir: "/Users/dev/Terux/Projects",
+      cloneDir: "/Users/dev/Tetra/Projects",
     });
     vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([mainWorktree]);
     vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([]);
@@ -537,7 +537,7 @@ describe("ProjectsView", () => {
           waitingReason: null,
           sessionId: null,
           transcriptPath: null,
-          cwd: "/repos/terux",
+          cwd: "/repos/tetra",
           lastMessage: null,
           lastPrompt: "Refactor queue",
           currentTool: null,
@@ -566,7 +566,7 @@ describe("ProjectsView", () => {
           waitingReason: null,
           sessionId: null,
           transcriptPath: null,
-          cwd: "/repos/terux",
+          cwd: "/repos/tetra",
           lastMessage: null,
           lastPrompt: null,
           currentTool: null,
@@ -586,7 +586,7 @@ describe("ProjectsView", () => {
     const ui = render(() => (
       <ProjectsView
         visible={true}
-        spaces={[makeSpace("sp-main", "/repos/terux")]}
+        spaces={[makeSpace("sp-main", "/repos/tetra")]}
         activeSpaceId="sp-main"
         onCloseSpace={vi.fn()}
       />
@@ -610,7 +610,7 @@ describe("ProjectsView", () => {
     );
     vi.spyOn(commands, "projectList").mockResolvedValue({
       projects: [sampleProject],
-      cloneDir: "/Users/dev/Terux/Projects",
+      cloneDir: "/Users/dev/Tetra/Projects",
     });
     vi.spyOn(commands, "gitWorktreeList")
       .mockResolvedValueOnce([mainWorktree])
@@ -664,7 +664,7 @@ describe("ProjectsView", () => {
 
     await vi.waitFor(() => {
       expect(createSpy).toHaveBeenCalledWith(
-        "/repos/terux",
+        "/repos/tetra",
         { name: "feat-x", base: { kind: "branch", name: "main" } },
         null,
       );
@@ -685,7 +685,7 @@ describe("ProjectsView", () => {
     );
     vi.spyOn(commands, "projectList").mockResolvedValue({
       projects: [sampleProject],
-      cloneDir: "/Users/dev/Terux/Projects",
+      cloneDir: "/Users/dev/Tetra/Projects",
     });
     vi.spyOn(commands, "gitWorktreeList")
       .mockResolvedValueOnce([mainWorktree, featWorktree])
@@ -791,14 +791,14 @@ describe("ProjectsView", () => {
     await vi.waitFor(() => {
       expect(removeSpy).toHaveBeenNthCalledWith(
         1,
-        "/repos/terux",
+        "/repos/tetra",
         "/worktrees/feat-x",
         false,
         null,
       );
       expect(removeSpy).toHaveBeenNthCalledWith(
         2,
-        "/repos/terux",
+        "/repos/tetra",
         "/worktrees/feat-x",
         true,
         null,
@@ -815,7 +815,7 @@ describe("ProjectsView", () => {
     );
     vi.spyOn(commands, "projectList").mockResolvedValue({
       projects: [sampleProject],
-      cloneDir: "/Users/dev/Terux/Projects",
+      cloneDir: "/Users/dev/Tetra/Projects",
     });
     const listSpy = vi
       .spyOn(commands, "gitWorktreeList")
@@ -834,7 +834,7 @@ describe("ProjectsView", () => {
     });
     const watchSpy = vi.spyOn(commands, "gitWatch").mockResolvedValue({
       watching: true,
-      repo: "/repos/terux/.git",
+      repo: "/repos/tetra/.git",
       watchedDirs: 4,
       truncated: false,
       reason: null,
@@ -852,23 +852,23 @@ describe("ProjectsView", () => {
 
     await ui.findByRole("button", { name: /main/ });
     await vi.waitFor(() => {
-      expect(watchSpy).toHaveBeenCalledWith("/repos/terux", null);
+      expect(watchSpy).toHaveBeenCalledWith("/repos/tetra", null);
       expect(mockTauri.listeners.has("terax:worktrees-changed")).toBe(true);
       expect(mockTauri.listeners.has("terax:git-changed")).toBe(true);
     });
 
     mockTauri.listeners.get("terax:worktrees-changed")?.({
-      payload: { repoRoot: "/repos/terux" },
+      payload: { repoRoot: "/repos/tetra" },
     });
     expect((await ui.findAllByText("task/feat-x")).length).toBeGreaterThan(0);
 
     mockTauri.listeners.get("terax:git-changed")?.({
-      payload: { repo: "/repos/terux/.git", kinds: ["worktrees"] },
+      payload: { repo: "/repos/tetra/.git", kinds: ["worktrees"] },
     });
     expect((await ui.findAllByText("task/renamed")).length).toBeGreaterThan(0);
 
     mockTauri.listeners.get("terax:git-changed")?.({
-      payload: { repo: "/repos/terux/.git", kinds: ["worktrees"] },
+      payload: { repo: "/repos/tetra/.git", kinds: ["worktrees"] },
     });
     await vi.waitFor(() => {
       expect(listSpy).toHaveBeenCalledTimes(4);
@@ -876,7 +876,7 @@ describe("ProjectsView", () => {
     });
 
     ui.unmount();
-    expect(unwatchSpy).toHaveBeenCalledWith("/repos/terux/.git");
+    expect(unwatchSpy).toHaveBeenCalledWith("/repos/tetra/.git");
   });
 
   it("renders and reactively updates multi-AI state badges across non-Claude sessions", async () => {
@@ -886,7 +886,7 @@ describe("ProjectsView", () => {
     );
     vi.spyOn(commands, "projectList").mockResolvedValue({
       projects: [sampleProject],
-      cloneDir: "/Users/dev/Terux/Projects",
+      cloneDir: "/Users/dev/Tetra/Projects",
     });
     vi.spyOn(commands, "gitWorktreeList").mockResolvedValue([mainWorktree]);
     vi.spyOn(commands, "taskWorktreeList").mockResolvedValue([]);
@@ -923,7 +923,7 @@ describe("ProjectsView", () => {
         waitingReason,
         sessionId: null,
         transcriptPath: null,
-        cwd: "/repos/terux",
+        cwd: "/repos/tetra",
         lastMessage: null,
         lastPrompt,
         currentTool: null,
@@ -950,7 +950,7 @@ describe("ProjectsView", () => {
     const ui = render(() => (
       <ProjectsView
         visible={true}
-        spaces={[makeSpace("sp-main", "/repos/terux")]}
+        spaces={[makeSpace("sp-main", "/repos/tetra")]}
         activeSpaceId="sp-main"
         onCloseSpace={vi.fn()}
       />
