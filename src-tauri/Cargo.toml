@@ -136,7 +136,7 @@ objc2 = { version = "0.6", features = ["exception"] }
 block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSColor", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSSavePanel", "NSWindow", "NSWorkspace", "block2"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSDate", "NSDictionary", "NSHTTPCookie", "NSURL", "NSString", "NSUserDefaults", "NSUUID", "NSValue"] }
-fsevent-sys = "4.1"
+fsevent-sys = "5.2"
 window-vibrancy = "0.8"
 
 [target.'cfg(target_os = "windows")'.dependencies]
